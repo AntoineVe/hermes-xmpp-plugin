@@ -437,6 +437,9 @@ class XMPPAdapter(BasePlatformAdapter):
         # Track bare JIDs that have sent us OMEMO-encrypted messages so replies
         # to those chats are always encrypted rather than falling back to plaintext.
         self._omemo_chats: set[str] = set()
+        # TASK-9 / decision-1: rooms already warned that they are plaintext
+        # (exactly one warning per room, on the first plaintext room send).
+        self._room_plaintext_warned: set[str] = set()
         # MUC rooms (TASK-7): bare JIDs of the groupchat rooms this adapter
         # joins (configured via XMPP_ALLOWED_ROOMS). Inbound groupchat stanzas
         # route as chat_type="group" with chat_id = room bare JID and user_id =
@@ -1018,9 +1021,20 @@ class XMPPAdapter(BasePlatformAdapter):
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
 
         recipient_bare = str(recipient.bare)
-        force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        is_room = self._is_room(recipient_bare)
+        # TASK-9 / decision-1: MUC rooms are PLAINTEXT by default — no OMEMO
+        # encrypt attempt unless XMPP_ROOM_OMEMO=true opts the room in, and the
+        # opt-in path FAILS CLOSED on encryption error (never a silent
+        # plaintext fallback). DM behavior is unchanged: force_omemo for
+        # _omemo_chats DMs, fail-closed.
+        if is_room:
+            force_omemo = self.omemo_enabled and _parse_bool(
+                _get_scoped_secret("XMPP_ROOM_OMEMO"), False
+            )
+        else:
+            force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
         # TASK-7: replies to a tracked MUC room go out as groupchat stanzas.
-        mtype = "groupchat" if self._is_room(recipient_bare) else "chat"
+        mtype = "groupchat" if is_room else "chat"
 
         last_msg_id: Optional[str] = None
         try:
@@ -1035,7 +1049,9 @@ class XMPPAdapter(BasePlatformAdapter):
                 # comment at the end of this method).
 
                 omemo = self._omemo_plugin()
-                if omemo is not None and self.omemo_enabled:
+                # Rooms never attempt OMEMO unless opted in (decision-1); DMs
+                # keep the existing opportunistic encrypt-when-possible path.
+                if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
                     try:
                         # Match slixmpp-omemo echo client: set explicit to/from on the stanza
                         msg.set_to(recipient)
@@ -1081,6 +1097,14 @@ class XMPPAdapter(BasePlatformAdapter):
                     logger.error("XMPP: OMEMO encryption required for %s but no encrypted stanza produced", recipient)
                     return SendResult(success=False, error="OMEMO encryption required but no encrypted stanza produced")
 
+                if is_room and recipient_bare not in self._room_plaintext_warned:
+                    # decision-1: rooms are plaintext by default; warn once per room.
+                    self._room_plaintext_warned.add(recipient_bare)
+                    logger.warning(
+                        "XMPP: room %s is plaintext by default (OMEMO for rooms is "
+                        "opt-in via XMPP_ROOM_OMEMO=true)",
+                        recipient_bare,
+                    )
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
                 logger.debug("XMPP: plaintext message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
@@ -2128,9 +2152,17 @@ class XMPPAdapter(BasePlatformAdapter):
                     return
 
             # Remember that this chat is OMEMO-active so all replies are encrypted.
+            # TASK-9 / decision-1: for a groupchat stanza sender_bare is the ROOM
+            # bare JID; an inbound encrypted room stanza is still decrypted
+            # best-effort above but must NOT mark the room OMEMO-active unless
+            # XMPP_ROOM_OMEMO=true (rooms are plaintext by default). DM
+            # accounting is unchanged.
             if encrypted and sender_bare not in self._omemo_chats:
-                self._omemo_chats.add(sender_bare)
-                logger.debug("XMPP: chat %s added to OMEMO-active set", sender_bare)
+                if not is_groupchat or _parse_bool(
+                    _get_scoped_secret("XMPP_ROOM_OMEMO"), False
+                ):
+                    self._omemo_chats.add(sender_bare)
+                    logger.debug("XMPP: chat %s added to OMEMO-active set", sender_bare)
             elif not encrypted and sender_bare in self._omemo_chats:
                 # If the contact downgrades to plaintext, stop forcing OMEMO.
                 self._omemo_chats.discard(sender_bare)

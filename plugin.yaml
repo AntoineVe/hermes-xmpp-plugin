@@ -54,6 +54,14 @@ optional_env:
     description: "Auto-trust new OMEMO devices (default true). Set false to require manual trust."
     prompt: "Auto-trust new OMEMO devices? (true/false)"
     password: false
+  - name: XMPP_ROOM_OMEMO
+    description: "Attempt OMEMO encryption in MUC rooms (default false: rooms are plaintext; fail-closed on error)"
+    prompt: "OMEMO in MUC rooms? (true/false)"
+    password: false
+  - name: XMPP_ALLOW_BOTS
+    description: "Admit bot senders in rooms: mentions (default) or all"
+    prompt: "Allow bots in rooms? (mentions/all)"
+    password: false
   - name: XMPP_AVATAR_PATH
     description: "Path to an image file to publish as the bot's XMPP avatar (optional)"
     prompt: "Avatar image path (optional)"
