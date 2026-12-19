@@ -1587,7 +1587,9 @@ class XMPPAdapter(BasePlatformAdapter):
 
         force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
         try:
-            msg = self.client.make_message(mto=recipient, mtype="chat")
+            # TASK-11: corrections to a tracked MUC room go out as groupchat (same switch as _send_text).
+            mtype = "groupchat" if self._is_room(recipient_bare) else "chat"
+            msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["body"] = content
             msg["id"] = self.client.new_id()
             # Attach the correction element targeting the original stanza id.
