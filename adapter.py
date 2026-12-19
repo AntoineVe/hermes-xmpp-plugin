@@ -67,6 +67,18 @@ def _parse_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
+def _is_mentioned(body: str, nick: str) -> bool:
+    """Return True when ``f"@{nick}"`` appears in ``body`` (case-insensitive).
+
+    TASK-8 mention gate for MUC groupchat messages: a room message reaches
+    the bot only when it mentions the bot's MUC nick, unless
+    XMPP_ALLOW_BOTS=all.
+    """
+    if not body or not nick:
+        return False
+    return f"@{nick}".lower() in str(body).lower()
+
+
 def _guess_content_type(data: bytes) -> str:
     """Inspect file magic bytes to determine the real content type."""
     if len(data) < 4:
@@ -1969,6 +1981,34 @@ class XMPPAdapter(BasePlatformAdapter):
                 self._last_resources[sender_bare] = str(sender_full)
                 chat_id = sender_bare
                 user_id = sender_bare
+            if is_groupchat and self._is_room(room_bare):
+                # TASK-8: bot-loop prevention + mention gate, BEFORE the
+                # dedup/OMEMO/auth/media work. Applies to the rooms this
+                # adapter joined (tracked in _muc_rooms by _join_muc_rooms);
+                # groupchat stanzas from untracked rooms keep the TASK-7
+                # routing behavior. The MUC nick is resolved lazily per
+                # message with the exact same expression _join_muc_rooms
+                # uses (XMPP_MUC_NICK, default "hermes").
+                our_nick = str(_get_scoped_secret("XMPP_MUC_NICK") or "").strip() or "hermes"
+                # (a) Self-echo filter FIRST: drop our own room echo even when
+                # the body mentions us (the bare-JID check below cannot catch
+                # it: for groupchat, sender_bare is the room bare JID).
+                if nick == our_nick:
+                    logger.debug(
+                        "XMPP: _on_message returning - self-echo from our MUC nick %s in %s",
+                        nick, room_bare,
+                    )
+                    return
+                # (b) Mention gate: unless XMPP_ALLOW_BOTS=all, only process
+                # room messages that mention us, so several bots sharing a
+                # room do not answer each other forever.
+                allow_bots = str(_get_scoped_secret("XMPP_ALLOW_BOTS") or "").strip().lower()
+                if allow_bots != "all" and not _is_mentioned(msg.get("body", ""), our_nick):
+                    logger.debug(
+                        "XMPP: _on_message returning - room message from %s in %s does not mention @%s",
+                        nick, room_bare, our_nick,
+                    )
+                    return
             if sender_bare == JID(self.user_jid).bare:
                 logger.debug("XMPP: _on_message returning - self-message from %s", sender_bare)
                 return
