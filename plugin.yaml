@@ -34,6 +34,14 @@ optional_env:
     description: "Allow any XMPP user to talk to the bot (dev only)"
     prompt: "Allow all users? (true/false)"
     password: false
+  - name: XMPP_ALLOWED_ROOMS
+    description: "Comma-separated MUC room JIDs the bot may join"
+    prompt: "Allowed MUC rooms (comma-separated)"
+    password: false
+  - name: XMPP_MUC_NICK
+    description: "Nickname in MUC rooms (default: hermes)"
+    prompt: "MUC nickname"
+    password: false
   - name: XMPP_HOME_CHANNEL
     description: "Default JID for cron / notification delivery"
     prompt: "XMPP home JID"

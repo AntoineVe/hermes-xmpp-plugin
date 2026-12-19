@@ -425,6 +425,12 @@ class XMPPAdapter(BasePlatformAdapter):
         # Track bare JIDs that have sent us OMEMO-encrypted messages so replies
         # to those chats are always encrypted rather than falling back to plaintext.
         self._omemo_chats: set[str] = set()
+        # MUC rooms (TASK-7): bare JIDs of the groupchat rooms this adapter
+        # joins (configured via XMPP_ALLOWED_ROOMS). Inbound groupchat stanzas
+        # route as chat_type="group" with chat_id = room bare JID and user_id =
+        # the sender's nick; outbound sends to a tracked room go out as
+        # mtype="groupchat" addressed to the room bare JID.
+        self._muc_rooms: set[str] = set()
         # Per-chat last-sent stanza id. XEP-0308 Last Message Correction can only
         # replace the immediately previous message, so edit_message must refuse
         # to correct anything that is no longer the most recent message we sent
@@ -541,6 +547,7 @@ class XMPPAdapter(BasePlatformAdapter):
             self.client.register_plugin("xep_0363")  # HTTP File Upload
             self.client.register_plugin("xep_0199")  # XMPP Ping
             self.client.register_plugin("xep_0308")  # Last Message Correction
+            self.client.register_plugin("xep_0045")  # Multi-User Chat (TASK-7)
 
             if self.omemo_enabled:
                 from hermes_constants import get_hermes_home
@@ -598,6 +605,9 @@ class XMPPAdapter(BasePlatformAdapter):
             self._last_activity = asyncio.get_event_loop().time()
             self._keepalive_task = asyncio.create_task(self._keepalive_loop())
 
+            # TASK-7: join the configured MUC rooms now that the session is up.
+            await self._join_muc_rooms()
+
             # Finish slow setup in the background so connect() returns quickly.
             asyncio.create_task(self._finish_setup())
             return True
@@ -605,6 +615,50 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.error("XMPP: failed to connect as %s - %s", self.user_jid, e)
             self._set_fatal_error("connect_failed", str(e), retryable=True)
             return False
+
+    async def _join_muc_rooms(self) -> None:
+        """Join every MUC room configured in XMPP_ALLOWED_ROOMS (TASK-7).
+
+        Reads the comma-separated room list and the MUC nick (default
+        "hermes") through the scoped secret getter, tracks each room bare JID
+        in ``_muc_rooms`` and joins via the client's xep_0045 plugin. Every
+        failure is logged and swallowed so a bad room never crashes connect().
+        """
+        try:
+            raw_rooms = _get_scoped_secret("XMPP_ALLOWED_ROOMS") or ""
+            nick = str(_get_scoped_secret("XMPP_MUC_NICK") or "").strip() or "hermes"
+            rooms = [r.strip() for r in str(raw_rooms).split(",") if r.strip()]
+            if not rooms:
+                return
+            if self.client is None:
+                logger.warning("XMPP: cannot join MUC rooms, client not connected")
+                return
+            try:
+                muc = self.client.plugin["xep_0045"]
+            except Exception:
+                muc = None
+            if muc is None or not hasattr(muc, "join_muc"):
+                logger.warning(
+                    "XMPP: xep_0045 (MUC) plugin unavailable; rooms tracked but not joined"
+                )
+            for room in rooms:
+                try:
+                    room_bare = str(JID(room).bare)
+                except Exception as exc:
+                    logger.warning("XMPP: invalid MUC room JID %r: %s", room, exc)
+                    continue
+                self._muc_rooms.add(room_bare)
+                if muc is None or not hasattr(muc, "join_muc"):
+                    continue
+                try:
+                    muc.join_muc(room_bare, nick)
+                    logger.info("XMPP: joined MUC room %s as %s", room_bare, nick)
+                except Exception as exc:
+                    logger.warning("XMPP: failed to join MUC room %s: %s", room_bare, exc)
+            if self._muc_rooms:
+                logger.info("XMPP: tracking MUC rooms: %s", sorted(self._muc_rooms))
+        except Exception as exc:
+            logger.warning("XMPP: _join_muc_rooms failed: %s", exc)
 
     async def _watch_client_future(self, future) -> None:
         """Wait for slixmpp's connection future and trigger reconnect if it exits."""
@@ -784,6 +838,10 @@ class XMPPAdapter(BasePlatformAdapter):
 
     # -- Sending ---------------------------------------------------------------
 
+    def _is_room(self, chat_id: str) -> bool:
+        """True when ``chat_id`` is a tracked MUC room bare JID (TASK-7)."""
+        return chat_id in self._muc_rooms
+
     def _resolve_recipient(self, chat_id: str) -> tuple[JID, str]:
         """Resolve ``chat_id`` to the JID to send to, plus its bare form.
 
@@ -795,7 +853,11 @@ class XMPPAdapter(BasePlatformAdapter):
         """
         recipient = JID(chat_id)
         recipient_bare = str(recipient.bare)
-        if recipient_bare in self._omemo_chats:
+        if self._is_room(recipient_bare):
+            # MUC room (TASK-7): always address the room bare JID (never a
+            # cached nick resource) so the groupchat stanza reaches the room.
+            recipient = JID(recipient_bare)
+        elif recipient_bare in self._omemo_chats:
             recipient = JID(recipient_bare)
             logger.debug("XMPP: using bare JID for OMEMO chat %s", recipient_bare)
         else:
@@ -945,11 +1007,13 @@ class XMPPAdapter(BasePlatformAdapter):
 
         recipient_bare = str(recipient.bare)
         force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        # TASK-7: replies to a tracked MUC room go out as groupchat stanzas.
+        mtype = "groupchat" if self._is_room(recipient_bare) else "chat"
 
         last_msg_id: Optional[str] = None
         try:
             for i, chunk in enumerate(chunks):
-                msg = self.client.make_message(mto=recipient, mtype="chat")
+                msg = self.client.make_message(mto=recipient, mtype=mtype)
                 msg["body"] = chunk
                 msg["id"] = self.client.new_id()
                 last_msg_id = msg["id"]
@@ -1058,7 +1122,9 @@ class XMPPAdapter(BasePlatformAdapter):
         if not url:
             return SendResult(success=False, error="HTTP file upload failed")
 
-        msg = self.client.make_message(mto=recipient, mtype="chat")
+        # TASK-7: media for a tracked MUC room goes out as a groupchat stanza.
+        mtype = "groupchat" if self._is_room(str(recipient.bare)) else "chat"
+        msg = self.client.make_message(mto=recipient, mtype=mtype)
         msg["body"] = caption if caption else url
         msg["id"] = self.client.new_id()
 
@@ -1102,7 +1168,9 @@ class XMPPAdapter(BasePlatformAdapter):
         if not url:
             return SendResult(success=False, error="HTTP file upload failed")
 
-        msg = self.client.make_message(mto=recipient, mtype="chat")
+        # TASK-7: media for a tracked MUC room goes out as a groupchat stanza.
+        mtype = "groupchat" if self._is_room(str(recipient.bare)) else "chat"
+        msg = self.client.make_message(mto=recipient, mtype=mtype)
         msg["body"] = caption if caption else url
         msg["id"] = self.client.new_id()
 
@@ -1520,7 +1588,8 @@ class XMPPAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=str(exc))
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
-        return {"name": chat_id, "type": "dm"}
+        # TASK-7: tracked MUC rooms report as group chats.
+        return {"name": chat_id, "type": "group" if self._is_room(chat_id) else "dm"}
 
     async def _download_url(self, url: str) -> Optional[bytes]:
         try:
@@ -1875,8 +1944,12 @@ class XMPPAdapter(BasePlatformAdapter):
 
     async def _on_message(self, msg: Message):
         try:
-            if msg["type"] not in ("chat", "normal"):
+            stanza_type = msg["type"]
+            if stanza_type not in ("chat", "normal", "groupchat"):
                 return
+            # TASK-7: MUC groupchat stanzas route as "group" events — the chat
+            # is the room bare JID and the user is the sender's nick (resource).
+            is_groupchat = stanza_type == "groupchat"
 
             logger.debug("XMPP: _on_message fired type=%s from=%s", msg.get("type", ""), msg["from"])
             sender_jid = msg["from"]
@@ -1885,7 +1958,17 @@ class XMPPAdapter(BasePlatformAdapter):
                 return
             sender_full = JID(sender_jid)
             sender_bare = str(sender_full.bare)
-            self._last_resources[sender_bare] = str(sender_full)
+            if is_groupchat:
+                room_bare = sender_bare
+                nick = str(sender_full.resource or "")
+                chat_id = room_bare
+                user_id = nick
+                # Do not cache the nick as a routable resource for the room
+                # bare JID: replies must address the room, not room/nick.
+            else:
+                self._last_resources[sender_bare] = str(sender_full)
+                chat_id = sender_bare
+                user_id = sender_bare
             if sender_bare == JID(self.user_jid).bare:
                 logger.debug("XMPP: _on_message returning - self-message from %s", sender_bare)
                 return
@@ -1900,7 +1983,13 @@ class XMPPAdapter(BasePlatformAdapter):
                 origin_el = msg.xml.find(".//{urn:xmpp:origin-id:0}origin-id")
                 if origin_el is not None and origin_el.get("id"):
                     stanza_id = f"origin:{origin_el.get('id')}"
-            dedup_key = f"{sender_bare}|{stanza_id}" if stanza_id else ""
+            if is_groupchat:
+                # TASK-7: include the nick so two users in the same room
+                # sending the same stanza id are distinct, while a replay from
+                # the same nick is dropped.
+                dedup_key = f"{room_bare}|{nick}|{stanza_id}" if stanza_id else ""
+            else:
+                dedup_key = f"{sender_bare}|{stanza_id}" if stanza_id else ""
             if self._dedup.is_duplicate(dedup_key):
                 logger.debug("XMPP: dropping duplicate/replayed message id=%s from %s", stanza_id, sender_bare)
                 return
@@ -2131,11 +2220,11 @@ class XMPPAdapter(BasePlatformAdapter):
                     media_types = [content_type]
 
             source = self.build_source(
-                chat_id=sender_bare,
-                chat_name=sender_bare,
-                chat_type="dm",
-                user_id=sender_bare,
-                user_name=sender_bare,
+                chat_id=chat_id,
+                chat_name=chat_id,
+                chat_type="group" if is_groupchat else "dm",
+                user_id=user_id,
+                user_name=user_id,
                 thread_id=None,
             )
 
@@ -2382,6 +2471,8 @@ def register(ctx):
         standalone_sender_fn=_standalone_send,
         allowed_users_env="XMPP_ALLOWED_USERS",
         allow_all_env="XMPP_ALLOW_ALL_USERS",
+        group_allowed_chats_env="XMPP_ALLOWED_ROOMS",
+        allow_bots_env="XMPP_ALLOW_BOTS",
         max_message_length=2000,
         display_overrides={"tool_progress_grouping": "separate"},
         emoji="💬",
