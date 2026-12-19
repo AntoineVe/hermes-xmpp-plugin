@@ -6,7 +6,7 @@ description: >
   XMPP gateway adapter for Hermes Agent.
   Connects to an XMPP server and relays messages between XMPP users
   and the Hermes agent. OMEMO end-to-end encryption is enabled by default
-  when slixmpp-omemo is installed.
+  when slixmpp-omemo is installed. OMEMO requires: pip install slixmpp-omemo.
 author: rebelcommand
 requires_env:
   - name: XMPP_USER_JID
@@ -54,5 +54,3 @@ optional_env:
     description: "Allow inbound media to be downloaded from private/link-local/loopback addresses (default: false)"
     prompt: "Allow private-network media downloads? (true/false)"
     password: false
-install_hint: "Talk to Hermes over XMPP"
-omemo_install_hint: "pip install slixmpp-omemo"

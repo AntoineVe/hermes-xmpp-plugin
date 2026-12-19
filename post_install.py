@@ -4,20 +4,20 @@
 Run this AFTER ``hermes plugins install`` to finish what the native installer
 leaves alone:
 
-  * set ``display.platforms.xmpp.tool_progress_grouping: separate`` so tool
-    progress arrives as one message per tool call (XMPP cannot edit a growing
-    bubble, so the gateway's ``accumulate`` default does not work here)
   * prompt for an optional bot avatar and store it in the profile .env
 
 Everything else is handled natively: credentials and Python dependencies are
-installed by ``hermes plugins install``, and the enablement key comes from
-``--enable``. Access control is managed by Hermes core (the allowlist env var
-or DM pairing codes), not this script.
+installed by ``hermes plugins install``, the enablement key comes from
+``--enable``, and the tool-progress grouping (one message per tool call,
+which XMPP needs because it cannot edit a growing bubble) is declared by the
+plugin itself via ``display_overrides`` in ``register_platform``. Access
+control is managed by Hermes core (the allowlist env var or DM pairing
+codes), not this script.
 
 Usage:
     python3 post_install.py [options]
 
-Safe to re-run: an existing tool-progress value and avatar are preserved.
+Safe to re-run: an existing avatar is preserved.
 """
 
 from __future__ import annotations
@@ -32,8 +32,6 @@ from typing import NoReturn
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from hermes_xmpp_plugin_common import (  # noqa: E402
-    add_xmpp_display_defaults,
-    backup_file,
     get_hermes_home,
     get_profile_dir,
     validate_avatar_path,
@@ -88,7 +86,6 @@ def main(argv=None) -> int:
     except FileNotFoundError as exc:
         fail(str(exc))
 
-    config_path = profile_dir / "config.yaml"
     env_path = profile_dir / ".env"
 
     print("=" * 60)
@@ -97,20 +94,7 @@ def main(argv=None) -> int:
     print(f"Hermes home:   {hermes_home}")
     print(f"Profile dir:   {profile_dir}")
 
-    # 1. Tool-progress grouping (the one display default XMPP needs).
-    if not config_path.exists():
-        fail(f"config not found: {config_path}")
-    backup_path = backup_file(config_path, ".postinstall-backup")
-    print(f"Backed up config to {backup_path}")
-    text = config_path.read_text()
-    new_text = add_xmpp_display_defaults(text)
-    if new_text != text:
-        config_path.write_text(new_text)
-        print("Tool progress set to one message per tool (XMPP cannot edit messages).")
-    else:
-        print("Tool progress already configured.")
-
-    # 2. Optional avatar (nicety). When there is no terminal (headless install
+    # 1. Optional avatar (nicety). When there is no terminal (headless install
     # or a piped run), skip the prompt silently and keep any existing avatar.
     existing = _read_avatar(env_path)
     avatar = existing

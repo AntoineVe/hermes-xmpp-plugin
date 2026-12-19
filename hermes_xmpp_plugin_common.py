@@ -95,88 +95,6 @@ def _find_block_bounds(text: str, key: str) -> tuple[int, int]:
     return start, end
 
 
-def add_xmpp_display_defaults(config_text: str) -> str:
-    """Ensure XMPP uses one-message-per-tool progress (no XEP-0308 edits).
-
-    The gateway's default tool-progress grouping is ``accumulate`` (edit one
-    growing bubble). XMPP's only edit primitive, XEP-0308 Last Message
-    Correction, can replace only the immediately-previous message, so an
-    accumulate bubble is refused (``not the last message``) whenever
-    commentary, an OMEMO re-key stanza, or media lands between tool calls.
-    ``separate`` renders each tool as its own message with no edits, which is
-    the only grouping XMPP can deliver reliably.
-
-    Writes ``display.platforms.xmpp.tool_progress_grouping: separate``. An
-    existing explicit user value is preserved (overwrite=False), so this never
-    clobbers a deliberate choice.
-    """
-    key = "tool_progress_grouping"
-    value = "separate"
-
-    # Already set anywhere under display.platforms.xmpp -> leave untouched.
-    if _nested_key_exists(config_text, ("display", "platforms", "xmpp"), key):
-        return config_text
-
-    lines = config_text.splitlines()
-
-    # Ensure the top-level display: block.
-    dstart, dend = _find_block_bounds(config_text, "display")
-    if dstart < 0:
-        block = (
-            "display:\n"
-            "  platforms:\n"
-            "    xmpp:\n"
-            f"      {key}: {value}\n"
-        )
-        return config_text.rstrip() + "\n\n" + block + "\n"
-
-    dlines = lines[dstart:dend]
-    disp_body = _body_indent(dlines) or 2
-
-    # Find platforms: sub-block inside display, if any.
-    pstart, pend = _find_indented_block(dlines, "platforms")
-    if pstart < 0:
-        sub = (
-            f"{' ' * disp_body}platforms:\n"
-            f"{' ' * (disp_body + 2)}xmpp:\n"
-            f"{' ' * (disp_body + 4)}{key}: {value}\n"
-        )
-        dlines = dlines[:] + sub.splitlines()
-        lines[dstart:dend] = dlines
-        return "\n".join(lines) + "\n"
-
-    plines = dlines[pstart:pend]
-    plat_body = _body_indent(plines) or (disp_body + 2)
-
-    # Find xmpp: sub-block inside platforms, if any.
-    xstart, xend = _find_indented_block(plines, "xmpp")
-    if xstart < 0:
-        sub = (
-            f"{' ' * plat_body}xmpp:\n"
-            f"{' ' * (plat_body + 2)}{key}: {value}\n"
-        )
-        plines = plines[:] + sub.splitlines()
-    else:
-        xlines = plines[xstart:xend]
-        xbody = _body_indent(xlines) or (plat_body + 2)
-        if _block_has_key(xlines, key):
-            return config_text
-        xlines = xlines[:] + [f"{' ' * xbody}{key}: {value}"]
-        plines[xstart:xend] = xlines
-
-    dlines[pstart:pend] = plines
-    lines[dstart:dend] = dlines
-    return "\n".join(lines) + "\n"
-
-
-def _body_indent(block_lines: list) -> int | None:
-    """Indent of the first non-empty body line (keys inside a block)."""
-    for ln in block_lines[1:]:
-        if ln.strip():
-            return len(ln) - len(ln.lstrip())
-    return None
-
-
 def _find_indented_block(lines: list, key: str) -> tuple[int, int]:
     """Locate an INDENTED ``key:`` sub-block within ``lines``; returns (start, end)."""
     for i, line in enumerate(lines):
@@ -194,22 +112,6 @@ def _find_indented_block(lines: list, key: str) -> tuple[int, int]:
                 break
         return i, end
     return -1, -1
-
-
-def _block_has_key(lines: list, key: str) -> bool:
-    return any(re.match(rf"^\s+{re.escape(key)}:", ln) for ln in lines)
-
-
-def _nested_key_exists(config_text: str, path: tuple, key: str) -> bool:
-    """True when ``path[0].path[1]...path[n].<key>`` exists (each level indented)."""
-    lines = config_text.splitlines()
-    cur = lines
-    for level in path:
-        start, end = _find_indented_block(cur, level)
-        if start < 0:
-            return False
-        cur = cur[start:end]
-    return _block_has_key(cur, key)
 
 
 def validate_avatar_path(path: str) -> tuple[bool, str]:

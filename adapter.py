@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import os
 import re
+import shutil
 import socket
 import uuid
 import xml.etree.ElementTree as ET
@@ -31,6 +32,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.helpers import MessageDeduplicator, platform_http_client
 from PIL import Image
+from plugins.plugin_storage import plugin_data_dir
 from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.base import register_plugin
 from slixmpp.stanza import Message
@@ -543,7 +545,17 @@ class XMPPAdapter(BasePlatformAdapter):
             if self.omemo_enabled:
                 from hermes_constants import get_hermes_home
 
-                self.omemo_storage_path = get_hermes_home() / "sessions" / "omemo.json"
+                # v1.0.7 convention: OMEMO state lives under the plugin-data
+                # directory. Migrate the legacy store on first run so existing
+                # keys/sessions are kept.
+                new_path = plugin_data_dir("xmpp-platform") / "omemo.json"
+                legacy_path = get_hermes_home() / "sessions" / "omemo.json"
+                if not new_path.exists() and legacy_path.exists():
+                    shutil.copy2(legacy_path, new_path)
+                    logger.info(
+                        "XMPP: migrated OMEMO store from %s to %s", legacy_path, new_path
+                    )
+                self.omemo_storage_path = new_path
                 self.client.add_event_handler(
                     "omemo_initialized", self._omemo_initialized
                 )
@@ -2368,7 +2380,8 @@ def register(ctx):
         standalone_sender_fn=_standalone_send,
         allowed_users_env="XMPP_ALLOWED_USERS",
         allow_all_env="XMPP_ALLOW_ALL_USERS",
-        max_message_length=4096,
+        max_message_length=2000,
+        display_overrides={"tool_progress_grouping": "separate"},
         emoji="💬",
         pii_safe=False,
         allow_update_command=True,

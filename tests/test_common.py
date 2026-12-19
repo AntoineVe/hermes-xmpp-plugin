@@ -5,7 +5,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hermes_xmpp_plugin_common import (  # noqa: E402
-    add_xmpp_display_defaults,
     backup_file,
     get_hermes_home,
     get_profile_dir,
@@ -48,62 +47,6 @@ def test_backup_file(tmp_path):
     backup = backup_file(config, ".bak")
     assert backup.exists()
     assert backup.read_text() == "x: 1\n"
-
-
-def test_add_xmpp_display_defaults_creates_nested_block():
-    """Fresh config gets display.platforms.xmpp.tool_progress_grouping: separate."""
-    result = add_xmpp_display_defaults("")
-    import yaml
-
-    parsed = yaml.safe_load(result)
-    assert parsed["display"]["platforms"]["xmpp"]["tool_progress_grouping"] == "separate"
-
-
-def test_add_xmpp_display_defaults_appends_to_existing_display():
-    """An existing display block (with other keys) gains the nested xmpp key."""
-    config = "display:\n  compact: false\n  streaming: true\n"
-    result = add_xmpp_display_defaults(config)
-    import yaml
-
-    parsed = yaml.safe_load(result)
-    assert parsed["display"]["compact"] is False
-    assert parsed["display"]["platforms"]["xmpp"]["tool_progress_grouping"] == "separate"
-
-
-def test_add_xmpp_display_defaults_preserves_existing_value():
-    """An explicit user value (accumulate) is left untouched."""
-    config = (
-        "display:\n"
-        "  platforms:\n"
-        "    xmpp:\n"
-        "      tool_progress_grouping: accumulate\n"
-    )
-    result = add_xmpp_display_defaults(config)
-    assert "tool_progress_grouping: accumulate" in result
-    assert "tool_progress_grouping: separate" not in result
-
-
-def test_add_xmpp_display_defaults_idempotent():
-    """Running twice yields the same result (no duplicate keys)."""
-    once = add_xmpp_display_defaults("display:\n  compact: false\n")
-    twice = add_xmpp_display_defaults(once)
-    assert once == twice
-
-
-def test_add_xmpp_display_defaults_not_in_platforms_xmpp():
-    """The display key must NOT leak into the top-level platforms.xmpp block."""
-    config = (
-        "platforms:\n"
-        "  xmpp:\n"
-        "    enabled: true\n"
-        "    omemo_enabled: true\n"
-    )
-    result = add_xmpp_display_defaults(config)
-    import yaml
-
-    parsed = yaml.safe_load(result)
-    assert "tool_progress_grouping" not in parsed["platforms"]["xmpp"]
-    assert parsed["display"]["platforms"]["xmpp"]["tool_progress_grouping"] == "separate"
 
 
 def test_validate_avatar_path(tmp_path):

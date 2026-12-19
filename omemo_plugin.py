@@ -159,11 +159,13 @@ class HermesOMEMO(XEP_0384):
     def __init__(self, xmpp, config: dict):
         super().__init__(xmpp, config)
 
-        from hermes_constants import get_hermes_home
+        from plugins.plugin_storage import plugin_data_dir
 
         self._allow_untrusted = bool(config.get("allow_untrusted", True))
-        self._storage_path = Path(config.get("storage_path")) or (
-            get_hermes_home() / "sessions" / "omemo.json"
+        self._storage_path = (
+            Path(config["storage_path"])
+            if config.get("storage_path")
+            else plugin_data_dir("xmpp-platform") / "omemo.json"
         )
         self._storage = JSONFileStorage(self._storage_path)
         # Repair the store before the OMEMO session manager builds: an

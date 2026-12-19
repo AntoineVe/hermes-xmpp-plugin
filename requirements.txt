@@ -1,6 +1,0 @@
-# Core dependencies for the Hermes XMPP platform plugin
-slixmpp
-httpx
-Pillow
-cryptography
-slixmpp-omemo

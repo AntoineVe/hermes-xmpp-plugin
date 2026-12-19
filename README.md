@@ -62,14 +62,11 @@ The installer clones the repository into a temporary directory, copies the plugi
 python3 ~/.hermes/plugins/xmpp-platform/post_install.py
 ```
 
-`post_install.py` completes what the core installer intentionally leaves alone:
+`post_install.py` completes what the core installer intentionally leaves alone: it prompts for an optional bot avatar path and writes `XMPP_AVATAR_PATH` to `~/.hermes/.env`.
 
-1. Sets `display.platforms.xmpp.tool_progress_grouping: separate` in `config.yaml` (after backing the file up), so tool progress arrives as one message per tool call. This is the one display default XMPP needs and that the core installer does not set.
-2. Prompts for an optional bot avatar path and writes `XMPP_AVATAR_PATH` to `~/.hermes/.env`.
+The tool-progress grouping (one message per tool call, which XMPP needs because it cannot edit a growing bubble) is declared by the plugin itself via `display_overrides` in `register_platform`, so no `config.yaml` write is needed. Everything else is handled natively by `hermes plugins install` (credentials and Python dependencies) or by Hermes core (access control via the allowlist env var or DM pairing codes).
 
-Everything else is handled natively by `hermes plugins install` (credentials and Python dependencies) or by Hermes core (access control via the allowlist env var or DM pairing codes).
-
-It is safe to re-run: existing `.env` values win and config defaults are only added when missing.
+It is safe to re-run: an existing avatar is preserved.
 
 ### 3. Restart the gateway
 
@@ -89,7 +86,7 @@ hermes -p my-bot gateway restart
 
 Post-install reads the active profile's config and `.env`; pass `--profile my-bot` (or `--hermes-home`) if you want it explicit.
 
-When there is no terminal, post-install sets the tool-progress key and skips the optional avatar prompt silently (keeping any existing avatar), so the same command works for headless installs with no extra flag.
+When there is no terminal, post-install skips the optional avatar prompt silently (keeping any existing avatar), so the same command works for headless installs with no extra flag.
 
 ## Upgrading
 
@@ -110,7 +107,7 @@ Nothing in your configuration is touched by an upgrade. Settings live in `config
 
 ## Configuration
 
-The plugin needs no `platforms.xmpp` block in `config.yaml` by default. OMEMO is enabled in the adapter (no config key required), the platform self-enables from your credentials, and `allow_all_users` defaults to deny-all (off). The only config key `post_install.py` writes is:
+The plugin needs no `platforms.xmpp` block in `config.yaml` by default. OMEMO is enabled in the adapter (no config key required), the platform self-enables from your credentials, and `allow_all_users` defaults to deny-all (off). The tool-progress display default is declared by the plugin itself (`display_overrides` in `register_platform`); override it in `config.yaml` only if you want a different value:
 
 ```yaml
 display:
@@ -164,7 +161,7 @@ To require manual trust before replying to a new device, set `XMPP_OMEMO_ALLOW_U
 
 ### Key storage
 
-OMEMO identity keys, sessions, device bundles, and trust decisions are stored in a single JSON file created automatically at `~/.hermes/sessions/omemo.json`.
+OMEMO identity keys, sessions, device bundles, and trust decisions are stored in a single JSON file created automatically at `~/.hermes/plugin-data/xmpp-platform/omemo.json`. Older installs used `~/.hermes/sessions/omemo.json`; the adapter migrates that file to the new location automatically on first run.
 
 ### Disabling OMEMO
 
@@ -225,7 +222,7 @@ hermes plugins remove xmpp-platform
 hermes gateway restart
 ```
 
-`post_uninstall.py` removes the `display.platforms.xmpp.tool_progress_grouping` key, the stale `xmpp-platform` entries in `plugins.enabled`/`plugins.disabled`, and (with `--omemo`) the OMEMO key store at `sessions/omemo.json`. It deliberately leaves the `XMPP_*` variables in `.env` and any core pairing grants; it prints the commands to delete those by hand if you want them fully gone.
+`post_uninstall.py` removes the `display.platforms.xmpp.tool_progress_grouping` key (left behind by older installs), the stale `xmpp-platform` entries in `plugins.enabled`/`plugins.disabled`, and (with `--omemo`) the OMEMO key store at `plugin-data/xmpp-platform/omemo.json` (plus the legacy `sessions/omemo.json`). It deliberately leaves the `XMPP_*` variables in `.env` and any core pairing grants; it prints the commands to delete those by hand if you want them fully gone.
 
 ## Development
 
