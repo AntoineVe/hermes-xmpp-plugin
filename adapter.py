@@ -29,6 +29,7 @@ from gateway.platforms.base import (
     cache_media_bytes,
     validate_inbound_media_size,
 )
+from gateway.platforms.helpers import platform_http_client
 from PIL import Image
 from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.base import register_plugin
@@ -298,6 +299,21 @@ def _media_download_blocked(url: str) -> bool:
     return _is_blocked_ssrf_url(url)
 
 
+def _build_http_client() -> httpx.AsyncClient:
+    """HTTP client for media downloads.
+
+    By default this is the Hermes core SSRF-safe client: connect-time address
+    validation plus a per-redirect-hop ``ssrf_redirect_guard`` response hook,
+    so a public URL cannot 302 the fetch to an internal address (cloud
+    metadata endpoints, the local network, etc.). An operator who self-hosts
+    their XMPP upload service on a private network can opt out with
+    ``XMPP_ALLOW_PRIVATE_DOWNLOADS=true``, which returns a plain client.
+    """
+    if _parse_bool(_get_scoped_secret("XMPP_ALLOW_PRIVATE_DOWNLOADS"), False):
+        return httpx.AsyncClient(timeout=300.0, follow_redirects=True)
+    return platform_http_client(timeout=300.0)
+
+
 class XMPPAdapter(BasePlatformAdapter):
     """
     XMPP Platform Adapter for Hermes.
@@ -377,7 +393,7 @@ class XMPPAdapter(BasePlatformAdapter):
         self._session_started_event = asyncio.Event()
         self.client: Optional[ClientXMPP] = None
         self._roster_request: Optional[asyncio.Future] = None
-        self._http = httpx.AsyncClient(timeout=300.0, follow_redirects=True)
+        self._http = _build_http_client()
         self._keepalive_task: Optional[asyncio.Task] = None
         self._avatar_republish_task: Optional[asyncio.Task] = None
         self._internal_reconnect_task: Optional[asyncio.Task] = None
