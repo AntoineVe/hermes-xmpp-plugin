@@ -29,7 +29,7 @@ from gateway.platforms.base import (
     cache_media_bytes,
     validate_inbound_media_size,
 )
-from gateway.platforms.helpers import platform_http_client
+from gateway.platforms.helpers import MessageDeduplicator, platform_http_client
 from PIL import Image
 from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.base import register_plugin
@@ -401,6 +401,11 @@ class XMPPAdapter(BasePlatformAdapter):
         self._last_activity: float = 0.0
         self._ping_interval = 30.0
         self._ping_timeout = 10.0
+        # Inbound stanza dedup (TASK-6): drops replayed stanzas (MAM replay
+        # after reconnect, XEP-0280 carbons). The attribute name MUST stay
+        # exactly `_dedup`: the gateway runner's carry_inbound_dedup absorbs
+        # same-named MessageDeduplicator attributes across reconnects.
+        self._dedup = MessageDeduplicator(ttl_seconds=600)
 
         # Track chats where the last inbound message was a voice message so we
         # can reply with TTS audio at the end of the agent turn, not on the first
@@ -1870,6 +1875,21 @@ class XMPPAdapter(BasePlatformAdapter):
             self._last_resources[sender_bare] = str(sender_full)
             if sender_bare == JID(self.user_jid).bare:
                 logger.debug("XMPP: _on_message returning - self-message from %s", sender_bare)
+                return
+
+            # Inbound dedup (TASK-6): drop replayed stanzas (MAM replay after
+            # reconnect, XEP-0280 carbons) BEFORE any OMEMO/auth/media work.
+            # A stanza with no id and no XEP-0359 origin-id yields an empty
+            # key; is_duplicate("") is always False, so id-less messages are
+            # never deduplicated.
+            stanza_id = msg.get("id") or ""
+            if not stanza_id:
+                origin_el = msg.xml.find(".//{urn:xmpp:origin-id:0}origin-id")
+                if origin_el is not None and origin_el.get("id"):
+                    stanza_id = f"origin:{origin_el.get('id')}"
+            dedup_key = f"{sender_bare}|{stanza_id}" if stanza_id else ""
+            if self._dedup.is_duplicate(dedup_key):
+                logger.debug("XMPP: dropping duplicate/replayed message id=%s from %s", stanza_id, sender_bare)
                 return
 
             body = msg.get("body", "").strip()
