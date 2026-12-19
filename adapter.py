@@ -33,7 +33,6 @@ from PIL import Image
 from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.base import register_plugin
 from slixmpp.stanza import Message
-from tools.transcription_tools import transcribe_audio
 
 logger = logging.getLogger(__name__)
 
@@ -2051,7 +2050,8 @@ class XMPPAdapter(BasePlatformAdapter):
                     # replace the message content with the transcript.
                     stripped = body.replace(url, "").strip()
                     try:
-                        result = transcribe_audio(media_path)
+                        from speech.transcription.transcriber import transcribe_audio
+                        result = await asyncio.to_thread(transcribe_audio, media_path)
                         if result.get("success"):
                             display_text = result.get("transcript", "(voice message)").strip() or "(voice message)"
                             logger.info(
