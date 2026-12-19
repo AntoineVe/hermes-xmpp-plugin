@@ -909,6 +909,7 @@ class XMPPAdapter(BasePlatformAdapter):
         The full text response has already been delivered by send(); this only
         adds the audio reply. Falls back to doing nothing if TTS fails.
         """
+        # Private seam (no public consume-side TTS API at Hermes v1.0.7; same pattern as the bundled discord adapter). Gated by scripts/audit_plugin_imports.py.
         from tools.tts_tool import check_tts_requirements, text_to_speech_tool
 
         if not check_tts_requirements():
@@ -2098,6 +2099,7 @@ class XMPPAdapter(BasePlatformAdapter):
                     # replace the message content with the transcript.
                     stripped = body.replace(url, "").strip()
                     try:
+                        # Private seam (no public consume-side STT API at Hermes v1.0.7; same pattern as the bundled discord adapter). Gated by scripts/audit_plugin_imports.py.
                         from speech.transcription.transcriber import transcribe_audio
                         result = await asyncio.to_thread(transcribe_audio, media_path)
                         if result.get("success"):

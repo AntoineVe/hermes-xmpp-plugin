@@ -234,6 +234,8 @@ python3 -m pytest
 
 Layout: `plugin.yaml`, `__init__.py`, `adapter.py`, and `omemo_plugin.py` at the repository root are the plugin Hermes installs. `hermes_xmpp_plugin_common.py` holds shared config/`.env` helpers used by `post_install.py` and the tests.
 
+CI also runs a `plugin-guard-v107` job that installs Hermes Agent v1.0.7 from the `v1.0.7` git tag and gates the plugin on the public plugin API: it runs `scripts/audit_plugin_imports.py` (audits every Hermes-core import against `hermes_cli/data/plugin_api.json`, with an explicit justified-exceptions list), `hermes plugins validate . --json`, and `hermes plugins doctor . --ci`. Locally, inside a Hermes Agent install, run `python3 scripts/audit_plugin_imports.py` (use `--root` / `--api-json` to override the scan directory or the API file).
+
 ## License
 
 MIT License - see [LICENSE](LICENSE).

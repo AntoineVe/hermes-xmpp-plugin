@@ -48,3 +48,24 @@ jobs:
           assert 'kind: platform' in text, 'plugin.yaml must declare kind: platform'
           print('Repository root is a valid plugin root')
           "
+
+  plugin-guard-v107:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Hermes Agent v1.0.7 and plugin deps
+        run: python3 -m pip install "git+https://github.com/NousResearch/hermes-agent.git@v1.0.7" && python3 -m pip install .
+
+      - name: Audit plugin imports vs public plugin API
+        run: python3 scripts/audit_plugin_imports.py
+
+      - name: hermes plugins validate
+        run: hermes plugins validate . --json
+
+      - name: hermes plugins doctor
+        run: hermes plugins doctor . --ci
