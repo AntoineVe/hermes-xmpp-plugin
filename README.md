@@ -16,6 +16,7 @@ This repository IS a Hermes plugin: the plugin manifest (`plugin.yaml`), the ada
 - [Upgrading](#upgrading)
 - [Configuration](#configuration)
 - [OMEMO End-to-End Encryption](#omemo-end-to-end-encryption)
+- [MUC Rooms (multi-agent salons)](#muc-rooms-multi-agent-salons)
 - [Voice and Audio](#voice-and-audio)
 - [Avatar](#avatar)
 - [Read Receipts (Chat Markers)](#read-receipts-chat-markers)
@@ -144,6 +145,10 @@ XMPP_AVATAR_PATH="/path/to/avatar.png"
 | `XMPP_AVATAR_PATH` | Path to an avatar image (optional) |
 | `XMPP_HOME_CHANNEL` | Default JID for cron / notifications. Set with `/sethome` in a chat with the bot, or in `.env` yourself. |
 | `XMPP_ALLOW_PRIVATE_DOWNLOADS` | Allow inbound media to be fetched from private/link-local/loopback addresses (default: false). Set `true` only if your XMPP upload service is self-hosted on a private network. |
+| `XMPP_ALLOWED_ROOMS` | Comma-separated room JIDs the bot joins at connect (default: none) |
+| `XMPP_MUC_NICK` | Nickname the bot uses in MUC rooms (default: `hermes`) |
+| `XMPP_ALLOW_BOTS` | In rooms, answer every message instead of only mentions (default: mentions only; set `all` to answer everything in a room) |
+| `XMPP_ROOM_OMEMO` | Enable OMEMO in MUC rooms, fail-closed (default: false, rooms are plaintext) |
 
 > **Home channel note:** cron delivery and restart notifications need a home target. It is not seeded automatically. Use `/sethome` in a chat with the bot, or set `XMPP_HOME_CHANNEL` in `.env` yourself. `/sethome` records the home channel in `config.yaml` (core Hermes behavior for every platform); the `.env` value is what the env fallback reads.
 
@@ -166,6 +171,24 @@ OMEMO identity keys, sessions, device bundles, and trust decisions are stored in
 ### Disabling OMEMO
 
 Set `XMPP_OMEMO_ENABLED=false` in `.env`. The adapter then uses plain-text XMPP messages and keeps working with clients that do not support OMEMO.
+
+## MUC Rooms (multi-agent salons)
+
+The bot can join multi-user chat rooms (XEP-0045) so several agents (or several humans) can share one salon. Set the room JIDs at connect time:
+
+```bash
+# ~/.hermes/.env
+XMPP_ALLOWED_ROOMS="lounge@conference.example.com, bots@conference.example.com"
+XMPP_MUC_NICK="hermes"            # optional, this is the default
+```
+
+In rooms the bot only answers when mentioned (`@hermes`, case-insensitive); set `XMPP_ALLOW_BOTS=all` to make it answer every message in a room. Its own messages are filtered out and the mention gate prevents bot-to-bot loops. Outbound room messages are sent as `groupchat` stanzas (`chat_type=group`), and incoming ones are deduplicated by `room|nick|stanza-id`.
+
+### OMEMO in rooms
+
+Rooms are **plaintext by default**: the first time the bot sends a plaintext message to a room it posts one warning there (not at join), then stays quiet. Set `XMPP_ROOM_OMEMO=true` to opt into OMEMO in rooms with fail-closed behavior — if encryption fails, nothing is sent in plaintext. Direct messages keep their unchanged fail-closed OMEMO behavior.
+
+Known limitation: a XEP-0453 `<reference type="mention">` without the `@nick` text in the body is not detected — only messages that literally contain `@nick` count as mentions.
 
 ## Voice and Audio
 
