@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T21:54:00Z'
+updated_date: '2026-12-20T22:15:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -82,4 +82,12 @@ Blocking 2 — last-message check raced with interleaved sends: chose review opt
 Non-blocking — outer-body leak / double-OMEMO: inspected the real slixmpp-omemo encrypt_message (xep_0384.py): it copies the stanza, clears the payload, sets a generic fallback body and appends <encrypted/>, so the correction text does NOT remain in the outer body. The _FakeOmemo encrypted mode now mirrors that (payload cleared, OMEMO_FALLBACK_BODY set, stanza id preserved) and the encrypted-correction tests assert the correction text is absent from the outer body.
 
 Validation: .venv/bin/python -m pytest tests -q -> 145 passed (143 baseline + 2 new); ruff check . -> All checks passed. decision-1 behavior unchanged (all 9 original edit-seam tests still pass). Plain push to port/xep-0308-editing on top of 2e1327a; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
+
+Review fix round 3 (targeted PR #9 review, comment id 1625 by OpenCode; 2 blocking), fixed on top of 134f42a:
+
+Blocking 1 - fragmented sends raced corrections (_send_text): _send_text now records EACH chunk stanza id in _last_sent_id (and pops any open _correction_root/_correction_fresh_id chain) as soon as the chunk is created, BEFORE any await yields control, not only after the chunking loop. A correction targeting the pre-fragmentation message is refused (not the last message) once a newer chunk exists, even while the send is still mid-loop and even when the chunk loop errors right after queueing the first chunk. New tests: test_fragmented_send_invalidates_correction_mid_loop (fragmented send parked mid-loop via the new _ChunkGateOmemo fake; correction refused while chunk 1 exists but is not yet on the wire) and test_correction_refused_after_fragmented_send_fails_mid_loop (chunk loop errors after queueing chunk 1; id still recorded, correction refused at entry).
+
+Blocking 2 - stale plaintext fallback (edit_message): the OMEMO requirement decided at entry could be stale at emission time. New _omemo_required helper; edit_message re-evaluates the requirement IMMEDIATELY BEFORE emission (same revalidation point as the last-message check) and refuses the plaintext fallback fail-closed (SendResult success=False, error set, nothing on the wire) if OMEMO was required at entry OR is required now - decision-1: no silent plaintext ever. A successful encryption still emits the correction encrypted (no over-refusal). New tests: test_correction_refused_when_dm_becomes_omemo_required_during_encryption (DM joins _omemo_chats during the parked encryption await, encryption produces no stanza, correction REFUSED, client.sent unchanged) and test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption (inverse safe: requirement flips but encryption succeeds, emitted encrypted).
+
+Validation: .venv/bin/python -m pytest tests -q gives 149 passed (145 baseline + 4 new); ruff check . gives All checks passed. The 3 refusal tests were verified RED against pre-fix code (temp copy under /tmp/vibe); the inverse-safe test passes pre- and post-fix by design. decision-1 intact (all 9 original edit-seam tests still pass). Plain push to port/xep-0308-editing on top of 134f42a; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
 <!-- SECTION:NOTES:END -->

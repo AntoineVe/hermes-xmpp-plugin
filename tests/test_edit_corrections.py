@@ -37,7 +37,19 @@ Pinned contract:
 * an OMEMO-encrypted correction never leaks the correction text into the
   outer plaintext body: the real slixmpp-omemo ``encrypt_message`` clears the
   stanza payload and sets a generic fallback body, and the test fake mirrors
-  that behavior (PR #9 review comment 1622, non-blocking).
+  that behavior (PR #9 review comment 1622, non-blocking);
+* a fragmented send records EACH chunk's stanza id in ``_last_sent_id`` (and
+  invalidates any open correction chain) as soon as the chunk is created,
+  before yielding control — a correction targeting the pre-fragmentation
+  message is refused once a newer chunk exists, even while the send is still
+  mid-loop and even when the chunk loop errors right after queueing the
+  first chunk (PR #9 review comment 1625, blocking 1);
+* the OMEMO requirement is re-evaluated immediately before emission: a DM
+  that becomes OMEMO-required while the correction's encryption await is
+  parked never receives a plaintext correction — the fallback is refused
+  fail-closed when encryption failed or produced no stanza, while a
+  successful encryption still emits the correction encrypted (PR #9 review
+  comment 1625, blocking 2).
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
 Hermes core source onto sys.path only for that interpreter). Under any other
@@ -294,6 +306,31 @@ class _GatedOmemo(_FakeOmemo):
         if msg.fields.get("replace"):
             # Park the correction's encryption until the test opens the gate.
             self.correction_entered.set()
+            await self.gate.wait()
+        return await super().encrypt_message(
+            msg, recipient_jids=recipient_jids, identifier=identifier
+        )
+
+
+class _ChunkGateOmemo(_FakeOmemo):
+    """OMEMO fake parking the encryption of FRESH send chunks (stanzas WITHOUT
+    a ``replace`` field) on an ``asyncio.Event`` gate, while corrections
+    (which carry ``replace``) encrypt immediately — the inverse of
+    ``_GatedOmemo``. Lets a test park a fragmented ``_send_text`` mid-loop
+    (chunk created, id recorded, encryption awaited) and attempt a correction
+    while the send is still in flight (PR #9 review comment 1625, blocking 1
+    concurrency test). The gate starts OPEN so initial sends pass through.
+    """
+
+    def __init__(self):
+        super().__init__(encrypt_result="encrypted")
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.chunk_entered = asyncio.Event()
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        if not msg.fields.get("replace"):
+            self.chunk_entered.set()
             await self.gate.wait()
         return await super().encrypt_message(
             msg, recipient_jids=recipient_jids, identifier=identifier
@@ -819,3 +856,202 @@ def test_correction_aborted_when_send_interleaves_during_encryption(adapter_fact
     )
     # State reflects the newest message, not the aborted correction.
     assert inst._last_sent_id[DM_BARE] == newer_id
+
+
+def test_fragmented_send_invalidates_correction_mid_loop(adapter_factory):
+    """PR #9 review comment 1625, blocking 1: ``_send_text`` must record EACH
+    chunk's stanza id in ``_last_sent_id`` (and invalidate any open correction
+    chain) as soon as the chunk is created, BEFORE yielding control — not only
+    after the whole chunking loop. While a fragmented send is parked mid-loop
+    (first chunk created but not yet sent), a correction targeting the
+    pre-fragmentation message must already be REFUSED ("not the last
+    message"), because a newer chunk exists."""
+    omemo = _ChunkGateOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    async def scenario():
+        result = await inst.send(DM_BARE, "still working")
+        assert result.success is True, f"initial send failed: {result.error}"
+        original_id = inst._last_sent_id[DM_BARE]
+        assert len(inst.client.sent) == 1
+
+        # Close the gate: fresh chunks now park inside their encryption await.
+        omemo.gate.clear()
+        omemo.chunk_entered.clear()
+        fragmented = asyncio.create_task(inst.send(DM_BARE, "y" * 4500))
+        # Chunk 1 is created (id recorded) and parked in encryption: the
+        # fragmented send is mid-loop and chunk 1 is NOT yet on the wire.
+        await asyncio.wait_for(omemo.chunk_entered.wait(), timeout=5)
+        mid_loop_last_id = inst._last_sent_id[DM_BARE]
+        sent_mid_loop = len(inst.client.sent)
+
+        # The correction targets the pre-fragmentation message: it must be
+        # refused NOW, while the newer chunk only exists (not yet sent).
+        correction = await inst.edit_message(DM_BARE, original_id, "done")
+
+        # Release the fragmented send so it can complete.
+        omemo.gate.set()
+        frag_result = await fragmented
+        return correction, mid_loop_last_id, sent_mid_loop, original_id, frag_result
+
+    correction, mid_loop_last_id, sent_mid_loop, original_id, frag_result = _run(scenario())
+
+    # Eager recording: the queued chunk's id replaced the old last-sent id as
+    # soon as the chunk was created, while the send was still mid-loop.
+    assert mid_loop_last_id != original_id, (
+        "the first chunk's stanza id must be recorded in _last_sent_id as soon "
+        "as the chunk is created (mid-loop), not only after the loop finishes"
+    )
+    assert sent_mid_loop == 1, (
+        f"chunk 1 must not be on the wire yet while parked, got {sent_mid_loop} stanzas"
+    )
+    # The correction is refused: the pre-fragmentation message is no longer
+    # the last-sent stanza once a newer chunk exists.
+    assert correction.success is False, (
+        "the correction must be refused once a newer chunk exists, got "
+        f"success=True (message_id={correction.message_id!r})"
+    )
+    assert correction.error == "not the last message"
+    # The fragmented send then completes normally: 3 chunks on the wire.
+    assert frag_result.success is True, f"fragmented send failed: {frag_result.error}"
+    assert len(inst.client.sent) == 4, (
+        f"expected 1 initial + 3 chunk stanzas, got {len(inst.client.sent)}"
+    )
+    assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+
+
+def test_correction_refused_after_fragmented_send_fails_mid_loop(adapter_factory):
+    """PR #9 review comment 1625, blocking 1 (error case): the chunk id must be
+    recorded even when the chunk loop ERRORS right after queueing the first
+    chunk. A fragmented send whose first chunk is created but whose encryption
+    then fails (fail-closed DM) leaves the queued chunk's id in
+    ``_last_sent_id``: the pre-fragmentation message is no longer correctable
+    and no stale correction may be emitted."""
+    omemo = _FakeOmemo(encrypt_result="raise")
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+    # Pin the last-sent id directly: with failing OMEMO a fresh send() would
+    # itself fail closed, so simulate a message sent before the key problem.
+    inst._last_sent_id[DM_BARE] = "prior-id"
+
+    # Fragmented send: chunk 1 is created (id recorded eagerly) but its
+    # encryption raises -> the send fails closed mid-loop, nothing on the wire.
+    result = _run(inst.send(DM_BARE, "z" * 4500))
+    assert result.success is False, "the failing-OMEMO send must fail closed"
+    assert inst.client.sent == [], (
+        "no chunk may reach the wire when the first chunk's encryption fails"
+    )
+    # The queued chunk's id was recorded despite the mid-loop failure.
+    assert inst._last_sent_id[DM_BARE] != "prior-id", (
+        "the first chunk's stanza id must be recorded in _last_sent_id even "
+        "when the chunk loop errors right after queueing it"
+    )
+
+    # The pre-fragmentation message is no longer the last-sent stanza: a
+    # correction targeting it must be refused at entry, not emitted.
+    omemo.encrypt_result = "encrypted"
+    encrypt_calls_before = len(omemo.encrypt_calls)
+    correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
+    assert correction.success is False, (
+        "the correction must be refused after the fragmented send queued a "
+        f"newer chunk, got success=True (message_id={correction.message_id!r})"
+    )
+    assert correction.error == "not the last message"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
+        "a correction refused at entry must not attempt OMEMO encryption"
+    )
+    assert inst.client.sent == [], "a refused correction must not emit a stanza"
+
+
+def test_correction_refused_when_dm_becomes_omemo_required_during_encryption(adapter_factory):
+    """PR #9 review comment 1625, blocking 2 (decision-1 fail-closed): the OMEMO
+    requirement decided at entry may be STALE at emission time. A DM that
+    becomes OMEMO-required while the correction's encryption await is parked
+    must NEVER receive a plaintext correction: when encryption produces no
+    stanza, the correction is REFUSED (SendResult(success=False), error set,
+    nothing on the wire) instead of falling back to plaintext."""
+    omemo = _GatedOmemo()
+    omemo.encrypt_result = "none"  # no encrypted stanza once the gate opens
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    # The DM is NOT OMEMO-active at entry.
+
+    async def scenario():
+        # Initial send: opportunistic OMEMO produces no stanza -> plaintext
+        # fallback, allowed because OMEMO is not required for this DM yet.
+        result = await inst.send(DM_BARE, "still working")
+        assert result.success is True, f"initial send failed: {result.error}"
+        original_id = inst._last_sent_id[DM_BARE]
+        assert len(inst.client.sent) == 1
+
+        correction = asyncio.create_task(
+            inst.edit_message(DM_BARE, original_id, "done")
+        )
+        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
+
+        # During the parked encryption await the chat becomes OMEMO-active.
+        inst._omemo_chats.add(DM_BARE)
+        omemo.gate.set()
+        return await correction
+
+    result = _run(scenario())
+
+    assert result.success is False, (
+        "a correction must be refused when the DM became OMEMO-required during "
+        "the encryption await and encryption produced no stanza, got "
+        f"success=True (message_id={result.message_id!r})"
+    )
+    assert result.error and "OMEMO" in result.error, (
+        f"the refusal must set an OMEMO error, got {result.error!r}"
+    )
+    # Nothing plaintext on the wire: only the initial send was emitted.
+    assert len(inst.client.sent) == 1, (
+        "fail-closed violation: a plaintext correction reached the wire after "
+        "the DM became OMEMO-required: "
+        f"{[(s.mtype, s.fields.get('body')) for s in inst.client.sent]}"
+    )
+
+
+def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(adapter_factory):
+    """PR #9 review comment 1625, blocking 2 (inverse safe case): the DM becomes
+    OMEMO-required during the parked encryption await but encryption SUCCEEDS
+    -> the correction is emitted ENCRYPTED (never plaintext, never
+    over-refused). Together with the required-at-entry + encryption-success
+    case pinned by test_correction_in_omemo_dm_is_encrypted, this pins that
+    the fail-closed revalidation only refuses the PLAINTEXT fallback."""
+    omemo = _GatedOmemo()  # encrypt_result="encrypted"
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+
+    async def scenario():
+        result = await inst.send(DM_BARE, "still working")
+        assert result.success is True, f"initial send failed: {result.error}"
+        original_id = inst._last_sent_id[DM_BARE]
+        correction = asyncio.create_task(
+            inst.edit_message(DM_BARE, original_id, "done")
+        )
+        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
+        inst._omemo_chats.add(DM_BARE)
+        omemo.gate.set()
+        return await correction, original_id
+
+    result, original_id = _run(scenario())
+
+    assert result.success is True, (
+        f"an encrypted correction must not be over-refused: {result.error!r}"
+    )
+    stanza = inst.client.sent[-1]
+    assert stanza.xml.find(OMEMO2_ENCRYPTED) is not None, (
+        "the correction must be emitted ENCRYPTED once the DM is OMEMO-required"
+    )
+    replace_el = stanza.xml.find(CORRECT_REPLACE)
+    assert replace_el is not None and replace_el.get("id") == original_id, (
+        "the encrypted correction must keep targeting the ORIGINAL id "
+        f"{original_id}, got {replace_el.get('id') if replace_el is not None else None!r}"
+    )
+    assert len(inst.client.sent) == 2, (
+        f"expected 1 initial send + 1 correction, got {len(inst.client.sent)}"
+    )

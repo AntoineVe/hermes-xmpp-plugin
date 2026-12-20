@@ -513,8 +513,10 @@ class XMPPAdapter(BasePlatformAdapter):
         # <replace/> must keep targeting (XEP-0308 §4 rules) and
         # ``_correction_fresh_id`` the fresh stanza id of that last
         # correction. Both are written only by edit_message; a fresh send
-        # (which moves ``_last_sent_id`` to a new id) implicitly invalidates
-        # them, so a stale chain can never be targeted again.
+        # invalidates them — _send_text pops them explicitly as soon as it
+        # records a new chunk id (PR #9 review comment 1625), and any send
+        # moving ``_last_sent_id`` to a new id makes a stale chain
+        # unresolvable in _resolve_correction_target.
         self._correction_root: Dict[str, str] = {}
         self._correction_fresh_id: Dict[str, str] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
@@ -1144,6 +1146,17 @@ class XMPPAdapter(BasePlatformAdapter):
                 msg["body"] = chunk
                 msg["id"] = self.client.new_id()
                 last_msg_id = msg["id"]
+                # PR #9 review comment 1625 (blocking 1): record EACH chunk's
+                # stanza id in _last_sent_id as soon as the chunk is created,
+                # BEFORE any await (OMEMO encryption, inter-chunk sleep) yields
+                # control, and invalidate any open correction chain. A
+                # correction targeting the previous message must be refused
+                # ("not the last message") as soon as a newer chunk exists —
+                # even if this send later fails mid-loop — so a chunk already
+                # queued can never race a correction of the older message.
+                self._last_sent_id[recipient_bare] = msg["id"]
+                self._correction_root.pop(recipient_bare, None)
+                self._correction_fresh_id.pop(recipient_bare, None)
                 # NOTE: no chat-state is set on the outgoing chunks here, and no
                 # trailing <active/> stanza is sent. If a client shows a stuck
                 # "composing" indicator, that is a known gap (see the follow-up
@@ -1218,8 +1231,9 @@ class XMPPAdapter(BasePlatformAdapter):
             # for a streaming client like EchoTalk. The end-of-turn <active/> is
             # instead sent once by stop_typing() at the true end of the turn
             # (to the bare JID so every resource sees it).
-            if last_msg_id is not None:
-                self._last_sent_id[recipient_bare] = last_msg_id
+            # _last_sent_id already tracks the last chunk's stanza id: every
+            # chunk records its id eagerly when created (see the loop above),
+            # so no post-loop write is needed here.
             return SendResult(success=True, message_id=last_msg_id)
         except Exception as exc:
             logger.exception("XMPP: failed to send message to %s: %s", recipient.bare, exc)
@@ -1648,6 +1662,23 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("XMPP: stop typing send failed: %s", exc)
 
+    def _omemo_required(self, recipient_bare: str, is_room: bool) -> bool:
+        """Return whether OMEMO is REQUIRED for this chat right now (decision-1).
+
+        MUC rooms require OMEMO only when opted in via ``XMPP_ROOM_OMEMO=true``;
+        DMs require it when their bare JID is in ``_omemo_chats`` (and the
+        plugin is enabled). The requirement can CHANGE while an encryption
+        await is parked (e.g. ``_omemo_chats`` gains the bare JID, or the
+        room opt-in flips), so callers must re-evaluate it immediately before
+        emission — a decision taken at entry may be stale at emission time
+        (PR #9 review comment 1625, blocking 2).
+        """
+        if not self.omemo_enabled:
+            return False
+        if is_room:
+            return _parse_bool(_get_scoped_secret("XMPP_ROOM_OMEMO"), False)
+        return recipient_bare in self._omemo_chats
+
     def _resolve_correction_target(self, recipient_bare: str, message_id: str) -> Optional[str]:
         """Resolve the XEP-0308 ``<replace/>`` target for ``message_id``.
 
@@ -1719,7 +1750,11 @@ class XMPPAdapter(BasePlatformAdapter):
         message, fail-closed (never a silent plaintext fallback); a correction
         in a MUC room goes out plaintext unless the room opted in via
         ``XMPP_ROOM_OMEMO=true``, in which case it is encrypted and fails closed
-        on any encryption error.
+        on any encryption error. The OMEMO requirement is RE-EVALUATED
+        immediately before emission (PR #9 review comment 1625, blocking 2): a
+        chat that becomes OMEMO-required while the encryption await is parked
+        never receives a plaintext correction — the fallback is refused
+        fail-closed.
         """
         if self.client is None:
             return SendResult(success=False, error="not connected")
@@ -1752,12 +1787,12 @@ class XMPPAdapter(BasePlatformAdapter):
         # error); a DM in _omemo_chats is fail-closed OMEMO. An OMEMO-active
         # session must never receive its correction in plaintext.
         is_room = self._is_room(recipient_bare)
-        if is_room:
-            force_omemo = self.omemo_enabled and _parse_bool(
-                _get_scoped_secret("XMPP_ROOM_OMEMO"), False
-            )
-        else:
-            force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        # OMEMO requirement at ENTRY (decision-1). It is RE-EVALUATED
+        # immediately before emission (PR #9 review comment 1625, blocking 2):
+        # the chat may become OMEMO-required while the encryption await below
+        # is parked, and a stale "not required" must never license a
+        # plaintext correction.
+        force_omemo = self._omemo_required(recipient_bare, is_room)
         try:
             # TASK-7/11: corrections to a tracked MUC room go out as groupchat
             # (same switch as _send_text).
@@ -1876,6 +1911,24 @@ class XMPPAdapter(BasePlatformAdapter):
                         message_id,
                     )
                     return SendResult(success=False, error="not the last message")
+                # RE-VALIDATE the OMEMO requirement immediately before
+                # emission (PR #9 review comment 1625, blocking 2): the
+                # requirement computed at entry may be STALE — the chat may
+                # have become OMEMO-required while the encryption await was
+                # parked (e.g. _omemo_chats gained the bare JID, or
+                # XMPP_ROOM_OMEMO flipped). decision-1 is fail-closed:
+                # refuse the plaintext fallback if OMEMO was required at
+                # entry OR is required now. No silent plaintext ever.
+                if force_omemo or self._omemo_required(recipient_bare, is_room):
+                    logger.error(
+                        "XMPP: OMEMO correction required for %s but no encrypted "
+                        "stanza was produced; refusing the plaintext fallback",
+                        recipient,
+                    )
+                    return SendResult(
+                        success=False,
+                        error="OMEMO encryption required but no encrypted stanza produced",
+                    )
                 if is_room and recipient_bare not in self._room_plaintext_warned:
                     # decision-1: rooms are plaintext by default; warn once per room.
                     self._room_plaintext_warned.add(recipient_bare)
