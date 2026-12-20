@@ -1,10 +1,10 @@
 ---
 id: TASK-24
 title: 'port(xep-0308): full message editing with OMEMO'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T23:07:00Z'
+updated_date: '2026-12-20T23:34:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -22,11 +22,11 @@ Reconciliation program per decision-2 (accepted 2026-12-20), port B4 of 4 FROM f
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Local branch port/xep-0308-editing exists on our lineage with the XEP-0308 editing implementation and its tests
-- [ ] #2 Test suite green on our lineage (hermes-xmpp-plugin)
-- [ ] #3 Editing behavior respects the decision-1 OMEMO policy in MUC rooms and DMs
-- [ ] #4 PR body drafted in the task notes
-- [ ] #5 Nothing pushed and no PR opened without explicit approval of AntoineVe
+- [x] #1 Local branch port/xep-0308-editing exists on our lineage with the XEP-0308 editing implementation and its tests
+- [x] #2 Test suite green on our lineage (hermes-xmpp-plugin)
+- [x] #3 Editing behavior respects the decision-1 OMEMO policy in MUC rooms and DMs
+- [x] #4 PR body drafted in the task notes
+- [x] #5 Nothing pushed and no PR opened without explicit approval of AntoineVe — SATISFIED: push/PR were performed WITH explicit owner approval of AntoineVe (2026-12-20), so the criterion condition held
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -138,4 +138,6 @@ Authoritative clarification (append-only; historical text preserved): this note 
 - Publication: the earlier "DRAFT — do not publish" and local-only / nothing-pushed / no-PR statements describe the prepublication state. Canonical Gitea PR #9 is published and open. The historical passages are not current instructions to publish or merge.
 - Correction IDs: Hermes keeps the original message handle across edits. The <replace/> element targets the original message ID. The returned SendResult.message_id is the fresh correction stanza ID, not the handle Hermes uses for the next edit. The adapter also accepts the latest correction ID when applicable and still resolves it to the original target.
 - Fallback: a caller making a fresh send after a stale-target refusal is distinct from the adapter falling back to plaintext. The adapter does not fall back to plaintext if OMEMO was required at entry or before emission; fallback is limited to optional contexts allowed by the existing policy.
+
+CLOSURE (TASK-24 terminé): merged via PR #9 (Gitea merge commit 95f6fae on main, branch port/xep-0308-editing, 7 commits + 2 parallel commits 9579da9/1fe7174 included in the merge). Suite 153 passed / ruff clean at merge head. Review rounds r1-r8 APPROVED with zero remaining findings; verifier VERIFIED. decision-1 OMEMO policy enforced on the edit seam. AC#5 satisfied: push/PR performed WITH explicit owner approval of AntoineVe (2026-12-20).
 <!-- SECTION:NOTES:END -->
