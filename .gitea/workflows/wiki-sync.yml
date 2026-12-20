@@ -1,0 +1,53 @@
+name: wiki-sync
+
+# decision-14: the native Gitea wiki is a READ-ONLY one-way mirror of the
+# git-tracked backlog/ directory. Triggered on every push to main (any origin:
+# local push, PR merge via UI, push-mirror) and manually via workflow_dispatch.
+# Full-sync, fast-forward only (never --force), wiki branch is "main".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push backlog/ to the wiki (one-way mirror)
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          REPO_PATH="AntoineVe/hermes-xmpp-plugin"
+          WIKI_URL="https://oauth2:${GITEA_TOKEN}@git.antoineve.me/${REPO_PATH}.wiki.git"
+          git clone --depth 1 "$WIKI_URL" /tmp/wiki
+          cd /tmp/wiki
+          # full one-way mirror: wipe everything except .git
+          find . -mindepth 1 -not -path './.git*' -delete
+          # mirror all of backlog/ except config.yml
+          for d in tasks decisions docs drafts milestones archive; do
+            mkdir -p "$d"
+            cp -r "${GITHUB_WORKSPACE}/backlog/${d}/." "$d/"
+          done
+          # generated entry points (never hand-edited)
+          {
+            echo "# hermes-xmpp-plugin — backlog (miroir read-only de \`backlog/\`, branche main)"
+            echo
+            echo "**Ne pas éditer ce wiki** : éditer le dépôt git (decision-14). Toute modification ici est écrasée au prochain sync."
+            echo
+            echo "- [tasks/](tasks) · [decisions/](decisions) · [docs/](docs) · [drafts/](drafts) · [milestones/](milestones) · [archive/](archive)"
+          } > Home.md
+          printf -- '- [Home](Home)\n- [tasks/](tasks)\n- [decisions/](decisions)\n- [docs/](docs)\n- [drafts/](drafts)\n- [milestones/](milestones)\n- [archive/](archive)\n' > _Sidebar.md
+          git config user.name "gitea-actions"
+          git config user.email "actions@git.antoineve.me"
+          git add -A
+          git commit -m "sync: backlog/ @ ${{ github.sha }}" || echo "rien à synchroniser"
+          git push origin HEAD:main
