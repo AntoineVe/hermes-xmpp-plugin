@@ -147,6 +147,7 @@ XMPP_AVATAR_PATH="/path/to/avatar.png"
 | `XMPP_ALLOW_PRIVATE_DOWNLOADS` | Allow inbound media to be fetched from private/link-local/loopback addresses (default: false). Set `true` only if your XMPP upload service is self-hosted on a private network. |
 | `XMPP_ALLOWED_ROOMS` | Comma-separated room JIDs the bot joins at connect (default: none) |
 | `XMPP_MUC_NICK` | Nickname the bot uses in MUC rooms (default: `hermes`) |
+| `XMPP_MUC_JOIN_TIMEOUT` | Per-room MUC join timeout in seconds (float, default: 300); an invalid value logs a warning and falls back to 300 |
 | `XMPP_ALLOW_BOTS` | In rooms, answer every message instead of only mentions (default: mentions only; set `all` to answer everything in a room) |
 | `XMPP_ROOM_OMEMO` | Enable OMEMO in MUC rooms, fail-closed (default: false, rooms are plaintext) |
 
@@ -181,6 +182,8 @@ The bot can join multi-user chat rooms (XEP-0045) so several agents (or several 
 XMPP_ALLOWED_ROOMS="lounge@conference.example.com, bots@conference.example.com"
 XMPP_MUC_NICK="hermes"            # optional, this is the default
 ```
+
+Each room join is awaited with a per-room timeout of `XMPP_MUC_JOIN_TIMEOUT` seconds (float, default: 300); an invalid value logs a warning and falls back to 300.
 
 In rooms the bot only answers when mentioned (`@hermes`, case-insensitive); set `XMPP_ALLOW_BOTS=all` to make it answer every message in a room. Its own messages are filtered out and the mention gate prevents bot-to-bot loops. Outbound room messages are sent as `groupchat` stanzas (`chat_type=group`), and incoming ones are deduplicated by `room|nick|stanza-id`.
 

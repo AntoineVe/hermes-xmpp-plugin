@@ -3,6 +3,7 @@ import hashlib
 import io
 import ipaddress
 import logging
+import math
 import os
 import re
 import shutil
@@ -66,6 +67,32 @@ def _parse_bool(value: Any, default: bool = False) -> bool:
     if s in ("0", "false", "no", "off", ""):
         return False
     return default
+
+
+def _parse_positive_float(value: Any, default: float = 300.0) -> float:
+    """Parse a positive finite float from a scoped secret (TASK-13).
+
+    Used for ``XMPP_MUC_JOIN_TIMEOUT`` (seconds). ``None``/empty falls back
+    to ``default`` silently; an unparseable, non-finite (NaN/inf) or
+    non-positive value logs a warning and falls back to ``default``. Never
+    raises.
+    """
+    if value is None or str(value).strip() == "":
+        return default
+    raw = value
+    try:
+        parsed = float(raw)
+    except (ValueError, TypeError):
+        logger.warning(
+            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to 300", raw
+        )
+        return default
+    if not math.isfinite(parsed) or parsed <= 0:
+        logger.warning(
+            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to 300", raw
+        )
+        return default
+    return parsed
 
 
 def _is_mentioned(body: str, nick: str) -> bool:
@@ -635,19 +662,23 @@ class XMPPAdapter(BasePlatformAdapter):
     async def _join_muc_rooms(self) -> None:
         """Join every MUC room configured in XMPP_ALLOWED_ROOMS (TASK-7).
 
-        Reads the comma-separated room list and the MUC nick (default
-        "hermes") through the scoped secret getter and joins via the client's
-        xep_0045 plugin. The Future returned by ``join_muc()`` is awaited
-        (TASK-12): a room bare JID enters ``_muc_rooms`` and gets the
-        "joined MUC room" log only after its join resolved successfully.
-        Per-room failures (asyncio.TimeoutError / PresenceError) are logged
-        and swallowed so a bad room never crashes connect() nor blocks the
-        other rooms, and no join exception resurfaces later as
-        "Task exception was never retrieved".
+        Reads the comma-separated room list, the MUC nick (default
+        "hermes") and the per-room join timeout (XMPP_MUC_JOIN_TIMEOUT,
+        default 300s, TASK-13) through the scoped secret getter and joins
+        via the client's xep_0045 plugin. ``join_muc_wait()`` is awaited
+        directly (TASK-12/TASK-13): a room bare JID enters ``_muc_rooms``
+        and gets the "joined MUC room" log only after its join resolved
+        successfully. Per-room failures (asyncio.TimeoutError /
+        PresenceError) are logged and swallowed so a bad room never crashes
+        connect() nor blocks the other rooms, and no join exception
+        resurfaces later as "Task exception was never retrieved".
         """
         try:
             raw_rooms = _get_scoped_secret("XMPP_ALLOWED_ROOMS") or ""
             nick = str(_get_scoped_secret("XMPP_MUC_NICK") or "").strip() or "hermes"
+            join_timeout = _parse_positive_float(
+                _get_scoped_secret("XMPP_MUC_JOIN_TIMEOUT")
+            )
             rooms = [r.strip() for r in str(raw_rooms).split(",") if r.strip()]
             if not rooms:
                 return
@@ -658,7 +689,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 muc = self.client.plugin["xep_0045"]
             except Exception:
                 muc = None
-            if muc is None or not hasattr(muc, "join_muc"):
+            if muc is None or not hasattr(muc, "join_muc_wait"):
                 logger.warning(
                     "XMPP: xep_0045 (MUC) plugin unavailable; rooms tracked but not joined"
                 )
@@ -668,18 +699,20 @@ class XMPPAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     logger.warning("XMPP: invalid MUC room JID %r: %s", room, exc)
                     continue
-                if muc is None or not hasattr(muc, "join_muc"):
-                    # No join Future to await (plugin unavailable): keep the
-                    # TASK-7 behavior of tracking the room for routing.
+                if muc is None or not hasattr(muc, "join_muc_wait"):
+                    # No join coroutine to await (plugin unavailable): keep
+                    # the TASK-7 behavior of tracking the room for routing.
                     self._muc_rooms.add(room_bare)
                     continue
                 try:
-                    # slixmpp's join_muc() returns an asyncio.Future
-                    # (ensure_future(join_muc_wait(...))); await it (TASK-12)
-                    # so the room is tracked/logged only once the join
-                    # resolved and a failure is caught here instead of
-                    # resurfacing ~300s later as an unretrieved TimeoutError.
-                    await muc.join_muc(room_bare, nick)
+                    # Await slixmpp's join_muc_wait() directly (TASK-12/
+                    # TASK-13) so the room is tracked/logged only once the
+                    # join resolved and a failure is caught here instead of
+                    # resurfacing as an unretrieved exception. The timeout
+                    # is per-room (no global budget).
+                    await muc.join_muc_wait(
+                        room_bare, nick, maxstanzas=0, timeout=join_timeout
+                    )
                 except (asyncio.TimeoutError, PresenceError) as exc:
                     logger.warning("XMPP: failed to join MUC room %s: %s", room_bare, exc)
                     continue

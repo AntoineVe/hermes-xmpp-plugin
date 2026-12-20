@@ -33,7 +33,7 @@ and plugin.yaml must NOT be modified here):
   tasks).
 * A no-arg room-join helper ``_join_muc_rooms()`` reads ``XMPP_ALLOWED_ROOMS``
   / ``XMPP_MUC_NICK`` via ``_get_scoped_secret`` and joins every configured
-  room through the client's ``xep_0045`` plugin (``join_muc(room, nick)``),
+  room through the client's ``xep_0045`` plugin (``join_muc_wait(room, nick)``),
   with default nick "hermes" when ``XMPP_MUC_NICK`` is unset.
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
@@ -158,18 +158,13 @@ class _FakeMucPlugin:
     def __init__(self):
         self.joins = []
 
-    def join_muc(self, *args, **kwargs):
-        room = args[0] if args else kwargs.get("jid") or kwargs.get("room")
-        nick = args[1] if len(args) > 1 else kwargs.get("nick")
+    async def join_muc_wait(self, room, nick=None, **kwargs):
+        # Mirror slixmpp 1.18 (TASK-13): join_muc_wait() is a coroutine the
+        # adapter awaits directly; deprecated join_muc() is never called.
+        # Resolve immediately so these tests keep passing (the awaiting and
+        # timeout behavior itself is pinned with controllable fakes in
+        # tests/test_muc_join_future.py).
         self.joins.append((str(room), nick))
-        # Mirror slixmpp (TASK-12): join_muc() returns an asyncio.Future.
-        # Return one that is ALREADY RESOLVED so these tests keep passing
-        # both before and after the adapter starts awaiting the join Future
-        # (the awaiting behavior itself is pinned with controllable futures
-        # in tests/test_muc_join_future.py).
-        fut = asyncio.get_running_loop().create_future()
-        fut.set_result(None)
-        return fut
 
 
 class _FakeMucClient(_FakeClient):
@@ -396,7 +391,7 @@ def test_connect_joins_configured_rooms(adapter_factory):
     RED today: no such helper exists (getattr returns None).
     Pinned contract: a no-arg ``_join_muc_rooms()`` coroutine on the adapter
     that reads XMPP_ALLOWED_ROOMS / XMPP_MUC_NICK through
-    ``_get_scoped_secret`` and calls ``join_muc(room, nick)`` per room.
+    ``_get_scoped_secret`` and calls ``join_muc_wait(room, nick)`` per room.
     """
     inst = adapter_factory(
         {"XMPP_ALLOWED_ROOMS": "room1@conference.example.com, room2@conference.example.com"}
