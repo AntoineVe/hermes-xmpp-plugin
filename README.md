@@ -35,6 +35,7 @@ This repository IS a Hermes plugin: the plugin manifest (`plugin.yaml`), the ada
 - XEP-0085 typing indicators
 - XEP-0333 read receipts / chat markers
 - XEP-0444 message reactions (👀 while processing, ✅/❌ on completion)
+- XEP-0424 message retraction (delete a previously sent message; DMs only)
 - XEP-0066 / XEP-0363 inbound images, files, and voice messages
 - `aesgcm://` OMEMO media sharing decryption
 - XEP-0084 avatar publishing
@@ -196,6 +197,8 @@ In rooms the bot only answers when mentioned (`@hermes`, case-insensitive); set 
 ### OMEMO in rooms
 
 Rooms are **plaintext by default**: the first time the bot sends a plaintext message to a room it posts one warning there (not at join), then stays quiet. Set `XMPP_ROOM_OMEMO=true` to opt into OMEMO in rooms with fail-closed behavior — if encryption fails, nothing is sent in plaintext. Direct messages keep their unchanged fail-closed OMEMO behavior.
+
+Message retraction (XEP-0424, `delete_message`) is a body-less signaling stanza like reactions and markers: it carries no `<body/>`, so it is sent **plaintext even on OMEMO-active DMs** (decision-6 — there is nothing to encrypt, and decision-1's fail-closed gate covers message bodies only). Retraction is **DM-only** for now: a room retraction must reference the room-assigned XEP-0359 `<stanza-id>` (XEP-0424 §5.1), which the adapter does not track for its own outbound stanzas yet, so room retractions are refused (fastfinge@c04530e guard).
 
 Known limitation: a XEP-0453 `<reference type="mention">` without the `@nick` text in the body is not detected — only messages that literally contain `@nick` count as mentions.
 

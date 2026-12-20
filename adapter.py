@@ -10,6 +10,7 @@ import shutil
 import socket
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -49,6 +50,16 @@ logger = logging.getLogger(__name__)
 # tells the delivery router that send() chunks natively and should receive the
 # full payload rather than a pre-truncated one.
 _WIRE_CHUNK_SIZE = 2000
+
+# TASK-23 (reviewer task23 F5): per-chat cap on the XEP-0424 retraction
+# window. ``_retractable_ids`` keeps only the last ``_RETRACTABLE_IDS_CAP``
+# ids per chat (deque maxlen trims the oldest on insert) so a long-lived
+# chat cannot grow the mapping without bound. Recent ids stay retractable;
+# ids that fall out of the window are refused by ``delete_message`` like any
+# unknown id. Pruning the whole chat entry on disconnect was considered and
+# rejected: ids sent before a reconnect are still on the wire and remain
+# valid retraction targets, so only the per-chat window is bounded.
+_RETRACTABLE_IDS_CAP = 50
 
 
 def _omemo_available() -> bool:
@@ -530,11 +541,16 @@ class XMPPAdapter(BasePlatformAdapter):
         # at the post-enqueue recording points (_record_enqueued_id for
         # sends, edit_message for correction stanzas) — never at stanza
         # creation — so a stanza that was never enqueued is never
-        # retractable. delete_message refuses any id not in this set
+        # retractable. delete_message refuses any id outside this window
         # (unknown / foreign ids are never retracted, nothing on the wire),
         # and a successfully retracted id is discarded so a duplicate call
-        # emits nothing (double-emission guard).
-        self._retractable_ids: Dict[str, set] = {}
+        # emits nothing (double-emission guard). Reviewer task23 F5: each
+        # chat's window is BOUNDED to the last _RETRACTABLE_IDS_CAP ids
+        # (deque maxlen trims the oldest on insert, see
+        # _record_retractable_id) so the mapping cannot grow without bound
+        # in a long-lived chat; ids that fall out of the window are refused
+        # like any unknown id.
+        self._retractable_ids: Dict[str, deque] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -1143,6 +1159,24 @@ class XMPPAdapter(BasePlatformAdapter):
         logger.warning("XMPP: TTS audio generation failed or empty; skipping voice reply")
         return SendResult(success=False, error="TTS audio generation failed")
 
+    def _record_retractable_id(self, recipient_bare: str, stanza_id: str) -> None:
+        """Record ``stanza_id`` as retractable for ``recipient_bare`` (TASK-23).
+
+        Single fill point for ``_retractable_ids`` (reviewer task23 F5):
+        the per-chat window is a ``deque(maxlen=_RETRACTABLE_IDS_CAP)``, so
+        the oldest id is trimmed automatically once the window is full —
+        recent ids stay retractable, older ones are refused by
+        ``delete_message`` like any unknown id. All fill sites go through
+        this helper so the cap cannot be bypassed.
+        """
+        ids = self._retractable_ids.get(recipient_bare)
+        if not isinstance(ids, deque):
+            # Defensive: replace any non-deque entry (e.g. a plain set
+            # injected directly by a test fake) with a capped window.
+            ids = deque(maxlen=_RETRACTABLE_IDS_CAP)
+            self._retractable_ids[recipient_bare] = ids
+        ids.append(stanza_id)
+
     def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
         """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
 
@@ -1159,8 +1193,9 @@ class XMPPAdapter(BasePlatformAdapter):
         helper only relies on the mapping interface (``stanza["id"]``) and
         test fakes pass dict-like stanzas without the full Message interface.
 
-        TASK-23: also records the id in ``_retractable_ids`` so the stanza
-        becomes retractable via XEP-0424 (``delete_message``).
+        TASK-23: also records the id in ``_retractable_ids`` (via
+        ``_record_retractable_id``, which bounds the per-chat window) so
+        the stanza becomes retractable via XEP-0424 (``delete_message``).
         """
         try:
             stanza_id = stanza["id"]
@@ -1177,7 +1212,7 @@ class XMPPAdapter(BasePlatformAdapter):
         self._last_sent_id[recipient_bare] = stanza_id
         # TASK-23: the enqueued stanza is now retractable via XEP-0424
         # (delete_message refuses any id not recorded here).
-        self._retractable_ids.setdefault(recipient_bare, set()).add(stanza_id)
+        self._record_retractable_id(recipient_bare, stanza_id)
         self._correction_root.pop(recipient_bare, None)
         self._correction_fresh_id.pop(recipient_bare, None)
 
@@ -2039,7 +2074,7 @@ class XMPPAdapter(BasePlatformAdapter):
             # TASK-23: the correction stanza is itself a message we sent —
             # record its fresh id as retractable (the gateway may hold it
             # via SendResult.message_id chaining).
-            self._retractable_ids.setdefault(recipient_bare, set()).add(new_id)
+            self._record_retractable_id(recipient_bare, new_id)
             # Record the correction chain: the next correction of this message
             # must keep targeting target_id (the original), whether the caller
             # passes the original id or this correction's fresh id.
@@ -2068,8 +2103,11 @@ class XMPPAdapter(BasePlatformAdapter):
         * unknown / foreign ``message_id``: only stanzas THIS adapter sent
           are retractable (tracked per bare JID in ``_retractable_ids``,
           filled by ``_record_enqueued_id`` and ``edit_message`` at their
-          post-enqueue recording points); any other id is refused so we
-          never emit a retraction for a message we do not own;
+          post-enqueue recording points via ``_record_retractable_id``);
+          any other id is refused so we never emit a retraction for a
+          message we do not own. Reviewer task23 F5: the per-chat window
+          is bounded to the last ``_RETRACTABLE_IDS_CAP`` ids, so an id
+          older than the window is refused like any unknown id;
         * MUC rooms: a room retraction must reference the room-assigned
           XEP-0359 ``<stanza-id>`` (XEP-0424 §5.1), not our client-generated
           id. We capture room stanza-ids only for INBOUND messages
@@ -2146,9 +2184,9 @@ class XMPPAdapter(BasePlatformAdapter):
             msg["id"] = self.client.new_id()
             msg["retract"]["id"] = message_id
             try:
-                # XEP-0428 <store/> hint (slixmpp's send_retraction sets it):
-                # asks the server to archive the retraction so MAM clients
-                # see it. Best-effort.
+                # XEP-0334 <store/> hint (urn:xmpp:hints; slixmpp's
+                # send_retraction sets it): asks the server to archive the
+                # retraction so MAM clients see it. Best-effort.
                 msg.enable("store")
             except Exception as exc:
                 logger.debug("XMPP: could not set store hint on retraction: %s", exc)
@@ -2161,7 +2199,14 @@ class XMPPAdapter(BasePlatformAdapter):
         # section is atomic on the event loop.
         retractable = self._retractable_ids.get(recipient_bare)
         if retractable is not None:
-            retractable.discard(message_id)
+            # Tolerant drop: deque.remove raises ValueError and set.remove
+            # raises KeyError when the id is absent (test fakes may inject
+            # a plain set). The id was membership-checked above with no
+            # await in between, so it is present on the production path.
+            try:
+                retractable.remove(message_id)
+            except (ValueError, KeyError):
+                pass
         if self._last_sent_id.get(recipient_bare) == message_id:
             # The retracted message was the last stanza we sent: it no
             # longer exists on the wire, so the correction chain targeting

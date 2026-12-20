@@ -14,8 +14,9 @@ Pinned contract:
 * a DM retraction emits exactly ONE stanza: mtype=chat, addressed to the
   resolved recipient, carrying a FRESH stanza id and exactly one
   ``<retract id=.../>`` direct child in the XEP-0424 namespace, with NO
-  ``<body/>`` (body-less signaling stanza) and the best-effort XEP-0428
-  ``<store/>`` hint that slixmpp's own ``send_retraction`` sets;
+  ``<body/>`` (body-less signaling stanza) and the best-effort XEP-0334
+  ``<store/>`` hint (urn:xmpp:hints) that slixmpp's own ``send_retraction``
+  sets;
 * the wire namespace is ``urn:xmpp:message-retract:1`` — the FINAL XEP-0424
   namespace implemented by the installed slixmpp. The TASK-23 mission
   envelope mentioned ``urn:xmpp:message-retract:0`` (the pre-final draft
@@ -39,6 +40,15 @@ Pinned contract:
   wire; so are a not-connected client and a missing xep_0424 plugin;
 * double-emission guard: a successfully retracted id is discarded from
   ``_retractable_ids``, so duplicate ``delete_message`` calls emit nothing;
+* failure semantics (reviewer task23 F4): a stanza whose ``send()`` raised
+  BEFORE ``_record_enqueued_id`` runs is never recorded in
+  ``_retractable_ids`` and is refused by ``delete_message`` (nothing on the
+  wire); a retraction whose own ``send()`` raises inside ``delete_message``
+  returns False AND keeps the target id retractable (retry allowed);
+* bounded retraction window (reviewer task23 F5): ``_retractable_ids``
+  keeps only the last ``_RETRACTABLE_IDS_CAP`` ids per chat (deque maxlen
+  trims the oldest on insert) — recent ids stay retractable, ids older
+  than the window are refused like any unknown id;
 * state hygiene: retracting the chat's last-sent id clears ``_last_sent_id``
   and the XEP-0308 correction-chain state, so a following ``edit_message``
   of the retracted message is refused ("not the last message") and the
@@ -156,7 +166,7 @@ class _FakeStanza:
     missing keys as dicts so nested plugin interfaces like
     ``msg["retract"]["id"]`` work, and root ``id``, ``<body/>``,
     ``<replace/>`` and ``<retract/>`` are mirrored onto ``self.xml`` so
-    pre-send XML matches what slixmpp builds. ``enable()`` records XEP-0428
+    pre-send XML matches what slixmpp builds. ``enable()`` records XEP-0334
     hints (the adapter sets ``store`` on retractions, like slixmpp's own
     ``send_retraction``).
     """
@@ -238,6 +248,10 @@ class _FakeStanza:
         self.enabled.append(name)
 
     def send(self):
+        if self._client.fail_send:
+            # Test seam (reviewer task23 F4): simulate send() raising before
+            # the stanza is enqueued / emitted.
+            raise RuntimeError("simulated send() failure")
         self.sent = True
         self._client.sent.append(self)
 
@@ -249,6 +263,7 @@ class _FakeClient:
         self.sent = []
         self.make_calls = 0
         self._counter = 0
+        self.fail_send = False  # F4 seam: when True, stanza.send() raises
         self.boundjid = JID("bot@example.com/resource")
         self.plugin = {}
 
@@ -384,7 +399,7 @@ def test_dm_retraction_sends_retract_stanza(adapter_factory):
     """A DM retraction emits exactly ONE body-less stanza: mtype=chat to the
     resolved recipient, a FRESH stanza id, exactly one ``<retract/>`` direct
     child in the XEP-0424 namespace targeting the sent id, and the
-    best-effort XEP-0428 ``store`` hint (like slixmpp's send_retraction)."""
+    best-effort XEP-0334 ``store`` hint (like slixmpp's send_retraction)."""
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
@@ -411,7 +426,7 @@ def test_dm_retraction_sends_retract_stanza(adapter_factory):
     # Body-less signaling stanza (decision-6): no <body/>, no fallback text.
     assert stanza.xml.find("body") is None
     assert not stanza.fields.get("body")
-    # XEP-0428 <store/> hint, best-effort (mirrors slixmpp send_retraction).
+    # XEP-0334 <store/> hint, best-effort (mirrors slixmpp send_retraction).
     assert "store" in stanza.enabled
 
 
@@ -590,3 +605,82 @@ def test_delete_message_refused_when_not_connected_or_plugin_missing(adapter_fac
     inst._retractable_ids[DM_BARE] = {"known-id"}
     assert _run(inst.delete_message(DM_BARE, "known-id")) is False
     assert inst.client.sent == []
+
+
+def test_send_failure_before_enqueue_leaves_id_non_retractable(adapter_factory):
+    """Reviewer task23 F4(a): when ``send()`` raises BEFORE
+    ``_record_enqueued_id`` runs, the stanza id is never recorded in
+    ``_retractable_ids`` — ``delete_message`` on that id is refused and
+    emits NOTHING (a stanza that was never enqueued is never retractable).
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    inst.client.fail_send = True
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is False, "the simulated send() failure must surface"
+
+    # The attempted stanza took fake-id-1 (the first new_id() call) but was
+    # never enqueued, so it must not be retractable.
+    assert inst.client._counter == 1
+    failed_id = "fake-id-1"
+    assert failed_id not in inst._retractable_ids.get(DM_BARE, ())
+    assert _run(inst.delete_message(DM_BARE, failed_id)) is False
+    assert inst.client.sent == [], "the refused retraction must emit nothing"
+
+
+def test_failed_retraction_send_keeps_id_retractable(adapter_factory):
+    """Reviewer task23 F4(b): when the retraction stanza's ``send()``
+    raises inside ``delete_message``, the call returns False AND the target
+    id REMAINS in ``_retractable_ids`` — a retry is allowed (the message is
+    still on the wire, so retracting it later is still valid).
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+
+    inst.client.fail_send = True
+    assert _run(inst.delete_message(DM_BARE, target_id)) is False
+    assert len(inst.client.sent) == 1, "the failed retraction emits nothing"
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "a failed retraction must keep the id retractable (retry allowed)"
+    )
+
+    # Retry once the send path works again: the retraction goes out.
+    inst.client.fail_send = False
+    assert _run(inst.delete_message(DM_BARE, target_id)) is True
+    assert len(inst.client.sent) == 2
+
+
+def test_retractable_ids_window_bounded_oldest_evicted(adapter_factory):
+    """Reviewer task23 F5: ``_retractable_ids`` is bounded per chat to the
+    last ``_RETRACTABLE_IDS_CAP`` ids — after more than CAP sends the
+    OLDEST id has fallen out of the window and is refused (nothing on the
+    wire), while the NEWEST id is still retractable.
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    ids = []
+    for i in range(cap + 1):
+        result = _run(inst.send(DM_BARE, f"message {i}"))
+        assert result.success is True, f"send {i} failed: {result.error}"
+        ids.append(inst._last_sent_id[DM_BARE])
+
+    oldest_id, newest_id = ids[0], ids[-1]
+    window = inst._retractable_ids[DM_BARE]
+    assert len(window) == cap, "the per-chat window must be capped"
+    assert oldest_id not in window, "the oldest id must have been evicted"
+    assert newest_id in window
+
+    sent_before = len(inst.client.sent)
+    assert _run(inst.delete_message(DM_BARE, oldest_id)) is False
+    assert len(inst.client.sent) == sent_before, "evicted-id refusal emits nothing"
+    assert _run(inst.delete_message(DM_BARE, newest_id)) is True

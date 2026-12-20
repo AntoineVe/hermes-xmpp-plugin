@@ -4,7 +4,7 @@ title: 'port(xep-0424): message retraction'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T23:41:00Z'
+updated_date: '2026-12-20T23:48:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -64,4 +64,6 @@ Port XEP-0424 message retraction (delete_message) from the fastfinge lineage —
 
 ## Provenance
 Ports fastfinge@314dde3, fastfinge@c04530e
+
+Review fix round 1 (reviewer task23 findings F2-F5, non-blocking; F1 handled separately as decision-17 by the tech-writer): F2 README documentes XEP-0424 (supported-XEP list + clause in the OMEMO-in-rooms area mirroring the delete_message docstring: body-less retraction stanza sent plaintext even on OMEMO-active DMs per decision-6, DM-only — MUC retraction refused pending room stanza-id mapping, fastfinge@c04530e). F3 relabeled the <store/> hint citations from XEP-0428 to XEP-0334 Message Processing Hints (urn:xmpp:hints) in adapter.py (delete_message comment) and tests/test_retraction.py (4 sites) — no behavior change; the XEP-0428 mentions at adapter.py:1435/1453 are the legitimate aesgcm media fallback indication and were left untouched. F4 pinned two edge cases with new tests: (a) send() raising BEFORE _record_enqueued_id leaves the id absent from _retractable_ids so delete_message refuses it with nothing on the wire; (b) the retraction stanza's own send() raising inside delete_message returns False AND keeps the id retractable (retry allowed). F5 bounded _retractable_ids growth: per-chat deque(maxlen=_RETRACTABLE_IDS_CAP=50) via the new single fill point _record_retractable_id (used by _record_enqueued_id and edit_message); oldest id evicted on insert, recent ids stay retractable, evicted ids refused like unknown ids; disconnect-pruning considered and rejected (pre-reconnect ids remain valid wire targets). New test: after CAP+1 sends the oldest id is refused and the newest still retractable. Validation: .venv/bin/python -m pytest tests -q -> 166 passed (163 baseline + 3 new); ruff check . -> clean. Committed on top of 8a2a4e0 on port/xep-0424-retraction; NOT pushed, no PR, main untouched (AC#4). ACs stay unchecked, status stays In Progress.
 <!-- SECTION:NOTES:END -->
