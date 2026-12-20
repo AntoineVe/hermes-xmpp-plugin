@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T21:29:00Z'
+updated_date: '2026-12-20T21:54:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -72,4 +72,14 @@ Review fix round (static review of port/xep-0308-editing, findings F1-F5, all no
 - F3/F4: tests/test_edit_corrections.py gains 2 tests (9 total): plugin-interface path with a dict-like stanza fake WITHOUT a .xml attribute (encrypted['replace'] / encrypted['eme']), fail-closed DM when encryption produces no stanza (_FakeOmemo encrypt_result='none', previously unused mode), plus double-emission guards (len(client.sent) == N) on the encrypted-DM and opt-in-room correction tests.
 - F5: AC checkboxes reverted to [ ] — they are ticked by the orchestrator after review/merge, not self-certified. Status stays In Progress; implementation notes and drafted PR body kept.
 - Validation after fixes: .venv/bin/python -m pytest tests -q -> 143 passed (134 baseline + 9 new); ruff check . -> clean. Branch still local-only, nothing pushed, no PR (AC#5).
+
+Review fix round 2 (targeted PR #9 review, comment id 1622 by OpenCode; 2 blocking + 1 non-blocking), fixed on top of 2e1327a:
+
+Blocking 1 — successive corrections target the ORIGINAL id (XEP-0308 §4): edit_message resolves the <replace/> target via the new _resolve_correction_target helper. The caller may pass the original id (what the hermes-agent gateway keeps across edits; run_turn_progress only replaces its stored id after a fresh SEND) or the previous correction fresh id (SendResult.message_id chaining); both resolve to the original id while the message is still the last-sent stanza of the chat. New per-chat state _correction_root / _correction_fresh_id, written only by edit_message; a fresh send implicitly invalidates the chain via _last_sent_id. Each correction stanza keeps a FRESH id returned in SendResult.message_id. Updated the chained-edit assertions in test_correction_in_omemo_dm_is_encrypted (original-id and fresh-id chaining both target the original id) and added test_successive_corrections_target_original_id (3 corrections with the same original id, fresh stanza id each time, _last_sent_id tracking consistent).
+
+Blocking 2 — last-message check raced with interleaved sends: chose review option (b), re-validate the last-message state AFTER the OMEMO encryption await and BEFORE any emission or state update (also before the plaintext emission, which can follow an awaited failed encryption), aborting with the same "not the last message" refusal. No await between re-validation and state update keeps the critical section atomic; option (a) per-chat lock was rejected because it would also have to wrap _send_text and _send_media_stanza. Added test_correction_aborted_when_send_interleaves_during_encryption (gated fake OMEMO, interleaved fresh send during the encryption await: correction refused, nothing obsolete emitted, _last_sent_id reflects the newest message).
+
+Non-blocking — outer-body leak / double-OMEMO: inspected the real slixmpp-omemo encrypt_message (xep_0384.py): it copies the stanza, clears the payload, sets a generic fallback body and appends <encrypted/>, so the correction text does NOT remain in the outer body. The _FakeOmemo encrypted mode now mirrors that (payload cleared, OMEMO_FALLBACK_BODY set, stanza id preserved) and the encrypted-correction tests assert the correction text is absent from the outer body.
+
+Validation: .venv/bin/python -m pytest tests -q -> 145 passed (143 baseline + 2 new); ruff check . -> All checks passed. decision-1 behavior unchanged (all 9 original edit-seam tests still pass). Plain push to port/xep-0308-editing on top of 2e1327a; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
 <!-- SECTION:NOTES:END -->

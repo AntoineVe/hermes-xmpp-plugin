@@ -23,10 +23,21 @@ Pinned contract:
   FAILS CLOSED on encryption error (no silent plaintext fallback);
 * a correction whose target is not the last-sent stanza id is refused before
   any encryption or stanza emission;
-* a successful correction returns its FRESH stanza id in
-  ``SendResult.message_id`` and updates ``_last_sent_id``, so the gateway can
-  chain the next edit (fastfinge@314dde3 behavior; hermes-agent
-  run_turn_progress stores ``result.message_id`` as the next edit target).
+* successive corrections of the same message ALL target the ORIGINAL id in
+  ``<replace/>`` (XEP-0308 §4 rules; PR #9 review comment 1622, blocking 1):
+  the caller may pass the original id — what the hermes-agent gateway keeps
+  across edits — or the previous correction's fresh id
+  (``SendResult.message_id`` chaining), both resolving to the original while
+  the message is still the chat's last-sent stanza; each correction stanza
+  carries a FRESH id returned in ``SendResult.message_id``;
+* the last-message check is re-validated after the OMEMO encryption await and
+  before any emission or state update, so a send interleaved in the same chat
+  during encryption makes the correction abort with "not the last message"
+  and nothing obsolete is emitted (PR #9 review comment 1622, blocking 2);
+* an OMEMO-encrypted correction never leaks the correction text into the
+  outer plaintext body: the real slixmpp-omemo ``encrypt_message`` clears the
+  stanza payload and sets a generic fallback body, and the test fake mirrors
+  that behavior (PR #9 review comment 1622, non-blocking).
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
 Hermes core source onto sys.path only for that interpreter). Under any other
@@ -68,6 +79,12 @@ DM_BARE = "alice@example.com"
 OMEMO2_ENCRYPTED = ".//{urn:xmpp:omemo:2}encrypted"
 CORRECT_REPLACE = ".//{urn:xmpp:message-correct:0}replace"
 EME_ENCRYPTION = ".//{urn:xmpp:eme:0}encryption"
+
+# Generic outer body the real slixmpp-omemo encrypt_message sets on the
+# encrypted stanza (xep_0384.py: ``encrypted_message["body"] =
+# self.fallback_message`` after ``.clear()``ing the payload): the plaintext
+# content never survives encryption in the outer body.
+OMEMO_FALLBACK_BODY = "This message is OMEMO encrypted."
 
 DEFAULT_SECRETS = {
     "XMPP_ALLOW_ALL_USERS": "true",
@@ -217,8 +234,12 @@ class _FakeOmemo:
     """Stand-in for the slixmpp-omemo plugin (xep_0384).
 
     ``encrypt_result`` selects the outbound behavior:
-    * ``"encrypted"`` (default): append an OMEMO-2 ``<encrypted/>`` element to
-      the stanza and return it (encryption succeeded).
+    * ``"encrypted"`` (default): mirror the real slixmpp-omemo
+      ``encrypt_message`` (xep_0384.py) — clear the stanza payload (wiping
+      ``<body/>`` and any ``<replace/>``), set the generic fallback body, and
+      append an OMEMO-2 ``<encrypted/>`` element; the stanza id (an
+      attribute, not payload) survives, like the real library copying the
+      message id. The plaintext content must NOT remain in the outer body.
     * ``"raise"``: raise, simulating an encryption failure.
     * ``"none"``: return ``(None, errors)``, simulating "no encrypted stanza
       produced".
@@ -245,8 +266,38 @@ class _FakeOmemo:
             stanza = _FakeStanzaNoXml(msg._client, msg.mto, msg.mtype)
             stanza.fields["id"] = msg.fields.get("id")
             return stanza, []
+        # Mirror the real slixmpp-omemo encrypt_message (xep_0384.py): it
+        # copies the stanza, .clear()s the payload (wiping <body/> and any
+        # <replace/>), sets a GENERIC fallback body, and appends the OMEMO
+        # <encrypted/> element — the plaintext content must not remain in the
+        # outer body. The stanza id (an attribute, not payload) survives.
+        msg.fields.pop("body", None)
+        msg.fields.pop("replace", None)
+        msg.fields["body"] = OMEMO_FALLBACK_BODY
         msg.xml.append(ET.Element("{urn:xmpp:omemo:2}encrypted"))
         return msg, []
+
+
+class _GatedOmemo(_FakeOmemo):
+    """OMEMO fake whose encryption of a CORRECTION stanza parks on an
+    ``asyncio.Event`` gate (PR #9 review comment 1622, blocking 2 concurrency
+    test). Fresh sends (no ``replace`` field on the stanza) encrypt
+    immediately, so an interleaved send can complete while the correction is
+    parked inside the encryption await."""
+
+    def __init__(self):
+        super().__init__(encrypt_result="encrypted")
+        self.gate = asyncio.Event()
+        self.correction_entered = asyncio.Event()
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        if msg.fields.get("replace"):
+            # Park the correction's encryption until the test opens the gate.
+            self.correction_entered.set()
+            await self.gate.wait()
+        return await super().encrypt_message(
+            msg, recipient_jids=recipient_jids, identifier=identifier
+        )
 
 
 @pytest.fixture
@@ -301,8 +352,9 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     stanza carries an OMEMO ``<encrypted/>`` payload, the ``<replace/>``
     element re-attached after encryption (encrypt_message clears it) targeting
     the original id, and the XEP-0380 EME hint. The correction returns its
-    FRESH stanza id, which becomes the new last-sent id so the next edit can
-    chain on it."""
+    FRESH stanza id in ``SendResult.message_id``; successive corrections keep
+    targeting the ORIGINAL id (XEP-0308 §4, PR #9 review comment 1622), and
+    the outer plaintext body never contains the correction text."""
     omemo = _FakeOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -345,8 +397,9 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
         "the encrypted correction must carry the XEP-0380 EME hint (same as "
         "_send_text)"
     )
-    # The correction returns its FRESH stanza id and becomes the new last-sent
-    # id, so the gateway can chain the next edit on it.
+    # The correction returns its FRESH stanza id in SendResult.message_id and
+    # becomes the new last-sent stanza; every <replace/> keeps targeting the
+    # ORIGINAL id (XEP-0308 §4).
     new_id = stanza.fields["id"]
     assert result.message_id == new_id, (
         f"edit_message must return the correction's own stanza id {new_id}, "
@@ -354,6 +407,15 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     )
     assert result.message_id != last_id
     assert inst._last_sent_id[DM_BARE] == new_id
+    # Non-blocking review point (PR #9 comment 1622): the outer plaintext body
+    # of an OMEMO-encrypted correction must NOT contain the correction text —
+    # the real slixmpp-omemo encrypt_message clears the payload and sets a
+    # generic fallback body.
+    outer_body = stanza.fields.get("body") or ""
+    assert "done" not in outer_body, (
+        f"the outer body of an OMEMO-encrypted correction leaked the "
+        f"correction text: {outer_body!r}"
+    )
     # Double-emission guard: the correction must emit EXACTLY ONE stanza —
     # a msg.send() after encrypted.send() would append a second one here.
     assert len(inst.client.sent) == 2, (
@@ -361,15 +423,37 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
         f"{len(inst.client.sent)}"
     )
 
-    # Chained edit on the returned id succeeds (fastfinge@314dde3 behavior;
-    # hermes-agent run_turn_progress stores result.message_id as the next
-    # edit target).
-    chained = _run(inst.edit_message(DM_BARE, result.message_id, "final answer"))
+    # Successive corrections keep targeting the ORIGINAL id (XEP-0308 §4; PR #9
+    # review comment 1622, blocking 1). The hermes-agent gateway keeps the
+    # original id across edits, so a chained edit passes last_id again.
+    chained = _run(inst.edit_message(DM_BARE, last_id, "final answer"))
     assert chained.success is True, f"chained edit failed: {chained.error}"
-    assert inst.client.sent[-1].xml.find(CORRECT_REPLACE).get("id") == new_id
+    chained_stanza = inst.client.sent[-1]
+    chained_replace = chained_stanza.xml.find(CORRECT_REPLACE)
+    assert chained_replace is not None and chained_replace.get("id") == last_id, (
+        f"a successive correction must keep targeting the ORIGINAL id {last_id}, "
+        f"got {chained_replace.get('id') if chained_replace is not None else None!r}"
+    )
+    assert chained_stanza.fields["id"] != new_id, (
+        "each correction stanza must carry a FRESH id"
+    )
+    assert chained.message_id == chained_stanza.fields["id"]
     assert len(inst.client.sent) == 3, (
         "the chained correction must emit exactly one additional stanza, got "
         f"{len(inst.client.sent)}"
+    )
+
+    # A caller chaining on the previous correction's FRESH id
+    # (SendResult.message_id) resolves to the same original target.
+    chained2 = _run(inst.edit_message(DM_BARE, chained.message_id, "final answer v2"))
+    assert chained2.success is True, f"second chained edit failed: {chained2.error}"
+    assert inst.client.sent[-1].xml.find(CORRECT_REPLACE).get("id") == last_id, (
+        "fresh-id chaining must still target the ORIGINAL id "
+        f"{last_id}, got {inst.client.sent[-1].xml.find(CORRECT_REPLACE).get('id')!r}"
+    )
+    assert len(inst.client.sent) == 4, (
+        "the second chained correction must emit exactly one additional stanza, "
+        f"got {len(inst.client.sent)}"
     )
 
 
@@ -627,3 +711,111 @@ def test_correction_refuses_non_last_id_before_encryption(adapter_factory):
         "a refused correction must not attempt OMEMO encryption"
     )
     assert inst.client.sent == [], "a refused correction must not emit a stanza"
+
+
+def test_successive_corrections_target_original_id(adapter_factory):
+    """XEP-0308 §4 rules (PR #9 review comment 1622, blocking 1): successive
+    corrections of the same message ALL target the ORIGINAL id in
+    ``<replace/>``, while each correction stanza carries a FRESH id. The
+    hermes-agent gateway keeps the original id across edits, so three
+    ``edit_message`` calls with the same original id must all succeed, each
+    emitting exactly one stanza whose ``<replace/>`` points at the original
+    id, with ``_last_sent_id`` tracking the latest correction's fresh id."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    result = _run(inst.send(DM_BARE, "still working"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    original_id = inst._last_sent_id[DM_BARE]
+
+    fresh_ids = []
+    for i, text in enumerate(["edit 1", "edit 2", "edit 3"], start=1):
+        result = _run(inst.edit_message(DM_BARE, original_id, text))
+        assert result.success is True, f"correction {i} failed: {result.error}"
+        stanza = inst.client.sent[-1]
+        replace_el = stanza.xml.find(CORRECT_REPLACE)
+        assert replace_el is not None, f"correction {i} lost its <replace/>"
+        assert replace_el.get("id") == original_id, (
+            f"correction {i} must target the ORIGINAL id {original_id}, got "
+            f"{replace_el.get('id')!r}"
+        )
+        fresh_id = stanza.fields["id"]
+        assert fresh_id != original_id, (
+            f"correction {i} must carry a FRESH stanza id, got {fresh_id!r}"
+        )
+        assert fresh_id not in fresh_ids, f"correction {i} reused a stanza id"
+        assert result.message_id == fresh_id
+        # _last_sent_id tracks the fresh id of the latest correction stanza.
+        assert inst._last_sent_id[DM_BARE] == fresh_id
+        # The outer plaintext body never leaks the correction text.
+        assert text not in (stanza.fields.get("body") or ""), (
+            f"correction {i} leaked its text into the outer body: "
+            f"{stanza.fields.get('body')!r}"
+        )
+        fresh_ids.append(fresh_id)
+
+    # Exactly one stanza per correction, on top of the initial send.
+    assert len(inst.client.sent) == 4, (
+        f"expected 1 send + 3 corrections, got {len(inst.client.sent)} stanzas"
+    )
+    # The chain is still alive: a 4th correction with the original id succeeds.
+    result = _run(inst.edit_message(DM_BARE, original_id, "edit 4"))
+    assert result.success is True, f"4th correction failed: {result.error}"
+    assert inst.client.sent[-1].xml.find(CORRECT_REPLACE).get("id") == original_id
+
+
+def test_correction_aborted_when_send_interleaves_during_encryption(adapter_factory):
+    """PR #9 review comment 1622, blocking 2: the last-message check must be
+    re-validated AFTER the OMEMO encryption await and before any emission or
+    state update. While the correction's encryption is parked on a gate, a
+    fresh send in the SAME chat completes; when the gate opens the correction
+    must be REFUSED ("not the last message"), nothing obsolete may be emitted,
+    and ``_last_sent_id`` must reflect the newest message."""
+    omemo = _GatedOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    async def scenario():
+        result = await inst.send(DM_BARE, "still working")
+        assert result.success is True, f"initial send failed: {result.error}"
+        original_id = inst._last_sent_id[DM_BARE]
+        assert len(inst.client.sent) == 1
+
+        correction = asyncio.create_task(
+            inst.edit_message(DM_BARE, original_id, "done")
+        )
+        # Wait until the correction's encryption is parked on the gate.
+        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
+
+        # Interleave a fresh send in the SAME chat while the correction is
+        # parked: it encrypts immediately (no replace field) and completes.
+        newer = await inst.send(DM_BARE, "a newer message")
+        assert newer.success is True, f"interleaved send failed: {newer.error}"
+        newer_id = inst._last_sent_id[DM_BARE]
+        assert newer_id != original_id
+        assert len(inst.client.sent) == 2
+
+        # Release the correction's encryption: the post-encryption
+        # re-validation must now refuse it — the target is no longer last.
+        omemo.gate.set()
+        result = await correction
+        return result, newer_id
+
+    result, newer_id = _run(scenario())
+
+    assert result.success is False, (
+        f"the obsolete correction must be refused, got success=True "
+        f"(message_id={result.message_id!r})"
+    )
+    assert result.error == "not the last message"
+    # Nothing obsolete was emitted: only the initial send and the interleaved
+    # fresh send are on the wire.
+    assert len(inst.client.sent) == 2, (
+        "an obsolete correction stanza was emitted: "
+        f"{len(inst.client.sent)} stanzas on the wire"
+    )
+    # State reflects the newest message, not the aborted correction.
+    assert inst._last_sent_id[DM_BARE] == newer_id
