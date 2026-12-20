@@ -39,17 +39,17 @@ Pinned contract:
   stanza payload and sets a generic fallback body, and the test fake mirrors
   that behavior (PR #9 review comment 1622, non-blocking);
 * a fragmented send records EACH chunk's stanza id in ``_last_sent_id`` (and
-  invalidates any open correction chain) as soon as the chunk is created,
-  before yielding control — a correction targeting the pre-fragmentation
-  message is refused once a newer chunk exists, even while the send is still
-  mid-loop and even when the chunk loop errors right after queueing the
-  first chunk (PR #9 review comment 1625, blocking 1);
+  invalidates any open correction chain) only AFTER the chunk is successfully
+  enqueued (send() returned), never at creation — a chunk that is never sent
+  never overwrites the previous last-sent id, a mid-loop failure leaves the
+  id of the last chunk actually enqueued, and concurrent sends are ordered by
+  enqueue, not creation (PR #9 last blocking finding, round 5, superseding
+  the eager-at-creation recording of review comment 1625);
 * a media send (``_send_media_stanza``) records its stanza id in
-  ``_last_sent_id`` (and invalidates any open correction chain) as soon as
-  the stanza exists, before the encryption await yields control — a
-  correction targeting the pre-media message is refused once the media
-  stanza exists, even while the send is still mid-flow and even when it
-  fails mid-flow right after queueing the stanza (PR #9 reviewer r5, N1);
+  ``_last_sent_id`` (and invalidates any open correction chain) only AFTER
+  the stanza is successfully enqueued, never at creation — a media send that
+  fails before enqueueing preserves the previous last-sent id (PR #9 round 5,
+  superseding the eager recording of reviewer r5 N1);
 * the OMEMO requirement is re-evaluated immediately before emission: a DM
   that becomes OMEMO-required while the correction's encryption await is
   parked never receives a plaintext correction — the fallback is refused
@@ -323,9 +323,9 @@ class _ChunkGateOmemo(_FakeOmemo):
     a ``replace`` field) on an ``asyncio.Event`` gate, while corrections
     (which carry ``replace``) encrypt immediately — the inverse of
     ``_GatedOmemo``. Lets a test park a fragmented ``_send_text`` mid-loop
-    (chunk created, id recorded, encryption awaited) and attempt a correction
-    while the send is still in flight (PR #9 review comment 1625, blocking 1
-    concurrency test). The gate starts OPEN so initial sends pass through.
+    (chunk created, NOT yet enqueued, encryption awaited) and attempt a
+    correction while the send is still in flight (PR #9 round 5 enqueue-time
+    semantics test). The gate starts OPEN so initial sends pass through.
     """
 
     def __init__(self):
@@ -348,9 +348,9 @@ class _MediaGateOmemo(_FakeOmemo):
     XEP-0066 ``jabber:x:oob`` element, attached by ``_attach_oob_url``) on an
     ``asyncio.Event`` gate, while text sends and corrections (no OOB element)
     encrypt immediately. Lets a test park a media send mid-flow (stanza
-    created, id recorded, encryption awaited) and attempt a correction while
-    the send is still in flight (PR #9 reviewer r5, N1 concurrency test). The
-    gate starts OPEN so initial sends pass through.
+    created, NOT yet enqueued, encryption awaited) and attempt a correction
+    while the send is still in flight (PR #9 round 5 enqueue-time semantics
+    test). The gate starts OPEN so initial sends pass through.
     """
 
     def __init__(self):
@@ -366,6 +366,66 @@ class _MediaGateOmemo(_FakeOmemo):
         return await super().encrypt_message(
             msg, recipient_jids=recipient_jids, identifier=identifier
         )
+
+
+class _FirstSendGateOmemo(_FakeOmemo):
+    """OMEMO fake that, once ARMED, parks the encryption of the NEXT fresh
+    send stanza (no ``replace`` field) on an ``asyncio.Event`` gate; everything
+    else encrypts immediately. Lets a test create stanza A (parked, not yet
+    enqueued), then create and fully enqueue stanza B, then release A — so the
+    ENQUEUE order is the inverse of the CREATION order (PR #9 round 5
+    concurrency test: the recorded ``_last_sent_id`` must follow the enqueue
+    order, not the creation order). The gate starts OPEN so initial sends pass
+    through.
+    """
+
+    def __init__(self):
+        super().__init__(encrypt_result="encrypted")
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.armed = False
+        self.first_entered = asyncio.Event()
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        if self.armed and not msg.fields.get("replace"):
+            self.armed = False
+            self.first_entered.set()
+            await self.gate.wait()
+        return await super().encrypt_message(
+            msg, recipient_jids=recipient_jids, identifier=identifier
+        )
+
+
+class _MidLoopFailOmemo(_FakeOmemo):
+    """OMEMO fake that, once ARMED, lets the NEXT fresh-chunk encryption
+    (stanza WITHOUT a ``replace`` field) through and raises on the one AFTER
+    it. Injects a mid-loop failure into a fragmented ``_send_text``: the first
+    chunk is already enqueued, the failing chunk never is (PR #9 round 5
+    failure-preservation test).
+    """
+
+    def __init__(self):
+        super().__init__(encrypt_result="encrypted")
+        self.armed = False
+        self._fresh_seen = 0
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        if self.armed and not msg.fields.get("replace"):
+            self._fresh_seen += 1
+            if self._fresh_seen >= 2:
+                self.armed = False
+                raise RuntimeError("mid-loop encryption boom")
+        return await super().encrypt_message(
+            msg, recipient_jids=recipient_jids, identifier=identifier
+        )
+
+
+class _SendBoomStanza(_FakeStanza):
+    """Stanza stand-in whose ``send()`` raises: the stanza is created but never
+    enqueued (PR #9 round 5 failure-preservation test)."""
+
+    def send(self):
+        raise RuntimeError("send boom")
 
 
 @pytest.fixture
@@ -889,14 +949,16 @@ def test_correction_aborted_when_send_interleaves_during_encryption(adapter_fact
     assert inst._last_sent_id[DM_BARE] == newer_id
 
 
-def test_fragmented_send_invalidates_correction_mid_loop(adapter_factory):
-    """PR #9 review comment 1625, blocking 1: ``_send_text`` must record EACH
+def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
+    """PR #9 last blocking finding (round 5): ``_send_text`` must record EACH
     chunk's stanza id in ``_last_sent_id`` (and invalidate any open correction
-    chain) as soon as the chunk is created, BEFORE yielding control — not only
-    after the whole chunking loop. While a fragmented send is parked mid-loop
-    (first chunk created but not yet sent), a correction targeting the
-    pre-fragmentation message must already be REFUSED ("not the last
-    message"), because a newer chunk exists."""
+    chain) only AFTER the chunk is successfully ENQUEUED (send() returned),
+    not at stanza creation. While a fragmented send is parked mid-loop (first
+    chunk created but not yet enqueued), the pre-fragmentation message is
+    still the last ENQUEUED stanza: ``_last_sent_id`` is unchanged and a
+    correction targeting it is still ALLOWED. Once the chunks are enqueued,
+    the recorded id is the last chunk actually enqueued and the correction
+    chain is invalidated."""
     omemo = _ChunkGateOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -912,14 +974,15 @@ def test_fragmented_send_invalidates_correction_mid_loop(adapter_factory):
         omemo.gate.clear()
         omemo.chunk_entered.clear()
         fragmented = asyncio.create_task(inst.send(DM_BARE, "y" * 4500))
-        # Chunk 1 is created (id recorded) and parked in encryption: the
-        # fragmented send is mid-loop and chunk 1 is NOT yet on the wire.
+        # Chunk 1 is created and parked in encryption: the fragmented send is
+        # mid-loop and chunk 1 is NOT yet enqueued.
         await asyncio.wait_for(omemo.chunk_entered.wait(), timeout=5)
         mid_loop_last_id = inst._last_sent_id[DM_BARE]
         sent_mid_loop = len(inst.client.sent)
 
-        # The correction targets the pre-fragmentation message: it must be
-        # refused NOW, while the newer chunk only exists (not yet sent).
+        # The correction targets the pre-fragmentation message, which is still
+        # the last ENQUEUED stanza: it must be ALLOWED now (creation alone does
+        # not invalidate it).
         correction = await inst.edit_message(DM_BARE, original_id, "done")
 
         # Release the fragmented send so it can complete.
@@ -929,37 +992,48 @@ def test_fragmented_send_invalidates_correction_mid_loop(adapter_factory):
 
     correction, mid_loop_last_id, sent_mid_loop, original_id, frag_result = _run(scenario())
 
-    # Eager recording: the queued chunk's id replaced the old last-sent id as
-    # soon as the chunk was created, while the send was still mid-loop.
-    assert mid_loop_last_id != original_id, (
-        "the first chunk's stanza id must be recorded in _last_sent_id as soon "
-        "as the chunk is created (mid-loop), not only after the loop finishes"
+    # Enqueue-time recording: while chunk 1 was only created (parked in
+    # encryption), the recorded id still pointed at the previous message.
+    assert mid_loop_last_id == original_id, (
+        "a chunk that is created but not yet enqueued must NOT overwrite "
+        f"_last_sent_id, got {mid_loop_last_id!r} (expected {original_id!r})"
     )
     assert sent_mid_loop == 1, (
         f"chunk 1 must not be on the wire yet while parked, got {sent_mid_loop} stanzas"
     )
-    # The correction is refused: the pre-fragmentation message is no longer
-    # the last-sent stanza once a newer chunk exists.
-    assert correction.success is False, (
-        "the correction must be refused once a newer chunk exists, got "
-        f"success=True (message_id={correction.message_id!r})"
+    # The correction of the still-last-enqueued message is allowed and emitted.
+    assert correction.success is True, (
+        "the correction must be allowed while no newer stanza is enqueued, "
+        f"got refused: {correction.error!r}"
     )
-    assert correction.error == "not the last message"
-    # The fragmented send then completes normally: 3 chunks on the wire.
+    # The fragmented send then completes normally: initial send + correction +
+    # 3 chunk stanzas on the wire.
     assert frag_result.success is True, f"fragmented send failed: {frag_result.error}"
-    assert len(inst.client.sent) == 4, (
-        f"expected 1 initial + 3 chunk stanzas, got {len(inst.client.sent)}"
+    assert len(inst.client.sent) == 5, (
+        f"expected 1 initial + 1 correction + 3 chunk stanzas, got {len(inst.client.sent)}"
     )
+    # The recorded id is the LAST chunk actually enqueued, and the correction
+    # chain opened by the mid-loop correction was invalidated at enqueue time.
     assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+
+    # A further correction of the pre-fragmentation message is now refused:
+    # newer chunks have been enqueued since.
+    refused = _run(inst.edit_message(DM_BARE, original_id, "again"))
+    assert refused.success is False
+    assert refused.error == "not the last message"
 
 
-def test_correction_refused_after_fragmented_send_fails_mid_loop(adapter_factory):
-    """PR #9 review comment 1625, blocking 1 (error case): the chunk id must be
-    recorded even when the chunk loop ERRORS right after queueing the first
-    chunk. A fragmented send whose first chunk is created but whose encryption
-    then fails (fail-closed DM) leaves the queued chunk's id in
-    ``_last_sent_id``: the pre-fragmentation message is no longer correctable
-    and no stale correction may be emitted."""
+def test_fragmented_send_failure_preserves_last_enqueued_id(adapter_factory):
+    """PR #9 last blocking finding (round 5, error case): a fragmented send
+    that FAILS must never overwrite ``_last_sent_id`` with the id of a stanza
+    that was never enqueued. (1) If the first chunk's encryption raises
+    (fail-closed DM), nothing is enqueued and the previous id is PRESERVED —
+    the previous message stays correctable. (2) If the loop fails after
+    chunk 1 was enqueued, the recorded id is chunk 1's — the last chunk
+    ACTUALLY enqueued — not the failed chunk's."""
+    # (1) Failure BEFORE any enqueue: previous id preserved.
     omemo = _FakeOmemo(encrypt_result="raise")
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -968,33 +1042,62 @@ def test_correction_refused_after_fragmented_send_fails_mid_loop(adapter_factory
     # itself fail closed, so simulate a message sent before the key problem.
     inst._last_sent_id[DM_BARE] = "prior-id"
 
-    # Fragmented send: chunk 1 is created (id recorded eagerly) but its
-    # encryption raises -> the send fails closed mid-loop, nothing on the wire.
     result = _run(inst.send(DM_BARE, "z" * 4500))
     assert result.success is False, "the failing-OMEMO send must fail closed"
     assert inst.client.sent == [], (
         "no chunk may reach the wire when the first chunk's encryption fails"
     )
-    # The queued chunk's id was recorded despite the mid-loop failure.
-    assert inst._last_sent_id[DM_BARE] != "prior-id", (
-        "the first chunk's stanza id must be recorded in _last_sent_id even "
-        "when the chunk loop errors right after queueing it"
+    assert inst._last_sent_id[DM_BARE] == "prior-id", (
+        "a send that fails before enqueueing must PRESERVE the previous "
+        f"_last_sent_id, got {inst._last_sent_id[DM_BARE]!r}"
     )
 
-    # The pre-fragmentation message is no longer the last-sent stanza: a
-    # correction targeting it must be refused at entry, not emitted.
+    # The previous message is still the last ENQUEUED stanza: a correction
+    # targeting it is still allowed.
     omemo.encrypt_result = "encrypted"
-    encrypt_calls_before = len(omemo.encrypt_calls)
     correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
-    assert correction.success is False, (
-        "the correction must be refused after the fragmented send queued a "
-        f"newer chunk, got success=True (message_id={correction.message_id!r})"
+    assert correction.success is True, (
+        "the correction of the preserved last-enqueued id must be allowed, "
+        f"got {correction.error!r}"
     )
-    assert correction.error == "not the last message"
-    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
-        "a correction refused at entry must not attempt OMEMO encryption"
+    assert len(inst.client.sent) == 1, (
+        "the allowed correction must emit exactly one stanza"
     )
-    assert inst.client.sent == [], "a refused correction must not emit a stanza"
+
+    # (2) Mid-loop failure AFTER chunk 1 was enqueued: the recorded id is the
+    # last chunk actually enqueued.
+    omemo2 = _MidLoopFailOmemo()
+    inst2 = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo2)
+    inst2.client = _FakeClient()
+    inst2._omemo_chats.add(DM_BARE)
+
+    baseline = _run(inst2.send(DM_BARE, "baseline"))
+    assert baseline.success is True, f"baseline send failed: {baseline.error}"
+    baseline_id = inst2._last_sent_id[DM_BARE]
+
+    omemo2.armed = True  # chunk 1 encrypts through, chunk 2 raises
+    frag = _run(inst2.send(DM_BARE, "y" * 4500))
+    assert frag.success is False, "the mid-loop-failing send must fail closed"
+    # Chunk 1 WAS enqueued before the failure; chunks 2+ never were.
+    assert len(inst2.client.sent) == 2, (
+        f"expected baseline + chunk 1 on the wire, got {len(inst2.client.sent)} stanzas"
+    )
+    chunk1_id = inst2.client.sent[-1].fields["id"]
+    assert chunk1_id != baseline_id
+    assert inst2._last_sent_id[DM_BARE] == chunk1_id, (
+        "the recorded id must be the last chunk ACTUALLY enqueued (chunk 1), "
+        f"got {inst2._last_sent_id[DM_BARE]!r}"
+    )
+
+    # The pre-send message is no longer correctable...
+    refused = _run(inst2.edit_message(DM_BARE, baseline_id, "done"))
+    assert refused.success is False
+    assert refused.error == "not the last message"
+    # ...but chunk 1, still the last enqueued stanza, is.
+    allowed = _run(inst2.edit_message(DM_BARE, chunk1_id, "done"))
+    assert allowed.success is True, (
+        f"the correction of the last enqueued chunk must be allowed, got {allowed.error!r}"
+    )
 
 
 def test_correction_refused_when_dm_becomes_omemo_required_during_encryption(adapter_factory):
@@ -1088,14 +1191,15 @@ def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(a
     )
 
 
-def test_media_send_invalidates_correction_mid_flow(adapter_factory, monkeypatch, tmp_path):
-    """PR #9 reviewer r5, N1: ``_send_media_stanza`` must record the media
-    stanza's id in ``_last_sent_id`` (and invalidate any open correction
-    chain) as soon as the stanza exists, BEFORE the encryption await yields
-    control — not only after the send completes. While a media send is parked
-    mid-flow (stanza created but not yet sent), a correction targeting the
-    pre-media message must already be REFUSED ("not the last message"), and
-    the recorded last id must reflect the media stanza."""
+def test_media_send_records_id_at_enqueue_not_creation(adapter_factory, monkeypatch, tmp_path):
+    """PR #9 last blocking finding (round 5): ``_send_media_stanza`` must
+    record the media stanza's id in ``_last_sent_id`` (and invalidate any open
+    correction chain) only AFTER the stanza is successfully ENQUEUED, not at
+    creation. While a media send is parked mid-flow (stanza created but not
+    yet enqueued), the pre-media message is still the last ENQUEUED stanza:
+    ``_last_sent_id`` is unchanged and a correction targeting it is still
+    ALLOWED. Once the media stanza is enqueued, the recorded id is the media
+    stanza's and the chain is invalidated."""
     omemo = _MediaGateOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -1121,14 +1225,14 @@ def test_media_send_invalidates_correction_mid_flow(adapter_factory, monkeypatch
         omemo.gate.clear()
         omemo.media_entered.clear()
         media = asyncio.create_task(inst.send_image_file(DM_BARE, str(image)))
-        # The media stanza is created (id recorded) and parked in encryption:
-        # the send is mid-flow and the stanza is NOT yet on the wire.
+        # The media stanza is created and parked in encryption: the send is
+        # mid-flow and the stanza is NOT yet enqueued.
         await asyncio.wait_for(omemo.media_entered.wait(), timeout=5)
         mid_flow_last_id = inst._last_sent_id[DM_BARE]
         sent_mid_flow = len(inst.client.sent)
 
-        # The correction targets the pre-media message: it must be refused
-        # NOW, while the media stanza only exists (not yet sent).
+        # The correction targets the pre-media message, still the last
+        # ENQUEUED stanza: it must be ALLOWED now.
         correction = await inst.edit_message(DM_BARE, original_id, "done")
 
         # Release the media send so it can complete.
@@ -1138,36 +1242,44 @@ def test_media_send_invalidates_correction_mid_flow(adapter_factory, monkeypatch
 
     correction, mid_flow_last_id, sent_mid_flow, original_id, media_result = _run(scenario())
 
-    # Eager recording: the media stanza's id replaced the old last-sent id as
-    # soon as the stanza existed, while the send was still mid-flow.
-    assert mid_flow_last_id != original_id, (
-        "the media stanza's id must be recorded in _last_sent_id as soon as "
-        "the stanza is created (mid-flow), not only after the send completes"
+    # Enqueue-time recording: while the media stanza was only created (parked
+    # in encryption), the recorded id still pointed at the previous message.
+    assert mid_flow_last_id == original_id, (
+        "a media stanza that is created but not yet enqueued must NOT overwrite "
+        f"_last_sent_id, got {mid_flow_last_id!r} (expected {original_id!r})"
     )
     assert sent_mid_flow == 1, (
         f"the media stanza must not be on the wire yet while parked, got {sent_mid_flow} stanzas"
     )
-    # The correction is refused: the pre-media message is no longer the
-    # last-sent stanza once the media stanza exists.
-    assert correction.success is False, (
-        "the correction must be refused once a media stanza exists, got "
-        f"success=True (message_id={correction.message_id!r})"
+    # The correction of the still-last-enqueued message is allowed and emitted.
+    assert correction.success is True, (
+        "the correction must be allowed while no newer stanza is enqueued, "
+        f"got refused: {correction.error!r}"
     )
-    assert correction.error == "not the last message"
-    # The media send then completes normally: initial send + media stanza.
+    # The media send then completes normally: initial send + correction +
+    # media stanza.
     assert media_result.success is True, f"media send failed: {media_result.error}"
-    assert len(inst.client.sent) == 2, (
-        f"expected 1 initial send + 1 media stanza, got {len(inst.client.sent)}"
+    assert len(inst.client.sent) == 3, (
+        f"expected 1 initial send + 1 correction + 1 media stanza, got {len(inst.client.sent)}"
     )
+    # The recorded id is the media stanza's (enqueued last) and the correction
+    # chain opened by the mid-flow correction was invalidated at enqueue time.
     assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+
+    # A further correction of the pre-media message is now refused: the media
+    # stanza has been enqueued since.
+    refused = _run(inst.edit_message(DM_BARE, original_id, "again"))
+    assert refused.success is False
+    assert refused.error == "not the last message"
 
 
-def test_correction_refused_after_media_send_fails_mid_flow(adapter_factory, monkeypatch, tmp_path):
-    """PR #9 reviewer r5, N1 (error case): the media stanza id must be recorded
-    even when the send FAILS mid-flow right after the stanza was queued. A
-    media send whose encryption raises (fail-closed DM) leaves the queued
-    stanza's id in ``_last_sent_id``: the pre-media message is no longer
-    correctable and no stale correction may be emitted."""
+def test_media_send_failure_preserves_last_enqueued_id(adapter_factory, monkeypatch, tmp_path):
+    """PR #9 last blocking finding (round 5, error case): a media send whose
+    encryption raises (fail-closed DM) fails BEFORE the stanza is enqueued —
+    the previous ``_last_sent_id`` must be PRESERVED (a stanza that was never
+    sent must not overwrite it), and the previous message stays correctable."""
     omemo = _FakeOmemo(encrypt_result="raise")
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -1184,30 +1296,121 @@ def test_correction_refused_after_media_send_fails_mid_flow(adapter_factory, mon
     image = tmp_path / "image.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
 
-    # Media send: the stanza is created (id recorded eagerly) but its
-    # encryption raises -> the send fails closed mid-flow, nothing on the wire.
+    # Media send: the stanza is created but its encryption raises -> the send
+    # fails closed mid-flow, nothing on the wire.
     result = _run(inst.send_image_file(DM_BARE, str(image)))
     assert result.success is False, "the failing-OMEMO media send must fail closed"
     assert inst.client.sent == [], (
         "no media stanza may reach the wire when its encryption fails"
     )
-    # The queued media stanza's id was recorded despite the mid-flow failure.
-    assert inst._last_sent_id[DM_BARE] != "prior-id", (
-        "the media stanza's id must be recorded in _last_sent_id even when "
-        "the send fails mid-flow right after queueing it"
+    assert inst._last_sent_id[DM_BARE] == "prior-id", (
+        "a media send that fails before enqueueing must PRESERVE the previous "
+        f"_last_sent_id, got {inst._last_sent_id[DM_BARE]!r}"
     )
 
-    # The pre-media message is no longer the last-sent stanza: a correction
-    # targeting it must be refused at entry, not emitted.
+    # The previous message is still the last ENQUEUED stanza: a correction
+    # targeting it is still allowed.
     omemo.encrypt_result = "encrypted"
-    encrypt_calls_before = len(omemo.encrypt_calls)
     correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
-    assert correction.success is False, (
-        "the correction must be refused after the media send queued a newer "
-        f"stanza, got success=True (message_id={correction.message_id!r})"
+    assert correction.success is True, (
+        "the correction of the preserved last-enqueued id must be allowed, "
+        f"got {correction.error!r}"
     )
-    assert correction.error == "not the last message"
-    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
-        "a correction refused at entry must not attempt OMEMO encryption"
+    assert len(inst.client.sent) == 1, (
+        "the allowed correction must emit exactly one stanza"
     )
-    assert inst.client.sent == [], "a refused correction must not emit a stanza"
+
+
+def test_concurrent_sends_record_last_enqueued_id(adapter_factory):
+    """PR #9 last blocking finding (round 5, concurrency): two concurrent
+    sends in the SAME chat must leave ``_last_sent_id`` equal to the id of the
+    stanza enqueued LAST — ordering by ENQUEUE, not by creation. Stanza A is
+    created FIRST but parked inside its encryption await; stanza B is created
+    AFTER A yet enqueued FIRST; when A is released it is enqueued LAST and its
+    id must be the recorded one (the old creation-time recording left B's id,
+    which was never the last enqueued)."""
+    omemo = _FirstSendGateOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    async def scenario():
+        baseline = await inst.send(DM_BARE, "baseline")
+        assert baseline.success is True, f"baseline send failed: {baseline.error}"
+        baseline_id = inst._last_sent_id[DM_BARE]
+
+        # Arm the gate and start send A: stanza A is CREATED first but parks
+        # inside its encryption await before being enqueued.
+        omemo.gate.clear()
+        omemo.armed = True
+        send_a = asyncio.create_task(inst.send(DM_BARE, "message A"))
+        await asyncio.wait_for(omemo.first_entered.wait(), timeout=5)
+        # Stanza A exists but is NOT enqueued: the recorded id is unchanged.
+        assert inst._last_sent_id[DM_BARE] == baseline_id
+
+        # Send B is created AFTER stanza A but encrypts immediately and is
+        # enqueued FIRST.
+        result_b = await inst.send(DM_BARE, "message B")
+        assert result_b.success is True, f"send B failed: {result_b.error}"
+        id_b = inst._last_sent_id[DM_BARE]
+        assert id_b != baseline_id
+
+        # Release A: stanza A is enqueued LAST.
+        omemo.gate.set()
+        result_a = await send_a
+        assert result_a.success is True, f"send A failed: {result_a.error}"
+        return baseline_id, id_b, result_a.message_id
+
+    baseline_id, id_b, id_a = _run(scenario())
+
+    # Creation order was A then B; enqueue order was B then A. The recorded id
+    # must follow the ENQUEUE order: A (enqueued last) wins.
+    assert id_a != id_b
+    assert id_a != baseline_id
+    assert inst._last_sent_id[DM_BARE] == id_a, (
+        "the recorded _last_sent_id must be the id of the stanza enqueued "
+        f"LAST ({id_a!r}), got {inst._last_sent_id[DM_BARE]!r}"
+    )
+    assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+
+
+def test_send_failure_before_enqueue_preserves_last_id(adapter_factory, monkeypatch):
+    """PR #9 last blocking finding (round 5, failure preservation): a send
+    whose stanza FAILS BEFORE ENQUEUE (here: ``send()`` itself raises on the
+    plaintext path) must leave the previous valid ``_last_sent_id`` untouched,
+    and a correction of that previous message must still be allowed — it is
+    still the last ENQUEUED stanza. The old creation-time recording overwrote
+    the valid id with the id of a stanza that was never sent."""
+    inst = adapter_factory()  # no OMEMO plugin: plaintext path
+    inst.client = _FakeClient()
+
+    result = _run(inst.send(DM_BARE, "still working"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    original_id = inst._last_sent_id[DM_BARE]
+    assert len(inst.client.sent) == 1
+
+    # Make every new stanza's send() raise: created but never enqueued.
+    original_make_message = inst.client.make_message
+    monkeypatch.setattr(
+        inst.client,
+        "make_message",
+        lambda mto=None, mtype=None: _SendBoomStanza(inst.client, mto, mtype),
+    )
+    failed = _run(inst.send(DM_BARE, "never enqueued"))
+    monkeypatch.setattr(inst.client, "make_message", original_make_message)
+
+    assert failed.success is False, "the booming send must fail"
+    assert len(inst.client.sent) == 1, "the failed send must not emit a stanza"
+    assert inst._last_sent_id[DM_BARE] == original_id, (
+        "a send that fails before enqueueing must PRESERVE the previous valid "
+        f"_last_sent_id, got {inst._last_sent_id[DM_BARE]!r} (expected {original_id!r})"
+    )
+
+    # The previous message is still the last ENQUEUED stanza: a correction of
+    # it must still be allowed.
+    correction = _run(inst.edit_message(DM_BARE, original_id, "done"))
+    assert correction.success is True, (
+        "the correction of the preserved last-enqueued id must be allowed, "
+        f"got {correction.error!r}"
+    )
+    assert len(inst.client.sent) == 2

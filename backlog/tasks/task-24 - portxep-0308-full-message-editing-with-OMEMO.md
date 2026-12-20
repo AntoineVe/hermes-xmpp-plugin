@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T22:23:00Z'
+updated_date: '2026-12-20T22:43:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -102,4 +102,12 @@ N3 - unreachable 'force_omemo or' disjunct in the pre-emission guard: kept with 
 N4 - worktree hygiene: AGENTS.md and backlog/docs/** NOT touched (handled separately by PR #10); the commit contains only adapter.py, tests/test_edit_corrections.py and this TASK-24 note.
 
 Validation: .venv/bin/python -m pytest tests -q -> 151 passed (149 baseline + 2 new); ruff check . -> All checks passed. decision-1 intact (all 15 pre-existing edit tests still pass). Plain push to port/xep-0308-editing on top of 707936d; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
+
+Review fix round 5 (PR #9 last blocking finding, owner message refs adapter.py:1157/1200/1429 - last-sent id at ENQUEUE, preserved on failure), fixed on top of b754950:
+
+Blocking - last-sent id recorded at stanza CREATION instead of ENQUEUE: new _record_enqueued_id helper writes _last_sent_id (and pops any open _correction_root/_correction_fresh_id chain) ONLY after a successful send() - in _send_text after each per-chunk enqueue (encrypted and plaintext paths) and in _send_media_stanza after the encrypted or plaintext send. A send that fails before enqueueing (encryption error, send exception, mid-loop abort) now PRESERVES the previous valid id; a mid-loop failure leaves the id of the last chunk actually enqueued; two concurrent sends leave the id of the stanza enqueued LAST (ordering by enqueue, not creation). This supersedes the eager-at-creation recording of review comment 1625 / reviewer r5 N1: the correction chain is now invalidated when a newer stanza is actually ENQUEUED, not merely created - a correction of the previous message stays allowed while no newer stanza has been enqueued. edit_message's own post-emission state write is unchanged. Docstrings/comments updated accordingly (adapter.py __init__ state comments, _send_text, _send_media_stanza, test module pinned contract).
+
+Tests: the 4 tests pinning the old eager semantics were updated to the enqueue-time semantics (renamed: test_fragmented_send_records_id_at_enqueue_not_creation, test_fragmented_send_failure_preserves_last_enqueued_id, test_media_send_records_id_at_enqueue_not_creation, test_media_send_failure_preserves_last_enqueued_id) and 2 added: test_concurrent_sends_record_last_enqueued_id (creation order A then B, enqueue order B then A -> recorded id is A's, the last enqueued) and test_send_failure_before_enqueue_preserves_last_id (send() raises before enqueue -> previous id preserved, correction of it still allowed). New fakes: _FirstSendGateOmemo, _MidLoopFailOmemo, _SendBoomStanza. All 6 verified RED against pre-fix adapter.py (temp copy under /tmp/vibe) and GREEN after the fix.
+
+Validation: .venv/bin/python -m pytest tests -q -> 153 passed (151 baseline + 2 new); ruff check . -> No issues found. decision-1 intact (all pre-existing edit-seam tests still pass). Plain push to port/xep-0308-editing on top of b754950; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
 <!-- SECTION:NOTES:END -->

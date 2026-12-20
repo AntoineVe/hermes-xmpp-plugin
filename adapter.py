@@ -501,11 +501,15 @@ class XMPPAdapter(BasePlatformAdapter):
         # the sender's nick; outbound sends to a tracked room go out as
         # mtype="groupchat" addressed to the room bare JID.
         self._muc_rooms: set[str] = set()
-        # Per-chat last-sent stanza id. XEP-0308 Last Message Correction can only
-        # replace the immediately previous message, so edit_message must refuse
-        # to correct anything that is no longer the most recent message we sent
-        # (a client silently ignores a correction whose target is not the last
-        # message, leaving the stale bubble on screen).
+        # Per-chat last-sent stanza id, recorded only AFTER a stanza is
+        # successfully enqueued (send() returned), never at stanza creation
+        # (PR #9 last blocking finding, round 5) — a send that fails before
+        # enqueueing preserves the previous valid id. XEP-0308 Last Message
+        # Correction can only replace the immediately previous message, so
+        # edit_message must refuse to correct anything that is no longer the
+        # most recent message we sent (a client silently ignores a correction
+        # whose target is not the last message, leaving the stale bubble on
+        # screen).
         self._last_sent_id: Dict[str, str] = {}
         # XEP-0308 correction-chain state (PR #9 review round 2, comment 1622):
         # while the last stanza sent in a chat is one of OUR corrections,
@@ -513,10 +517,12 @@ class XMPPAdapter(BasePlatformAdapter):
         # <replace/> must keep targeting (XEP-0308 §4 rules) and
         # ``_correction_fresh_id`` the fresh stanza id of that last
         # correction. Both are written only by edit_message; a fresh send
-        # invalidates them — _send_text pops them explicitly as soon as it
-        # records a new chunk id (PR #9 review comment 1625), and any send
-        # moving ``_last_sent_id`` to a new id makes a stale chain
-        # unresolvable in _resolve_correction_target.
+        # invalidates them when a newer stanza is successfully ENQUEUED
+        # (_send_text / _send_media_stanza pop them at the post-enqueue
+        # recording point — PR #9 round 5, superseding the eager-at-creation
+        # invalidation of review comment 1625), and any send moving
+        # ``_last_sent_id`` to a new id makes a stale chain unresolvable in
+        # _resolve_correction_target.
         self._correction_root: Dict[str, str] = {}
         self._correction_fresh_id: Dict[str, str] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
@@ -1119,6 +1125,27 @@ class XMPPAdapter(BasePlatformAdapter):
         logger.warning("XMPP: TTS audio generation failed or empty; skipping voice reply")
         return SendResult(success=False, error="TTS audio generation failed")
 
+    def _record_enqueued_id(self, recipient_bare: str, stanza) -> None:
+        """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
+
+        PR #9 last blocking finding (review round 5): the id is written ONLY
+        here, after ``send()`` returned — never at stanza creation — and any
+        open correction chain is invalidated at the same point. Two concurrent
+        sends therefore leave the id of the stanza enqueued LAST (ordering by
+        enqueue, not creation), and a send that fails before enqueueing
+        preserves the previous valid id. No await sits between ``send()`` and
+        this write, so the critical section is atomic on the event loop.
+        """
+        try:
+            stanza_id = stanza["id"]
+        except Exception:
+            stanza_id = None
+        if not stanza_id:
+            return
+        self._last_sent_id[recipient_bare] = stanza_id
+        self._correction_root.pop(recipient_bare, None)
+        self._correction_fresh_id.pop(recipient_bare, None)
+
     async def _send_text(self, recipient: JID, text: str) -> SendResult:
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
@@ -1146,17 +1173,12 @@ class XMPPAdapter(BasePlatformAdapter):
                 msg["body"] = chunk
                 msg["id"] = self.client.new_id()
                 last_msg_id = msg["id"]
-                # PR #9 review comment 1625 (blocking 1): record EACH chunk's
-                # stanza id in _last_sent_id as soon as the chunk is created,
-                # BEFORE any await (OMEMO encryption, inter-chunk sleep) yields
-                # control, and invalidate any open correction chain. A
-                # correction targeting the previous message must be refused
-                # ("not the last message") as soon as a newer chunk exists —
-                # even if this send later fails mid-loop — so a chunk already
-                # queued can never race a correction of the older message.
-                self._last_sent_id[recipient_bare] = msg["id"]
-                self._correction_root.pop(recipient_bare, None)
-                self._correction_fresh_id.pop(recipient_bare, None)
+                # PR #9 last blocking finding (round 5): the chunk id is NOT
+                # recorded here at creation — _record_enqueued_id() records it
+                # only AFTER this chunk's send() has successfully enqueued it
+                # (see the two send points below), so a chunk that is never
+                # sent never overwrites the previous last-sent id, and
+                # concurrent sends are ordered by enqueue, not creation.
                 # NOTE: no chat-state is set on the outgoing chunks here, and no
                 # trailing <active/> stanza is sent. If a client shows a stuck
                 # "composing" indicator, that is a known gap (see the follow-up
@@ -1193,6 +1215,9 @@ class XMPPAdapter(BasePlatformAdapter):
                             except Exception as eme_exc:
                                 logger.debug("XMPP: failed to set EME namespace: %s", eme_exc)
                             encrypted.send()
+                            # Record the id only now: the chunk was successfully
+                            # ENQUEUED (PR #9 round 5, enqueue-time semantics).
+                            self._record_enqueued_id(recipient_bare, encrypted)
                             logger.debug("XMPP: OMEMO message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                             if i < len(chunks) - 1:
                                 await asyncio.sleep(0.2)
@@ -1221,6 +1246,8 @@ class XMPPAdapter(BasePlatformAdapter):
                     )
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
+                # Record the id only now: the chunk was successfully ENQUEUED.
+                self._record_enqueued_id(recipient_bare, msg)
                 logger.debug("XMPP: plaintext message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                 if i < len(chunks) - 1:
                     await asyncio.sleep(0.2)
@@ -1231,9 +1258,10 @@ class XMPPAdapter(BasePlatformAdapter):
             # for a streaming client like EchoTalk. The end-of-turn <active/> is
             # instead sent once by stop_typing() at the true end of the turn
             # (to the bare JID so every resource sees it).
-            # _last_sent_id already tracks the last chunk's stanza id: every
-            # chunk records its id eagerly when created (see the loop above),
-            # so no post-loop write is needed here.
+            # _last_sent_id already tracks the last chunk ACTUALLY ENQUEUED:
+            # every chunk records its id right after its successful send()
+            # (see the loop above), so no post-loop write is needed here — and
+            # a mid-loop failure leaves the id of the last enqueued chunk.
             return SendResult(success=True, message_id=last_msg_id)
         except Exception as exc:
             logger.exception("XMPP: failed to send message to %s: %s", recipient.bare, exc)
@@ -1407,29 +1435,20 @@ class XMPPAdapter(BasePlatformAdapter):
         that do not use OMEMO.
 
         The stanza id is recorded in ``_last_sent_id`` (and any open
-        correction chain invalidated) EAGERLY at stanza creation, before any
-        await yields control — mirroring ``_send_text`` (PR #9 reviewer r5,
-        N1), so a queued media stanza can never race a correction of the
-        older message.
+        correction chain invalidated) only AFTER the stanza is successfully
+        ENQUEUED (``send()`` returned), never at creation — mirroring
+        ``_send_text`` (PR #9 last blocking finding, round 5, superseding the
+        eager-at-creation recording of reviewer r5 N1): a media send that
+        fails before enqueueing preserves the previous last-sent id, and
+        concurrent sends leave the id of the stanza enqueued last.
         """
         recipient_bare = str(recipient.bare)
         force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
 
-        # PR #9 reviewer r5 (N1): mirror _send_text — record the stanza id in
-        # _last_sent_id (and pop any open _correction_root/_correction_fresh_id
-        # chain) as soon as the stanza exists, BEFORE the encryption await
-        # below yields control. The id is assigned by the callers
-        # (send_voice / send_image_file) before this method is awaited, and no
-        # await happens between that assignment and this point, so the
-        # recording is atomic with stanza creation. A correction targeting the
-        # previous message is refused ("not the last message") as soon as the
-        # media stanza exists — even while this send is still mid-flow and
-        # even when it later fails — so a queued media stanza can never race a
-        # correction of the older message.
-        self._last_sent_id[recipient_bare] = msg["id"]
-        self._correction_root.pop(recipient_bare, None)
-        self._correction_fresh_id.pop(recipient_bare, None)
-
+        # PR #9 round 5: the stanza id is NOT recorded here at creation —
+        # _record_enqueued_id() records it only AFTER this stanza's send() has
+        # successfully enqueued it (see the two send points below), so a media
+        # send that fails mid-flow preserves the previous last-sent id.
         omemo = self._omemo_plugin()
         if omemo is not None and self.omemo_enabled:
             try:
@@ -1440,9 +1459,10 @@ class XMPPAdapter(BasePlatformAdapter):
                 )
                 if encrypted:
                     encrypted.send()
+                    # Record the id only now: the stanza was successfully
+                    # ENQUEUED (PR #9 round 5, enqueue-time semantics).
+                    self._record_enqueued_id(recipient_bare, encrypted)
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
-                    # _last_sent_id already records this stanza's id: it was
-                    # written eagerly at stanza creation (see above).
                     return SendResult(success=True, message_id=msg["id"])
             except Exception as exc:
                 logger.warning("XMPP: OMEMO %s send failed (%s)", kind_label, exc)
@@ -1456,8 +1476,9 @@ class XMPPAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="OMEMO encryption required but failed")
 
         msg.send()
+        # Record the id only now: the stanza was successfully ENQUEUED.
+        self._record_enqueued_id(recipient_bare, msg)
         logger.info("XMPP: %s sent to %s", kind_label, recipient.bare)
-        # _last_sent_id already records this stanza's id (eager write above).
         return SendResult(success=True, message_id=msg["id"])
 
     async def _upload_media_for_chat(
