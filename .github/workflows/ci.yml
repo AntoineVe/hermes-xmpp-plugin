@@ -59,13 +59,18 @@ jobs:
           python-version: "3.13"
 
       - name: Install Hermes Agent v1.0.7 and plugin deps
-        run: python3 -m pip install "git+https://github.com/NousResearch/hermes-agent.git@v1.0.7" && python3 -m pip install .
+        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service ; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Set HERMES_SRC for the audit script
+        run: echo "HERMES_SRC=$HOME/.hermes/hermes-agent" >> "$GITHUB_ENV"
 
       - name: Audit plugin imports vs public plugin API
         run: python3 scripts/audit_plugin_imports.py
 
       - name: hermes plugins validate
-        run: hermes plugins validate . --json
+        run: |
+          hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --ref "$(git rev-parse HEAD)" --yes-deps --enable
+          hermes plugins validate . --json --install-deps
 
       - name: hermes plugins doctor
         run: hermes plugins doctor . --ci
