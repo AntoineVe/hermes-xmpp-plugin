@@ -147,7 +147,7 @@ XMPP_AVATAR_PATH="/path/to/avatar.png"
 | `XMPP_ALLOW_PRIVATE_DOWNLOADS` | Allow inbound media to be fetched from private/link-local/loopback addresses (default: false). Set `true` only if your XMPP upload service is self-hosted on a private network. |
 | `XMPP_ALLOWED_ROOMS` | Comma-separated room JIDs the bot joins at connect (default: none) |
 | `XMPP_MUC_NICK` | Nickname the bot uses in MUC rooms (default: `hermes`) |
-| `XMPP_MUC_JOIN_TIMEOUT` | Per-room MUC join timeout in seconds (float, default: 300); an invalid value logs a warning and falls back to 300 |
+| `XMPP_MUC_JOIN_TIMEOUT` | Per-room MUC join timeout in seconds (float, default: 300); an invalid value logs a warning and falls back to 300 (worst case ~2x per room, see MUC section) |
 | `XMPP_ALLOW_BOTS` | In rooms, answer every message instead of only mentions (default: mentions only; set `all` to answer everything in a room) |
 | `XMPP_ROOM_OMEMO` | Enable OMEMO in MUC rooms, fail-closed (default: false, rooms are plaintext) |
 

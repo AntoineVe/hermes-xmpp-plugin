@@ -25,7 +25,14 @@ Pinned EXPECTED contract:
 * AC4: one room's join failure does not block the other configured rooms.
 * AC5: this module covers success, failure, timeout and multi-room
   scenarios, plus the TASK-13 timeout pass-through and invalid-value
-  fallback.
+  fallback — unparseable ("abc"), non-positive ("-5") and non-finite
+  ("nan"/"inf") values warn and fall back to 300, while empty/None and
+  entirely absent ``XMPP_MUC_JOIN_TIMEOUT`` fall back silently.
+* AC6: with no rooms configured, ``_join_muc_rooms`` returns before
+  parsing the timeout, so an invalid ``XMPP_MUC_JOIN_TIMEOUT`` emits no
+  warning; when the xep_0045 plugin lacks ``join_muc_wait``, the room is
+  tracked for routing without any join call (plugin-unavailable
+  fallback).
 
 The fakes below mirror slixmpp 1.18: ``join_muc_wait()`` is an
 ``async def`` coroutine the adapter awaits; each call records the join
@@ -538,6 +545,26 @@ def test_missing_join_timeout_uses_default(adapter_factory):
     assert muc.calls[0].get("timeout") == 300.0, (
         f"absent XMPP_MUC_JOIN_TIMEOUT must yield timeout=300.0, "
         f"got kwargs={muc.calls[0]}"
+    )
+
+
+def test_no_rooms_does_not_parse_join_timeout(adapter_factory, caplog):
+    """TASK-16 (F2): with an empty ``XMPP_ALLOWED_ROOMS``,
+    ``_join_muc_rooms`` returns before parsing ``XMPP_MUC_JOIN_TIMEOUT``,
+    so an invalid value ("abc") must NOT emit any
+    "invalid XMPP_MUC_JOIN_TIMEOUT" warning."""
+    inst = adapter_factory(
+        {"XMPP_ALLOWED_ROOMS": "", "XMPP_MUC_JOIN_TIMEOUT": "abc"}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _run(inst._join_muc_rooms())
+
+    assert not any(
+        "invalid XMPP_MUC_JOIN_TIMEOUT" in m for m in _messages(caplog)
+    ), (
+        "no 'invalid XMPP_MUC_JOIN_TIMEOUT' warning may be emitted when no "
+        f"room is configured, got logs={_messages(caplog)}"
     )
 
 

@@ -75,23 +75,21 @@ def _parse_positive_float(value: Any, default: float = 300.0) -> float:
     Used for ``XMPP_MUC_JOIN_TIMEOUT`` (seconds). ``None``/empty falls back
     to ``default`` silently; an unparseable, non-finite (NaN/inf) or
     non-positive value logs a warning and falls back to ``default``. Never
-    raises.
+    raises. The warning has a single site (TASK-16/F1) and renders the
+    default with ``%g`` so integral values read "falling back to 300"
+    rather than "300.0" (TASK-16/F5), matching the README prose.
     """
     if value is None or str(value).strip() == "":
         return default
     raw = value
+    parsed = None
     try:
         parsed = float(raw)
     except (ValueError, TypeError):
+        pass
+    if parsed is None or not math.isfinite(parsed) or parsed <= 0:
         logger.warning(
-            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to %s",
-            raw,
-            default,
-        )
-        return default
-    if not math.isfinite(parsed) or parsed <= 0:
-        logger.warning(
-            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to %s",
+            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to %g",
             raw,
             default,
         )
