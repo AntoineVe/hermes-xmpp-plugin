@@ -501,12 +501,30 @@ class XMPPAdapter(BasePlatformAdapter):
         # the sender's nick; outbound sends to a tracked room go out as
         # mtype="groupchat" addressed to the room bare JID.
         self._muc_rooms: set[str] = set()
-        # Per-chat last-sent stanza id. XEP-0308 Last Message Correction can only
-        # replace the immediately previous message, so edit_message must refuse
-        # to correct anything that is no longer the most recent message we sent
-        # (a client silently ignores a correction whose target is not the last
-        # message, leaving the stale bubble on screen).
+        # Per-chat last-sent stanza id, recorded only AFTER a stanza is
+        # successfully enqueued (send() returned), never at stanza creation
+        # (PR #9 last blocking finding, round 5) — a send that fails before
+        # enqueueing preserves the previous valid id. XEP-0308 Last Message
+        # Correction can only replace the immediately previous message, so
+        # edit_message must refuse to correct anything that is no longer the
+        # most recent message we sent (a client silently ignores a correction
+        # whose target is not the last message, leaving the stale bubble on
+        # screen).
         self._last_sent_id: Dict[str, str] = {}
+        # XEP-0308 correction-chain state (PR #9 review round 2, comment 1622):
+        # while the last stanza sent in a chat is one of OUR corrections,
+        # ``_correction_root`` holds the ORIGINAL message id that every
+        # <replace/> must keep targeting (XEP-0308 §4 rules) and
+        # ``_correction_fresh_id`` the fresh stanza id of that last
+        # correction. Both are written only by edit_message; a fresh send
+        # invalidates them when a newer stanza is successfully ENQUEUED
+        # (_send_text / _send_media_stanza pop them at the post-enqueue
+        # recording point — PR #9 round 5, superseding the eager-at-creation
+        # invalidation of review comment 1625), and any send moving
+        # ``_last_sent_id`` to a new id makes a stale chain unresolvable in
+        # _resolve_correction_target.
+        self._correction_root: Dict[str, str] = {}
+        self._correction_fresh_id: Dict[str, str] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -1107,6 +1125,38 @@ class XMPPAdapter(BasePlatformAdapter):
         logger.warning("XMPP: TTS audio generation failed or empty; skipping voice reply")
         return SendResult(success=False, error="TTS audio generation failed")
 
+    def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
+        """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
+
+        PR #9 last blocking finding (review round 5): the id is written ONLY
+        here, after ``send()`` returned — never at stanza creation — and any
+        open correction chain is invalidated at the same point. Two concurrent
+        sends therefore leave the id of the stanza enqueued LAST (ordering by
+        enqueue, not creation), and a send that fails before enqueueing
+        preserves the previous valid id. No await sits between ``send()`` and
+        this write, so the critical section is atomic on the event loop.
+
+        The ``stanza`` parameter is typed ``Any`` deliberately (reviewer r7
+        F1): production call sites pass slixmpp ``Message`` stanzas, but this
+        helper only relies on the mapping interface (``stanza["id"]``) and
+        test fakes pass dict-like stanzas without the full Message interface.
+        """
+        try:
+            stanza_id = stanza["id"]
+        except Exception:
+            stanza_id = None
+        if not stanza_id:
+            # Reviewer r7 F2: an enqueued stanza without id was a silent
+            # no-op; log it so it stays observable. Behavior unchanged.
+            logger.debug(
+                "XMPP: enqueued stanza for %s carries no id; last-sent id left unchanged",
+                recipient_bare,
+            )
+            return
+        self._last_sent_id[recipient_bare] = stanza_id
+        self._correction_root.pop(recipient_bare, None)
+        self._correction_fresh_id.pop(recipient_bare, None)
+
     async def _send_text(self, recipient: JID, text: str) -> SendResult:
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
@@ -1134,6 +1184,12 @@ class XMPPAdapter(BasePlatformAdapter):
                 msg["body"] = chunk
                 msg["id"] = self.client.new_id()
                 last_msg_id = msg["id"]
+                # PR #9 last blocking finding (round 5): the chunk id is NOT
+                # recorded here at creation — _record_enqueued_id() records it
+                # only AFTER this chunk's send() has successfully enqueued it
+                # (see the two send points below), so a chunk that is never
+                # sent never overwrites the previous last-sent id, and
+                # concurrent sends are ordered by enqueue, not creation.
                 # NOTE: no chat-state is set on the outgoing chunks here, and no
                 # trailing <active/> stanza is sent. If a client shows a stuck
                 # "composing" indicator, that is a known gap (see the follow-up
@@ -1170,6 +1226,9 @@ class XMPPAdapter(BasePlatformAdapter):
                             except Exception as eme_exc:
                                 logger.debug("XMPP: failed to set EME namespace: %s", eme_exc)
                             encrypted.send()
+                            # Record the id only now: the chunk was successfully
+                            # ENQUEUED (PR #9 round 5, enqueue-time semantics).
+                            self._record_enqueued_id(recipient_bare, encrypted)
                             logger.debug("XMPP: OMEMO message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                             if i < len(chunks) - 1:
                                 await asyncio.sleep(0.2)
@@ -1198,6 +1257,8 @@ class XMPPAdapter(BasePlatformAdapter):
                     )
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
+                # Record the id only now: the chunk was successfully ENQUEUED.
+                self._record_enqueued_id(recipient_bare, msg)
                 logger.debug("XMPP: plaintext message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                 if i < len(chunks) - 1:
                     await asyncio.sleep(0.2)
@@ -1208,8 +1269,10 @@ class XMPPAdapter(BasePlatformAdapter):
             # for a streaming client like EchoTalk. The end-of-turn <active/> is
             # instead sent once by stop_typing() at the true end of the turn
             # (to the bare JID so every resource sees it).
-            if last_msg_id is not None:
-                self._last_sent_id[recipient_bare] = last_msg_id
+            # _last_sent_id already tracks the last chunk ACTUALLY ENQUEUED:
+            # every chunk records its id right after its successful send()
+            # (see the loop above), so no post-loop write is needed here — and
+            # a mid-loop failure leaves the id of the last enqueued chunk.
             return SendResult(success=True, message_id=last_msg_id)
         except Exception as exc:
             logger.exception("XMPP: failed to send message to %s: %s", recipient.bare, exc)
@@ -1381,10 +1444,22 @@ class XMPPAdapter(BasePlatformAdapter):
         ``_send_text``) rather than a silent plaintext fallback. Non-OMEMO chats
         fall back to plaintext, which is the normal XEP-0454 transport for peers
         that do not use OMEMO.
+
+        The stanza id is recorded in ``_last_sent_id`` (and any open
+        correction chain invalidated) only AFTER the stanza is successfully
+        ENQUEUED (``send()`` returned), never at creation — mirroring
+        ``_send_text`` (PR #9 last blocking finding, round 5, superseding the
+        eager-at-creation recording of reviewer r5 N1): a media send that
+        fails before enqueueing preserves the previous last-sent id, and
+        concurrent sends leave the id of the stanza enqueued last.
         """
         recipient_bare = str(recipient.bare)
         force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
 
+        # PR #9 round 5: the stanza id is NOT recorded here at creation —
+        # _record_enqueued_id() records it only AFTER this stanza's send() has
+        # successfully enqueued it (see the two send points below), so a media
+        # send that fails mid-flow preserves the previous last-sent id.
         omemo = self._omemo_plugin()
         if omemo is not None and self.omemo_enabled:
             try:
@@ -1395,9 +1470,13 @@ class XMPPAdapter(BasePlatformAdapter):
                 )
                 if encrypted:
                     encrypted.send()
+                    # Record the id only now: the stanza was successfully
+                    # ENQUEUED (PR #9 round 5, enqueue-time semantics).
+                    self._record_enqueued_id(recipient_bare, encrypted)
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
-                    self._last_sent_id[recipient_bare] = msg["id"]
-                    return SendResult(success=True, message_id=msg["id"])
+                    # Reviewer r7 F3: return the SAME id that was just recorded
+                    # (record/return symmetry with the plaintext branch below).
+                    return SendResult(success=True, message_id=encrypted["id"])
             except Exception as exc:
                 logger.warning("XMPP: OMEMO %s send failed (%s)", kind_label, exc)
 
@@ -1410,8 +1489,9 @@ class XMPPAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="OMEMO encryption required but failed")
 
         msg.send()
+        # Record the id only now: the stanza was successfully ENQUEUED.
+        self._record_enqueued_id(recipient_bare, msg)
         logger.info("XMPP: %s sent to %s", kind_label, recipient.bare)
-        self._last_sent_id[recipient_bare] = msg["id"]
         return SendResult(success=True, message_id=msg["id"])
 
     async def _upload_media_for_chat(
@@ -1638,6 +1718,53 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("XMPP: stop typing send failed: %s", exc)
 
+    def _omemo_required(self, recipient_bare: str, is_room: bool) -> bool:
+        """Return whether OMEMO is REQUIRED for this chat right now (decision-1).
+
+        MUC rooms require OMEMO only when opted in via ``XMPP_ROOM_OMEMO=true``;
+        DMs require it when their bare JID is in ``_omemo_chats`` (and the
+        plugin is enabled). The requirement can CHANGE while an encryption
+        await is parked (e.g. ``_omemo_chats`` gains the bare JID, or the
+        room opt-in flips), so callers must re-evaluate it immediately before
+        emission — a decision taken at entry may be stale at emission time
+        (PR #9 review comment 1625, blocking 2).
+        """
+        if not self.omemo_enabled:
+            return False
+        if is_room:
+            return _parse_bool(_get_scoped_secret("XMPP_ROOM_OMEMO"), False)
+        return recipient_bare in self._omemo_chats
+
+    def _resolve_correction_target(self, recipient_bare: str, message_id: str) -> Optional[str]:
+        """Resolve the XEP-0308 ``<replace/>`` target for ``message_id``.
+
+        Returns the ORIGINAL message id the correction must target, or None
+        when the message is no longer the last stanza sent in this chat (the
+        caller must then fall back to a fresh send). Successive corrections
+        of the same message ALL target the original id (XEP-0308 §4 rules;
+        PR #9 review comment 1622): the caller may pass either the original
+        id — what the hermes-agent gateway keeps across edits
+        (run_turn_progress only replaces its stored id after a fresh SEND) —
+        or the fresh id of the previous correction (``SendResult.message_id``
+        chaining); both resolve to the same original id while the corrected
+        message is still the chat's last-sent stanza.
+        """
+        last_id = self._last_sent_id.get(recipient_bare)
+        if last_id is None:
+            return None
+        fresh_id = self._correction_fresh_id.get(recipient_bare)
+        if fresh_id is not None and last_id == fresh_id:
+            # The last stanza is one of our corrections: only the chain root
+            # (or the latest correction id, which resolves to it) is valid.
+            root = self._correction_root.get(recipient_bare)
+            if root is not None and message_id in (root, fresh_id):
+                return root
+            return None
+        # The last stanza is a fresh send: it is correctable via its own id.
+        if message_id == last_id:
+            return last_id
+        return None
+
     async def edit_message(
         self,
         chat_id: str,
@@ -1651,8 +1778,39 @@ class XMPPAdapter(BasePlatformAdapter):
         XEP-0308 can only replace the *immediately previous* message, so this is
         correct for the gateway's long-running "still working" heartbeat bubble
         (which is the last thing sent until the next update), but not for
-        arbitrary-message edits. ``message_id`` is the stanza id returned by
-        ``send()``.
+        arbitrary-message edits.
+
+        Successive corrections of the same message ALL target the ORIGINAL
+        message id in ``<replace id=...>`` (XEP-0308 §4 rules; PR #9 review
+        comment 1622): ``message_id`` may be the original id — what the
+        hermes-agent gateway keeps across edits — or the fresh id of the
+        previous correction (``SendResult.message_id`` chaining); both resolve
+        to the original id as long as the corrected message is still the
+        chat's last-sent stanza. Each correction stanza carries a FRESH id,
+        returned in ``SendResult.message_id`` (tracked by the gateway's
+        end-of-turn cleanup).
+
+        Race safety (PR #9 review comment 1622, blocking 2): the last-message
+        check is RE-VALIDATED after the OMEMO encryption await and before any
+        stanza emission or state update — review option (b) rather than a
+        per-chat lock, which would also have to wrap ``_send_text`` and
+        ``_send_media_stanza``. No await happens between the re-validation and
+        the state update, so an interleaved send in the same chat either
+        completes before the re-validation (the correction is refused with
+        "not the last message" and nothing obsolete is emitted) or only after
+        the whole critical section (the correction was still valid when
+        emitted).
+
+        OMEMO policy (decision-1) mirrors ``_send_text``: a correction in an
+        OMEMO-active DM is encrypted through the same outgoing path as a normal
+        message, fail-closed (never a silent plaintext fallback); a correction
+        in a MUC room goes out plaintext unless the room opted in via
+        ``XMPP_ROOM_OMEMO=true``, in which case it is encrypted and fails closed
+        on any encryption error. The OMEMO requirement is RE-EVALUATED
+        immediately before emission (PR #9 review comment 1625, blocking 2): a
+        chat that becomes OMEMO-required while the encryption await is parked
+        never receives a plaintext correction — the fallback is refused
+        fail-closed.
         """
         if self.client is None:
             return SendResult(success=False, error="not connected")
@@ -1666,7 +1824,10 @@ class XMPPAdapter(BasePlatformAdapter):
         # is no longer our last-sent id (e.g. an OMEMO re-key stanza or a media
         # message landed in between), refuse so the gateway falls back to a fresh
         # send rather than emitting a correction every client will silently drop.
-        if self._last_sent_id.get(recipient_bare) != message_id:
+        # Successive corrections keep targeting the ORIGINAL id (see
+        # _resolve_correction_target).
+        target_id = self._resolve_correction_target(recipient_bare, message_id)
+        if target_id is None:
             logger.debug(
                 "XMPP: refusing XEP-0308 correction for %s (target %s is not the "
                 "last-sent id %s)",
@@ -1676,42 +1837,187 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return SendResult(success=False, error="not the last message")
 
-        force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        # decision-1 / TASK-9: the correction follows the SAME OMEMO policy as
+        # _send_text — a MUC room is plaintext by default and only encrypts when
+        # opted in via XMPP_ROOM_OMEMO=true (fail-closed on any encryption
+        # error); a DM in _omemo_chats is fail-closed OMEMO. An OMEMO-active
+        # session must never receive its correction in plaintext.
+        is_room = self._is_room(recipient_bare)
+        # OMEMO requirement at ENTRY (decision-1). It is RE-EVALUATED
+        # immediately before emission (PR #9 review comment 1625, blocking 2):
+        # the chat may become OMEMO-required while the encryption await below
+        # is parked, and a stale "not required" must never license a
+        # plaintext correction.
+        force_omemo = self._omemo_required(recipient_bare, is_room)
         try:
-            # TASK-11: corrections to a tracked MUC room go out as groupchat (same switch as _send_text).
-            mtype = "groupchat" if self._is_room(recipient_bare) else "chat"
+            # TASK-7/11: corrections to a tracked MUC room go out as groupchat
+            # (same switch as _send_text).
+            mtype = "groupchat" if is_room else "chat"
             msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["body"] = content
             msg["id"] = self.client.new_id()
-            # Attach the correction element targeting the original stanza id.
+            # Attach the correction element targeting the ORIGINAL stanza id
+            # (XEP-0308 §4: every successive correction keeps pointing at the
+            # original message, never at the previous correction's fresh id).
             # XEP-0308 exposes it as the "replace" plugin on the Message stanza.
-            msg["replace"]["id"] = message_id
+            msg["replace"]["id"] = target_id
 
+            # ``sent_encrypted`` tracks whether the OMEMO branch actually sent
+            # an encrypted stanza, regardless of returned object identity (the
+            # installed slixmpp-omemo encrypt_message() returns a copy, while
+            # other implementations may mutate and return ``msg``).
+            sent = msg
+            sent_encrypted = False
             omemo = self._omemo_plugin()
-            if force_omemo and omemo is not None:
-                # encrypt_message() calls .clear() on the copy, wiping the
-                # <replace/> element; re-attach it after encryption (the same
-                # pattern as the EME tag in _send_text).
-                encrypted, _errors = await omemo.encrypt_message(
-                    msg,
-                    recipient_jids={recipient},
-                    identifier=str(recipient.bare),
-                )
-                if encrypted is None:
-                    return SendResult(success=False, error="OMEMO encryption required but no encrypted stanza produced")
-                if hasattr(encrypted, "xml"):
-                    replace_el = ET.Element("{urn:xmpp:message-correct:0}replace")
-                    replace_el.set("id", message_id)
-                    encrypted.xml.append(replace_el)
-                else:
-                    encrypted["replace"]["id"] = message_id
-                encrypted.send()
-            else:
+            # Same encrypt-when-possible structure as _send_text: DMs attempt
+            # OMEMO whenever the plugin is present and enabled; rooms only when
+            # opted in (decision-1).
+            if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
+                try:
+                    # Match slixmpp-omemo echo client: set explicit to/from on
+                    # the stanza (same as _send_text).
+                    msg.set_to(recipient)
+                    msg.set_from(self.client.boundjid)
+                    encrypted, _errors = await omemo.encrypt_message(
+                        msg,
+                        recipient_jids={recipient},
+                        identifier=str(recipient.bare),
+                    )
+                    if encrypted is not None:
+                        # RE-VALIDATE the last-message state after the encryption
+                        # await and before any emission or state update (PR #9
+                        # review comment 1622, blocking 2): a send interleaved in
+                        # this chat while we were encrypting may have made this
+                        # correction obsolete.
+                        if self._resolve_correction_target(recipient_bare, message_id) != target_id:
+                            logger.debug(
+                                "XMPP: refusing XEP-0308 correction for %s (target %s "
+                                "is no longer the last-sent id after encryption)",
+                                recipient_bare,
+                                message_id,
+                            )
+                            return SendResult(success=False, error="not the last message")
+                        # encrypt_message() calls .clear() on the copy, wiping
+                        # the <replace/> element; re-attach it after encryption
+                        # plus the XEP-0380 EME hint (same pattern as _send_text;
+                        # fastfinge@314dde3 does the same for corrections). The
+                        # target stays the ORIGINAL id (XEP-0308 §4).
+                        if hasattr(encrypted, "xml"):
+                            replace_el = ET.Element("{urn:xmpp:message-correct:0}replace")
+                            replace_el.set("id", target_id)
+                            encrypted.xml.append(replace_el)
+                            try:
+                                eme_el = ET.Element("{urn:xmpp:eme:0}encryption")
+                                eme_el.set("namespace", "eu.siacs.conversations.axolotl")
+                                eme_el.set("name", "OMEMO")
+                                encrypted.xml.append(eme_el)
+                            except Exception as eme_exc:
+                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
+                        else:
+                            encrypted["replace"]["id"] = target_id
+                            try:
+                                encrypted["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
+                                encrypted["eme"]["name"] = "OMEMO"
+                            except Exception as eme_exc:
+                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
+                        encrypted.send()
+                        sent = encrypted
+                        sent_encrypted = True
+                    elif force_omemo:
+                        logger.error(
+                            "XMPP: OMEMO correction required for %s but failed; "
+                            "not falling back to plaintext",
+                            recipient,
+                        )
+                        return SendResult(success=False, error="OMEMO encryption required but failed")
+                except Exception as exc:
+                    if force_omemo:
+                        logger.error(
+                            "XMPP: OMEMO correction required for %s but failed: %s",
+                            recipient,
+                            exc,
+                        )
+                        return SendResult(
+                            success=False, error=f"OMEMO encryption required but failed: {exc}"
+                        )
+                    logger.warning("XMPP: OMEMO correction failed (%s); falling back to plaintext", exc)
+
+            if not sent_encrypted:
+                if force_omemo:
+                    # OMEMO required but no encrypted stanza was produced
+                    # (plugin unavailable or encryption not attempted): fail
+                    # closed, never a silent plaintext correction.
+                    logger.error(
+                        "XMPP: OMEMO correction required for %s but no encrypted stanza produced",
+                        recipient,
+                    )
+                    return SendResult(
+                        success=False, error="OMEMO encryption required but no encrypted stanza produced"
+                    )
+                # RE-VALIDATE before the plaintext emission too (PR #9 review
+                # comment 1622, blocking 2): the OMEMO attempt above may have
+                # awaited (e.g. a failed encryption falling back to plaintext),
+                # during which an interleaved send can make this correction
+                # obsolete.
+                if self._resolve_correction_target(recipient_bare, message_id) != target_id:
+                    logger.debug(
+                        "XMPP: refusing XEP-0308 correction for %s (target %s "
+                        "is no longer the last-sent id before plaintext emission)",
+                        recipient_bare,
+                        message_id,
+                    )
+                    return SendResult(success=False, error="not the last message")
+                # RE-VALIDATE the OMEMO requirement immediately before
+                # emission (PR #9 review comment 1625, blocking 2): the
+                # requirement computed at entry may be STALE — the chat may
+                # have become OMEMO-required while the encryption await was
+                # parked (e.g. _omemo_chats gained the bare JID, or
+                # XMPP_ROOM_OMEMO flipped). decision-1 is fail-closed:
+                # refuse the plaintext fallback if OMEMO was required at
+                # entry OR is required now. No silent plaintext ever.
+                # PR #9 reviewer r5 (N2): recompute is_room at the
+                # revalidation point alongside _omemo_required — defensive
+                # (room tracking does not mutate mid-await today), but the
+                # revalidation must not reuse a stale entry-time value.
+                is_room_now = self._is_room(recipient_bare)
+                # The entry-time force_omemo guard above already returned if
+                # True; re-check the current requirement immediately before
+                # emitting plaintext.
+                if self._omemo_required(recipient_bare, is_room_now):
+                    logger.error(
+                        "XMPP: OMEMO correction required for %s but no encrypted "
+                        "stanza was produced; refusing the plaintext fallback",
+                        recipient,
+                    )
+                    return SendResult(
+                        success=False,
+                        error="OMEMO encryption required but no encrypted stanza produced",
+                    )
+                if is_room and recipient_bare not in self._room_plaintext_warned:
+                    # decision-1: rooms are plaintext by default; warn once per room.
+                    self._room_plaintext_warned.add(recipient_bare)
+                    logger.warning(
+                        "XMPP: room %s is plaintext by default (OMEMO for rooms is "
+                        "opt-in via XMPP_ROOM_OMEMO=true)",
+                        recipient_bare,
+                    )
                 msg.send()
 
-            # The correction itself is now the last message on the wire.
-            self._last_sent_id[recipient_bare] = msg["id"]
-            return SendResult(success=True, message_id=message_id)
+            # The correction itself is now the last message on the wire. It
+            # carries a FRESH stanza id: return it in SendResult.message_id
+            # (tracked by the gateway's end-of-turn cleanup), while every
+            # <replace/> keeps targeting the ORIGINAL id (XEP-0308 §4).
+            try:
+                new_id = sent["id"] or msg["id"]
+            except Exception:
+                new_id = msg["id"]
+            self._last_sent_id[recipient_bare] = new_id
+            # Record the correction chain: the next correction of this message
+            # must keep targeting target_id (the original), whether the caller
+            # passes the original id or this correction's fresh id.
+            self._correction_root[recipient_bare] = target_id
+            self._correction_fresh_id[recipient_bare] = new_id
+            return SendResult(success=True, message_id=new_id)
         except Exception as exc:
             logger.warning("XMPP: edit_message failed for %s: %s", recipient_bare, exc)
             return SendResult(success=False, error=str(exc))
