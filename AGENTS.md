@@ -25,7 +25,7 @@ Do not edit Backlog task, draft, document, decision, or milestone markdown files
 
 ## Revue de pull requests
 
-Avant de relire ou re-relire une pull request, consulter le guide [Revue ciblée des pull requests](<backlog/docs/guides/revue-ciblee-pull-requests/doc-3 - Revue-ciblée-des-pull-requests.md>). Point d'entrée local OpenCode (hors suivi Git via `.git/info/exclude`) : [skill revue-pr](<.opencode/skills/revue-pr/SKILL.md>).
+Avant de relire ou re-relire une pull request, consulter le guide [Revue ciblée des pull requests](<backlog/docs/guides/revue-ciblee-pull-requests/doc-3 - Revue-ciblée-des-pull-requests.md>). Point d'entrée OpenCode : skill globale `revue-pr` (`~/.config/opencode/skills/revue-pr/SKILL.md`), disponible dans tous les dépôts.
 
 Sauf demande explicite de lecture seule, une revue sur une branche interne modifiable éligible autorise par défaut l'application immédiate de corrections mineures bornées au diff, sans changement de comportement, de contrat ni de sécurité, conformément à la [décision decision-8](<backlog/decisions/decision-8 - Autorisation-par-défaut-des-corrections-mineures-en-revue-de-PR-critères-cumulatifs-et-protocole.md>). Le `@reviewer` reste strictement en lecture seule : les retouches passent par un patch correctif additif dédié suivi d'une revalidation et d'une re-revue.
 

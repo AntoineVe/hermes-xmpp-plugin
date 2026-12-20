@@ -3,7 +3,7 @@ id: doc-3
 title: Revue ciblée des pull requests
 type: guide
 created_date: '2026-12-20T16:05:00Z'
-updated_date: '2026-12-20T16:42:00Z'
+updated_date: '2026-12-20T22:16:00Z'
 tags:
   - revue
   - pull-request
@@ -53,7 +53,7 @@ Exemples d'inéligibilité : correctif de bug fonctionnel même en une ligne, ch
 
 ## Clôture avec mandats permanents bornés
 
-Cette séquence clôt une revue ciblée explicitement demandée sur le dépôt canonique. Les mandats permanents bornés de decision-9 (commentaire Gitea) et decision-10 (push fast-forward) s'appliquent sans confirmation supplémentaire à chaque revue, sous leurs conditions cumulatives et leurs opt-outs. Le point d'entrée projet est [.opencode/skills/revue-pr/SKILL.md](<../../../../.opencode/skills/revue-pr/SKILL.md>).
+Cette séquence clôt une revue ciblée explicitement demandée sur le dépôt canonique. Les mandats permanents bornés de decision-9 (commentaire Gitea) et decision-10 (push fast-forward) s'appliquent sans confirmation supplémentaire à chaque revue, sous leurs conditions cumulatives et leurs opt-outs. Le point d'entrée est la skill OpenCode globale `revue-pr` (`~/.config/opencode/skills/revue-pr/SKILL.md`), disponible dans tous les dépôts.
 
 Les mandats de push et de commentaire sont distincts : chacun a son propre mandat applicable et son propre opt-out. Un opt-out propre à l'un ne vaut pas opt-out pour l'autre ; un opt-out global ou ambigu suspend les deux en mode fail-closed. Une demande de revue, de correction mineure ou de publication ne vaut pas autorisation pour une action hors de ces mandats ; `decision-8` et la politique de la forge interdisent toute action non mandatée.
 
