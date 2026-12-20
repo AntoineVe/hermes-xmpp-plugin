@@ -70,3 +70,7 @@ optional_env:
     description: "Allow inbound media to be downloaded from private/link-local/loopback addresses (default: false)"
     prompt: "Allow private-network media downloads? (true/false)"
     password: false
+  - name: XMPP_REACTIONS
+    description: "Send XEP-0444 message reactions while processing (👀 on start, ✅/❌ on completion; default: true)"
+    prompt: "Enable message reactions? (true/false)"
+    password: false

@@ -27,6 +27,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
     cache_media_bytes,
     validate_inbound_media_size,
@@ -394,6 +395,20 @@ class XMPPAdapter(BasePlatformAdapter):
     splits_long_messages = True
     MAX_MESSAGE_LENGTH = _WIRE_CHUNK_SIZE
 
+    # TASK-21 / XEP-0444 message reactions (ported from the fastfinge
+    # lineage). Hermes base-adapter contract (gateway/platforms/base.py,
+    # "Processing lifecycle hooks"). PR #1 counter-review B4: BOTH hooks are
+    # overridden below and the whole reaction state (routing + pending 👀
+    # ack) is attached to the MessageEvent itself — the base class default
+    # on_processing_complete() only passes (chat_id, message_id) to
+    # _add_reaction/_remove_reaction, and that key is NOT unique for room
+    # events (two occupants can send the same stanza id in one room), so the
+    # lifecycle is driven from the event, never from a (chat_id,
+    # message_id)-keyed map.
+    _ACK_EMOJI = "👀"
+    _OK_EMOJI = "✅"
+    _FAIL_EMOJI = "❌"
+
     def __init__(self, config, **kwargs):
         platform = Platform("xmpp")
         super().__init__(config=config, platform=platform)
@@ -450,6 +465,16 @@ class XMPPAdapter(BasePlatformAdapter):
         # exactly `_dedup`: the gateway runner's carry_inbound_dedup absorbs
         # same-named MessageDeduplicator attributes across reconnects.
         self._dedup = MessageDeduplicator(ttl_seconds=600)
+
+        # TASK-21 / XEP-0444: the reaction routing and the pending 👀 ack
+        # are attached to the MessageEvent itself — in _on_message() via
+        # _capture_reaction_route() (event._xmpp_reaction_route) and in
+        # on_processing_start() (event._xmpp_pending_ack). PR #1
+        # counter-review B4: a (chat_id, message_id)-keyed map does not
+        # uniquely identify room events (two occupants can share a stanza
+        # id in one room) and its bare-JID fallback could leak a MUC
+        # private message's confidentiality, so no such map exists; the
+        # event-scoped state dies with the event and needs no TTL.
 
         # Track chats where the last inbound message was a voice message so we
         # can reply with TTS audio at the end of the agent turn, not on the first
@@ -593,6 +618,14 @@ class XMPPAdapter(BasePlatformAdapter):
             self.client.register_plugin("xep_0199")  # XMPP Ping
             self.client.register_plugin("xep_0308")  # Last Message Correction
             self.client.register_plugin("xep_0045")  # Multi-User Chat (TASK-7)
+            # TASK-21: XEP-0444 Message Reactions (👀/✅/❌ processing ack).
+            # Optional capability: if this slixmpp lacks the plugin (its
+            # xep_0030 / xep_0334 deps are registered above), keep connecting
+            # without reactions rather than failing the whole connect.
+            try:
+                self.client.register_plugin("xep_0444")  # Message Reactions (TASK-21)
+            except Exception as exc:
+                logger.warning("XMPP: xep_0444 unavailable, reactions disabled: %s", exc)
 
             if self.omemo_enabled:
                 from hermes_constants import get_hermes_home
@@ -2217,16 +2250,46 @@ class XMPPAdapter(BasePlatformAdapter):
             # best-effort above but must NOT mark the room OMEMO-active unless
             # XMPP_ROOM_OMEMO=true (rooms are plaintext by default). DM
             # accounting is unchanged.
-            if encrypted and sender_bare not in self._omemo_chats:
-                if not is_groupchat or _parse_bool(
-                    _get_scoped_secret("XMPP_ROOM_OMEMO"), False
-                ):
-                    self._omemo_chats.add(sender_bare)
-                    logger.debug("XMPP: chat %s added to OMEMO-active set", sender_bare)
-            elif not encrypted and sender_bare in self._omemo_chats:
-                # If the contact downgrades to plaintext, stop forcing OMEMO.
-                self._omemo_chats.discard(sender_bare)
-                logger.debug("XMPP: chat %s removed from OMEMO-active set (plaintext received)", sender_bare)
+            #
+            # PR #1 review B3 + counter-review B6 + final review (OpenCode
+            # comment 1589, P2): metadata stanzas are transport noise, not
+            # conversation content: they must leave the OMEMO-active set
+            # untouched — but ONLY when they carry no text. XEP-0444
+            # reactions, XEP-0085 chat states, XEP-0333 markers
+            # (displayed/received/acknowledged) and the legacy chatstates
+            # namespace are ALL isolated under the same no-text condition
+            # (decision-1): a stanza WITH a body goes through normal OMEMO
+            # accounting even when it carries markers, so a plaintext
+            # text+marker message still downgrades an OMEMO-active chat.
+            # Body-less metadata stanzas are never OMEMO-encrypted, so the
+            # "plaintext received" branch below used to downgrade an
+            # OMEMO-active chat on every inbound reaction / chat-state /
+            # marker.
+            reactions_or_chatstate = (
+                msg.xml.find(".//{urn:xmpp:reactions:0}reactions") is not None
+                or msg.xml.find(".//{urn:xmpp:chat-states:0}*") is not None
+            )
+            marker_or_legacy_chatstate = any(
+                msg.xml.find(f".//{{urn:xmpp:chat-markers:0}}{name}") is not None
+                for name in ("displayed", "received", "acknowledged")
+            ) or msg.xml.find(".//{http://jabber.org/protocol/chatstates}*") is not None
+            # P2 (decision-1): the no-text condition applies to ALL metadata
+            # exemptions — a stanza WITH text is processed normally even when
+            # it carries markers or chat states.
+            metadata_isolated = (not body) and (
+                reactions_or_chatstate or marker_or_legacy_chatstate
+            )
+            if not metadata_isolated:
+                if encrypted and sender_bare not in self._omemo_chats:
+                    if not is_groupchat or _parse_bool(
+                        _get_scoped_secret("XMPP_ROOM_OMEMO"), False
+                    ):
+                        self._omemo_chats.add(sender_bare)
+                        logger.debug("XMPP: chat %s added to OMEMO-active set", sender_bare)
+                elif not encrypted and sender_bare in self._omemo_chats:
+                    # If the contact downgrades to plaintext, stop forcing OMEMO.
+                    self._omemo_chats.discard(sender_bare)
+                    logger.debug("XMPP: chat %s removed from OMEMO-active set (plaintext received)", sender_bare)
 
             # NOTE: do NOT return early on an empty body here. Voice and image
             # messages are often sent as standalone media with an empty text
@@ -2372,6 +2435,19 @@ class XMPPAdapter(BasePlatformAdapter):
                     _log_safe_url(url) if url else None,
                     media_path,
                 )
+            # TASK-21 / PR #1 counter-review B5: the stanza id identifies
+            # the message for the processing lifecycle hooks (XEP-0444
+            # reactions). The capture must NOT depend on the message-level
+            # id attribute: when the stanza carries no id, derive
+            # message_id from the XEP-0359 origin-id (direct children
+            # only), mirroring the dedup "origin:<id>" key above.
+            event_message_id = msg.get("id") or None
+            if not event_message_id:
+                for ns in ("{urn:xmpp:sid:0}origin-id", "{urn:xmpp:origin-id:0}origin-id"):
+                    origin_el = msg.xml.find(ns)
+                    if origin_el is not None and origin_el.get("id"):
+                        event_message_id = f"origin:{origin_el.get('id')}"
+                        break
             event = MessageEvent(
                 text=display_text,
                 message_type=msg_type,
@@ -2380,7 +2456,28 @@ class XMPPAdapter(BasePlatformAdapter):
                 media_urls=media_urls,
                 media_types=media_types,
                 metadata={},
+                message_id=event_message_id,
             )
+
+            # PR #1 review B1/B2 + counter-review B4 + final review
+            # (OpenCode comment 1589, P1): capture the XEP-0444 reaction
+            # routing (target id, mtype, destination) ON THE EVENT itself
+            # for the processing hooks — must happen BEFORE
+            # handle_message(), which is what fires the hooks. The capture
+            # must NOT be gated on the message-level id alone: a groupchat
+            # message carrying ONLY a room-assigned XEP-0359 stanza-id (no
+            # id attribute, no origin-id) still gets a route targeted at
+            # that stanza-id.
+            if event.message_id or (
+                is_groupchat and self._room_assigned_stanza_id(msg, sender_bare)
+            ):
+                self._capture_reaction_route(
+                    msg,
+                    event=event,
+                    is_groupchat=is_groupchat,
+                    sender_full=sender_full,
+                    sender_bare=sender_bare,
+                )
 
             logger.debug("XMPP: about to handle_message event text=%r type=%s", display_text, msg_type)
 
@@ -2420,6 +2517,251 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.debug("XMPP: sent displayed marker to %s for %s", recipient, message_id)
         except Exception as exc:
             logger.debug("XMPP: failed to send displayed marker: %s", exc)
+
+    # -- XEP-0444 message reactions (TASK-21) ---------------------------------
+    #
+    # Ported from the fastfinge lineage (7e627d9 registration, 8f00d7f pending
+    # state + hook shape, 7021d58 _send_reaction) onto the Hermes v1.0.7
+    # processing-hook contract. PR #1 counter-review B4: both hooks are
+    # overridden here (on_processing_start sends the 👀 ack,
+    # on_processing_complete swaps it for the outcome emoji) and all reaction
+    # state lives on the MessageEvent itself — the base class default
+    # on_processing_complete() cannot be used because it only passes
+    # (chat_id, message_id) to _add_reaction/_remove_reaction, a key that is
+    # not unique for room events.
+
+    def _reactions_enabled(self) -> bool:
+        """True when XEP-0444 processing reactions are on (XMPP_REACTIONS, default true).
+
+        Evaluated on every call by our hook overrides, so toggling the env
+        var takes effect without a reconnect. Must stay a METHOD (not a bool
+        attribute): the base contract only honors it when callable.
+        """
+        return _parse_bool(_get_scoped_secret("XMPP_REACTIONS"), True)
+
+    def _xep_0444_plugin(self) -> Any:
+        """The loaded slixmpp xep_0444 plugin, or None when not registered."""
+        if self.client is None:
+            return None
+        try:
+            return self.client.plugin.get("xep_0444", None)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _room_assigned_stanza_id(msg: Message, room_bare: str) -> Optional[str]:
+        """The XEP-0359 stanza-id the room assigned to this message, or None.
+
+        Read among the DIRECT children of the message only, with ``by``
+        EXACTLY the room bare JID — a resourced JID (room/nick) is never
+        folded onto the room (PR #1 counter-review B5). Shared by the
+        _on_message() capture gate (final review P1: a room message
+        carrying ONLY this stanza-id still gets a reaction route) and by
+        _capture_reaction_route() for the reaction target id.
+        """
+        for el in msg.xml.findall("{urn:xmpp:sid:0}stanza-id"):
+            if (el.get("by") or "") == room_bare and el.get("id"):
+                return el.get("id")
+        return None
+
+    def _capture_reaction_route(
+        self,
+        msg: Message,
+        *,
+        event: MessageEvent,
+        is_groupchat: bool,
+        sender_full: JID,
+        sender_bare: str,
+    ) -> None:
+        """Attach the XEP-0444 reaction routing to the inbound event (PR #1 B1/B2/B4/B5, final review P1).
+
+        Called from _on_message() when the MessageEvent is built — BEFORE
+        handle_message(), which is what fires the processing hooks. The
+        _on_message() gate captures whenever the event has a message_id OR
+        the groupchat stanza carries a room-assigned XEP-0359 stanza-id
+        (final review P1), so a room message with no message-level id at
+        all still gets a route targeted at that stanza-id. The
+        routing lives on the event itself (event._xmpp_reaction_route), not
+        in a (chat_id, message_id)-keyed map: that key is not unique for
+        room events (two occupants can send the same stanza id in one room)
+        and a bare-JID fallback can leak a MUC private message's
+        confidentiality (counter-review B4). Hermes rejects non-whatsapp
+        MessageEvent.metadata keys, hence a private attribute on the event
+        object (same pattern as the core's own event._turn_marker_handoff).
+
+        Target id (XEP-0444 §4.2, B1/B5):
+        - groupchat: the XEP-0359 stanza-id assigned by the room, read among
+          the DIRECT children of the message, whose `by` is EXACTLY the room
+          bare JID — a resourced JID (room/nick) is never folded onto the
+          room. When the room assigned none, target_id is None and
+          _send_reaction() fails closed — no room reaction without a
+          room-assigned stanza-id.
+        - DM / private room message: the XEP-0359 origin-id when present
+          (direct children only; both the final urn:xmpp:sid:0 and the
+          legacy urn:xmpp:origin-id:0 namespace are accepted), else the
+          event's message_id (the stanza id, or the dedup-style origin: key
+          when the stanza carries no id attribute).
+
+        Destination (PR #1 B2): the outgoing mtype and address preserve the
+        incoming conversation type instead of being re-derived from the bare
+        JID — groupchat messages react as groupchat to the room bare JID;
+        DMs as chat to the sender bare JID; a PRIVATE room message (chat-type
+        stanza from room/nick) reacts as chat to the occupant FULL JID,
+        never as public groupchat.
+        """
+        if not self._reactions_enabled():
+            return
+        message_id = event.message_id or ""
+
+        origin_id: Optional[str] = None
+        for ns in ("{urn:xmpp:sid:0}origin-id", "{urn:xmpp:origin-id:0}origin-id"):
+            # B5: direct children of the message only — an origin-id nested
+            # inside another element does not identify THIS message.
+            el = msg.xml.find(ns)
+            if el is not None and el.get("id"):
+                origin_id = el.get("id")
+                break
+
+        if is_groupchat:
+            room_bare = sender_bare
+            # B5: `by` must be the room bare JID EXACTLY; a resourced JID is
+            # not folded onto the room (see _room_assigned_stanza_id).
+            stanza_id = self._room_assigned_stanza_id(msg, room_bare)
+            info: Dict[str, Any] = {
+                "target_id": stanza_id,
+                "mtype": "groupchat",
+                "to": room_bare,
+            }
+        elif self._is_room(sender_bare) and sender_full.resource:
+            # Private room message (MUC PM): chat-type stanza from a room
+            # occupant's full JID. React to the occupant full JID as chat.
+            info = {
+                "target_id": origin_id or message_id,
+                "mtype": "chat",
+                "to": str(sender_full),
+            }
+        else:
+            info = {
+                "target_id": origin_id or message_id,
+                "mtype": "chat",
+                "to": sender_bare,
+            }
+        event._xmpp_reaction_route = info
+
+    async def _send_reaction(self, route: Optional[Dict[str, Any]], reactions: list[str]) -> bool:
+        """Send one XEP-0444 reaction stanza using the route captured on the event.
+
+        ``route`` is the dict attached by _capture_reaction_route() —
+        {"target_id": str|None, "mtype": "chat"|"groupchat", "to": str} —
+        or None. FAIL CLOSED (PR #1 counter-review B4): with no route, or a
+        route whose target_id is None (room message with no room-assigned
+        XEP-0359 stanza-id, XEP-0444 §4.2), NOTHING is emitted. There is
+        deliberately NO bare-JID fallback: re-deriving the destination from
+        chat_id would turn a reaction to a MUC private message into a public
+        groupchat reaction — a confidentiality leak.
+
+        Returns True when the stanza went out. Adapted from fastfinge
+        7021d58: the stanza type MUST be "chat" or "groupchat" (XEP-0444 §4 —
+        Gajim silently drops type="normal" reactions), so the stanza is
+        built with make_message + the plugin's set_reactions() instead of
+        slixmpp's send_reactions() helper: make_message lets the stanza id
+        be set explicitly (msg["id"] = new_id()) and guarantees the type is
+        always set, whereas send_reactions() leaves mtype unset (None) by
+        default. An empty ``reactions`` list is the retraction form (an
+        empty <reactions id=.../> clears our reactions on the target) and
+        the stanza carries the XEP-0334 store hint so MAM archives it for
+        the sender's other devices.
+
+        Routing (PR #1 review B1/B2, counter-review B4): the reaction target
+        id, mtype and destination are the ones captured at inbound time on
+        the event itself: room messages react with the room-assigned XEP-0359
+        stanza-id as groupchat to the room bare JID (and are NOT sent at all
+        when the room assigned no stanza-id, XEP-0444 §4.2); DMs react with
+        the origin-id (stanza id fallback) as chat to the sender bare JID;
+        private room messages react as chat to the occupant full JID, never
+        as public groupchat.
+
+        OMEMO decision (decision-1/decision-6, explicit): reaction stanzas
+        stay PLAINTEXT even on OMEMO-active DMs. They carry no message body,
+        and slixmpp-omemo's encrypt_message() returns None for body-less
+        stanzas (oldmemo encrypts only the body; twomemo SCE is not
+        implemented), so there is nothing to encrypt — failing closed would
+        silence reactions on every OMEMO DM. This matches the existing
+        plaintext _send_displayed_marker precedent (XEP-0333 markers are
+        standalone metadata too). Rooms are plaintext by default per
+        decision-1 anyway.
+        """
+        plugin = self._xep_0444_plugin()
+        if plugin is None:
+            logger.debug("XMPP: xep_0444 not registered; reaction not sent")
+            return False
+        if not route or not route.get("target_id"):
+            # B4/B1: no reliable route captured (or no room-assigned
+            # stanza-id) — emit nothing rather than guess a destination.
+            logger.debug("XMPP: no reliable reaction route; reaction not sent (fail closed)")
+            return False
+        mtype = route["mtype"]
+        recipient = JID(route["to"])
+        reaction_target = route["target_id"]
+        try:
+            msg = self.client.make_message(mto=recipient, mtype=mtype)
+            msg["id"] = self.client.new_id()
+            plugin.set_reactions(msg, reaction_target, reactions)
+            msg.enable("store")
+            msg.send()
+            return True
+        except Exception as exc:
+            logger.debug(
+                "XMPP: failed to send reaction %r for %s to %s: %s",
+                reactions,
+                reaction_target,
+                recipient,
+                exc,
+            )
+            return False
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """Send the 👀 in-progress ack for an inbound message (TASK-21).
+
+        PR #1 counter-review B4: the ack and its routing are attached to the
+        EVENT (event._xmpp_reaction_route / event._xmpp_pending_ack), not to
+        a (chat_id, message_id)-keyed map — that key does not uniquely
+        identify room events. Without a captured route nothing is emitted
+        (fail closed). Like every processing hook, this is invoked by the
+        gateway through _run_processing_hook, gated by
+        sender_may_see_activity (unauthorized senders never see it).
+        """
+        if not self._reactions_enabled():
+            return
+        route = getattr(event, "_xmpp_reaction_route", None)
+        if await self._send_reaction(route, [self._ACK_EMOJI]):
+            event._xmpp_pending_ack = self._ACK_EMOJI
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        """Swap the 👀 ack for the outcome emoji (TASK-21, PR #1 counter-review B4).
+
+        Overrides the base class default: the default drives
+        _add_reaction/_remove_reaction with only (chat_id, message_id),
+        which does not uniquely identify a room event and cannot preserve a
+        MUC private message's route until the end of the processing. Here
+        the whole lifecycle reads the route and the pending ack from the
+        event itself; without a captured route nothing is emitted (fail
+        closed). Remove-then-add is deterministic whether the platform
+        replaces or stacks a sender's reactions; CANCELLED leaves the
+        message unreacted.
+        """
+        if not self._reactions_enabled():
+            return
+        route = getattr(event, "_xmpp_reaction_route", None)
+        if getattr(event, "_xmpp_pending_ack", None):
+            event._xmpp_pending_ack = None
+            await self._send_reaction(route, [])
+        emoji = {
+            ProcessingOutcome.SUCCESS: self._OK_EMOJI,
+            ProcessingOutcome.FAILURE: self._FAIL_EMOJI,
+        }.get(outcome)
+        if emoji:
+            await self._send_reaction(route, [emoji])
 
     def _cache_media(self, data: bytes, kind: str = "image", ext: Optional[str] = None) -> Optional[str]:
         try:

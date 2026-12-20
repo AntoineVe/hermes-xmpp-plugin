@@ -34,6 +34,7 @@ This repository IS a Hermes plugin: the plugin manifest (`plugin.yaml`), the ada
 - OMEMO-encrypted messaging (default; plain-text fallback)
 - XEP-0085 typing indicators
 - XEP-0333 read receipts / chat markers
+- XEP-0444 message reactions (👀 while processing, ✅/❌ on completion)
 - XEP-0066 / XEP-0363 inbound images, files, and voice messages
 - `aesgcm://` OMEMO media sharing decryption
 - XEP-0084 avatar publishing
@@ -152,6 +153,7 @@ XMPP_AVATAR_PATH="/path/to/avatar.png"
 | `XMPP_MUC_JOIN_TIMEOUT` | Per-room MUC join timeout in seconds (float, default: 300); an invalid value logs a warning and falls back to 300 (worst case ~2x per room, see MUC section) |
 | `XMPP_ALLOW_BOTS` | In rooms, answer every message instead of only mentions (default: mentions only; set `all` to answer everything in a room) |
 | `XMPP_ROOM_OMEMO` | Enable OMEMO in MUC rooms, fail-closed (default: false, rooms are plaintext) |
+| `XMPP_REACTIONS` | Send XEP-0444 message reactions while a message is processed (👀 on start, ✅/❌ on completion; default: true). Reaction stanzas are standalone metadata and stay plaintext even on OMEMO DMs (same as XEP-0333 markers) — this also holds in rooms with `XMPP_ROOM_OMEMO=true`, since body-less stanzas cannot be OMEMO-encrypted. Target id per XEP-0444 §4.2: in rooms the room-assigned XEP-0359 stanza-id (no reaction is sent at all when the room assigned none), in DMs the origin-id with the stanza id as fallback. A reaction to a private room message is sent as a chat stanza to the occupant's full JID, never as public groupchat. Inbound body-less reaction / chat-state stanzas never change the OMEMO state of a conversation |
 
 > **Home channel note:** cron delivery and restart notifications need a home target. It is not seeded automatically. Use `/sethome` in a chat with the bot, or set `XMPP_HOME_CHANNEL` in `.env` yourself. `/sethome` records the home channel in `config.yaml` (core Hermes behavior for every platform); the `.env` value is what the env fallback reads.
 
@@ -160,6 +162,8 @@ XMPP_AVATAR_PATH="/path/to/avatar.png"
 ## OMEMO End-to-End Encryption
 
 OMEMO (XEP-0384) is enabled by default, so messages between the bot and supporting XMPP clients are end-to-end encrypted.
+
+OMEMO is a **preference, not an obligation**. Be aware that without OMEMO — and without transport TLS — messages travel in cleartext. In practice all current XMPP servers use TLS transport (STARTTLS/direct TLS is already mandatory in this plugin), so the transport leg is always encrypted; OMEMO adds end-to-end encryption on top of it.
 
 ### Trust model
 
