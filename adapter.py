@@ -34,6 +34,7 @@ from gateway.platforms.helpers import MessageDeduplicator, platform_http_client
 from PIL import Image
 from plugins.plugin_storage import plugin_data_dir
 from slixmpp import JID, ClientXMPP
+from slixmpp.exceptions import PresenceError
 from slixmpp.plugins.base import register_plugin
 from slixmpp.stanza import Message
 
@@ -635,9 +636,14 @@ class XMPPAdapter(BasePlatformAdapter):
         """Join every MUC room configured in XMPP_ALLOWED_ROOMS (TASK-7).
 
         Reads the comma-separated room list and the MUC nick (default
-        "hermes") through the scoped secret getter, tracks each room bare JID
-        in ``_muc_rooms`` and joins via the client's xep_0045 plugin. Every
-        failure is logged and swallowed so a bad room never crashes connect().
+        "hermes") through the scoped secret getter and joins via the client's
+        xep_0045 plugin. The Future returned by ``join_muc()`` is awaited
+        (TASK-12): a room bare JID enters ``_muc_rooms`` and gets the
+        "joined MUC room" log only after its join resolved successfully.
+        Per-room failures (asyncio.TimeoutError / PresenceError) are logged
+        and swallowed so a bad room never crashes connect() nor blocks the
+        other rooms, and no join exception resurfaces later as
+        "Task exception was never retrieved".
         """
         try:
             raw_rooms = _get_scoped_secret("XMPP_ALLOWED_ROOMS") or ""
@@ -662,14 +668,23 @@ class XMPPAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     logger.warning("XMPP: invalid MUC room JID %r: %s", room, exc)
                     continue
-                self._muc_rooms.add(room_bare)
                 if muc is None or not hasattr(muc, "join_muc"):
+                    # No join Future to await (plugin unavailable): keep the
+                    # TASK-7 behavior of tracking the room for routing.
+                    self._muc_rooms.add(room_bare)
                     continue
                 try:
-                    muc.join_muc(room_bare, nick)
-                    logger.info("XMPP: joined MUC room %s as %s", room_bare, nick)
-                except Exception as exc:
+                    # slixmpp's join_muc() returns an asyncio.Future
+                    # (ensure_future(join_muc_wait(...))); await it (TASK-12)
+                    # so the room is tracked/logged only once the join
+                    # resolved and a failure is caught here instead of
+                    # resurfacing ~300s later as an unretrieved TimeoutError.
+                    await muc.join_muc(room_bare, nick)
+                except (asyncio.TimeoutError, PresenceError) as exc:
                     logger.warning("XMPP: failed to join MUC room %s: %s", room_bare, exc)
+                    continue
+                self._muc_rooms.add(room_bare)
+                logger.info("XMPP: joined MUC room %s as %s", room_bare, nick)
             if self._muc_rooms:
                 logger.info("XMPP: tracking MUC rooms: %s", sorted(self._muc_rooms))
         except Exception as exc:

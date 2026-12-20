@@ -152,6 +152,14 @@ class _FakeMucPlugin:
         room = args[0] if args else kwargs.get("jid") or kwargs.get("room")
         nick = args[1] if len(args) > 1 else kwargs.get("nick")
         self.joins.append((str(room), nick))
+        # Mirror slixmpp (TASK-12): join_muc() returns an asyncio.Future.
+        # Return one that is ALREADY RESOLVED so these tests keep passing
+        # both before and after the adapter starts awaiting the join Future
+        # (the awaiting behavior itself is pinned with controllable futures
+        # in tests/test_muc_join_future.py).
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
 
 
 class _FakeMucClient(_FakeClient):
