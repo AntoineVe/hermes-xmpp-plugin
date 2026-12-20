@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T22:49:00Z'
+updated_date: '2026-12-20T23:07:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -28,6 +28,14 @@ Reconciliation program per decision-2 (accepted 2026-12-20), port B4 of 4 FROM f
 - [ ] #4 PR body drafted in the task notes
 - [ ] #5 Nothing pushed and no PR opened without explicit approval of AntoineVe
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+PR #9 follow-up: strengthen the XML correction fixture and verify exactly one namespaced replace element targeting the original ID; clarify the adapter comment and simplify the redundant OMEMO condition without changing fail-closed behavior.
+
+Correct the TASK-24 draft and label prepublication notes as historical; review and run the targeted tests, local suite and Ruff. Keep Git identity and publication out of scope.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
@@ -124,4 +132,10 @@ F4 - this task file: the round-3 Blocking 1 and round-4 N1 narrative paragraphs 
 F5 - tests/test_edit_corrections.py test_fragmented_send_records_id_at_enqueue_not_creation: the hard-coded len(client.sent) == 5 is now derived from adapter._WIRE_CHUNK_SIZE (frag_len = 4500; expected_chunks = math.ceil(frag_len / adapter._WIRE_CHUNK_SIZE); assertion expects 2 + expected_chunks, i.e. 1 initial + 1 correction + one stanza per wire chunk), equally strict.
 
 Validation: .venv/bin/python -m pytest tests -q -> 153 passed; ruff check . -> All checks passed. decision-1 intact (all 19 edit-seam tests pass). Plain push to port/xep-0308-editing on top of 4d16ef9; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
+
+Authoritative clarification (append-only; historical text preserved): this note supersedes the inaccurate draft passages flagged in review.
+
+- Publication: the earlier "DRAFT — do not publish" and local-only / nothing-pushed / no-PR statements describe the prepublication state. Canonical Gitea PR #9 is published and open. The historical passages are not current instructions to publish or merge.
+- Correction IDs: Hermes keeps the original message handle across edits. The <replace/> element targets the original message ID. The returned SendResult.message_id is the fresh correction stanza ID, not the handle Hermes uses for the next edit. The adapter also accepts the latest correction ID when applicable and still resolves it to the original target.
+- Fallback: a caller making a fresh send after a stale-target refusal is distinct from the adapter falling back to plaintext. The adapter does not fall back to plaintext if OMEMO was required at entry or before emission; fallback is limited to optional contexts allowed by the existing policy.
 <!-- SECTION:NOTES:END -->
