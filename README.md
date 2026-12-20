@@ -1,3 +1,5 @@
+> **Canonical repository:** https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin — the GitHub mirror is read-only (synced automatically). Please open issues and PRs on the canonical repo (GitHub PRs are also accepted and merged via the mirror).
+
 # Hermes XMPP Platform Plugin
 
 ![Version](https://img.shields.io/badge/version-2.0.0-blue)
