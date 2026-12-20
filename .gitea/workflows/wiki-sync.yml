@@ -34,8 +34,10 @@ jobs:
           find . -mindepth 1 -not -path './.git*' -delete
           # mirror all of backlog/ except config.yml
           for d in tasks decisions docs drafts milestones archive; do
-            mkdir -p "$d"
-            cp -r "${GITHUB_WORKSPACE}/backlog/${d}/." "$d/"
+            if [ -d "${GITHUB_WORKSPACE}/backlog/${d}" ]; then
+              mkdir -p "$d"
+              cp -r "${GITHUB_WORKSPACE}/backlog/${d}/." "$d/"
+            fi
           done
           # generated entry points (never hand-edited)
           {
