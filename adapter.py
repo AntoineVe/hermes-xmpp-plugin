@@ -84,12 +84,16 @@ def _parse_positive_float(value: Any, default: float = 300.0) -> float:
         parsed = float(raw)
     except (ValueError, TypeError):
         logger.warning(
-            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to 300", raw
+            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to %s",
+            raw,
+            default,
         )
         return default
     if not math.isfinite(parsed) or parsed <= 0:
         logger.warning(
-            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to 300", raw
+            "XMPP: invalid XMPP_MUC_JOIN_TIMEOUT=%r, falling back to %s",
+            raw,
+            default,
         )
         return default
     return parsed
@@ -676,12 +680,15 @@ class XMPPAdapter(BasePlatformAdapter):
         try:
             raw_rooms = _get_scoped_secret("XMPP_ALLOWED_ROOMS") or ""
             nick = str(_get_scoped_secret("XMPP_MUC_NICK") or "").strip() or "hermes"
-            join_timeout = _parse_positive_float(
-                _get_scoped_secret("XMPP_MUC_JOIN_TIMEOUT")
-            )
             rooms = [r.strip() for r in str(raw_rooms).split(",") if r.strip()]
             if not rooms:
                 return
+            # Parse the join timeout only once at least one room is configured
+            # (TASK-15/F3): with no rooms, no warning may be emitted for an
+            # invalid XMPP_MUC_JOIN_TIMEOUT.
+            join_timeout = _parse_positive_float(
+                _get_scoped_secret("XMPP_MUC_JOIN_TIMEOUT")
+            )
             if self.client is None:
                 logger.warning("XMPP: cannot join MUC rooms, client not connected")
                 return
@@ -709,7 +716,12 @@ class XMPPAdapter(BasePlatformAdapter):
                     # TASK-13) so the room is tracked/logged only once the
                     # join resolved and a failure is caught here instead of
                     # resurfacing as an unretrieved exception. The timeout
-                    # is per-room (no global budget).
+                    # is per-room (no global budget). Caveat (TASK-15/F5):
+                    # slixmpp's _await_join applies the timeout twice per
+                    # room (self-presence wait, then subject wait), so one
+                    # room can block up to ~2x the configured timeout; the
+                    # per-room semantics are kept as-is (documented only,
+                    # not halved).
                     await muc.join_muc_wait(
                         room_bare, nick, maxstanzas=0, timeout=join_timeout
                     )

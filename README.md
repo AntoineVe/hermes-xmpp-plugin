@@ -183,7 +183,7 @@ XMPP_ALLOWED_ROOMS="lounge@conference.example.com, bots@conference.example.com"
 XMPP_MUC_NICK="hermes"            # optional, this is the default
 ```
 
-Each room join is awaited with a per-room timeout of `XMPP_MUC_JOIN_TIMEOUT` seconds (float, default: 300); an invalid value logs a warning and falls back to 300.
+Each room join is awaited with a per-room timeout of `XMPP_MUC_JOIN_TIMEOUT` seconds (float, default: 300); an invalid value logs a warning and falls back to 300. Caveat: slixmpp's internal `_await_join` applies this timeout twice per room (self-presence wait, then subject wait), so a single room can block for up to ~2x the configured timeout.
 
 In rooms the bot only answers when mentioned (`@hermes`, case-insensitive); set `XMPP_ALLOW_BOTS=all` to make it answer every message in a room. Its own messages are filtered out and the mention gate prevents bot-to-bot loops. Outbound room messages are sent as `groupchat` stanzas (`chat_type=group`), and incoming ones are deduplicated by `room|nick|stanza-id`.
 

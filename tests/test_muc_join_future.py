@@ -156,6 +156,19 @@ class _FakeMucPlugin:
         return await fut
 
 
+class _FakeMucPluginNoWait:
+    """xep_0045 stand-in WITHOUT ``join_muc_wait`` (TASK-15/F4): only the
+    deprecated ``join_muc`` is present, so the adapter must take the
+    TASK-7 plugin-unavailable fallback path (track the room, never call
+    any join-capable method)."""
+
+    def __init__(self):
+        self.join_muc_calls = []  # (args, kwargs) per join_muc call
+
+    def join_muc(self, *args, **kwargs):
+        self.join_muc_calls.append((args, kwargs))
+
+
 class _FakeMucClient:
     """Fake client exposing the controllable xep_0045 plugin."""
 
@@ -464,29 +477,95 @@ def test_join_timeout_passed_to_join_muc_wait(adapter_factory):
     )
 
 
-def test_invalid_join_timeout_falls_back_to_default(adapter_factory, caplog):
-    """TASK-13: invalid ``XMPP_MUC_JOIN_TIMEOUT`` values ("abc" and "-5")
-    must log a warning and fall back to the 300s default passed to
-    ``join_muc_wait``."""
-    for raw in ("abc", "-5"):
-        inst = adapter_factory(
-            {"XMPP_ALLOWED_ROOMS": ROOM1, "XMPP_MUC_JOIN_TIMEOUT": raw}
-        )
-        muc = _FakeMucPlugin(future_factory=_new_resolved_future)
-        inst.client = _FakeMucClient(muc)
+@pytest.mark.parametrize(
+    "raw, expect_warning",
+    [
+        ("abc", True),   # unparseable
+        ("-5", True),    # non-positive
+        ("nan", True),   # non-finite
+        ("inf", True),   # non-finite
+        ("", False),     # empty -> silent default (helper contract)
+        (None, False),   # None -> silent default (helper contract)
+    ],
+)
+def test_invalid_join_timeout_falls_back_to_default(
+    adapter_factory, caplog, raw, expect_warning
+):
+    """TASK-13/TASK-15 (F2): invalid ``XMPP_MUC_JOIN_TIMEOUT`` values must
+    fall back to the 300s default passed to ``join_muc_wait``. Unparseable,
+    non-positive and non-finite ("abc", "-5", "nan", "inf") values log a
+    warning; empty/None values fall back silently per the helper contract
+    (no warning required for those)."""
+    inst = adapter_factory(
+        {"XMPP_ALLOWED_ROOMS": ROOM1, "XMPP_MUC_JOIN_TIMEOUT": raw}
+    )
+    muc = _FakeMucPlugin(future_factory=_new_resolved_future)
+    inst.client = _FakeMucClient(muc)
 
-        with caplog.at_level(logging.WARNING):
-            _run(inst._join_muc_rooms())
+    with caplog.at_level(logging.WARNING):
+        _run(inst._join_muc_rooms())
 
-        assert muc.calls, f"join_muc_wait was never called for value {raw!r}"
-        assert muc.calls[0].get("timeout") == 300.0, (
-            f"invalid XMPP_MUC_JOIN_TIMEOUT={raw!r} must fall back to "
-            f"timeout=300.0, got kwargs={muc.calls[0]}"
-        )
-        assert any(
-            "invalid XMPP_MUC_JOIN_TIMEOUT" in m for m in _messages(caplog)
-        ), (
+    assert muc.calls, f"join_muc_wait was never called for value {raw!r}"
+    assert muc.calls[0].get("timeout") == 300.0, (
+        f"invalid XMPP_MUC_JOIN_TIMEOUT={raw!r} must fall back to "
+        f"timeout=300.0, got kwargs={muc.calls[0]}"
+    )
+    warned = any(
+        "invalid XMPP_MUC_JOIN_TIMEOUT" in m for m in _messages(caplog)
+    )
+    if expect_warning:
+        assert warned, (
             f"a warning must be logged for invalid XMPP_MUC_JOIN_TIMEOUT="
             f"{raw!r}, got logs={_messages(caplog)}"
         )
-        caplog.clear()
+    else:
+        assert not warned, (
+            f"empty/None XMPP_MUC_JOIN_TIMEOUT={raw!r} must fall back "
+            f"silently, got logs={_messages(caplog)}"
+        )
+
+
+def test_missing_join_timeout_uses_default(adapter_factory):
+    """TASK-15 (F2): when ``XMPP_MUC_JOIN_TIMEOUT`` is entirely absent from
+    the scoped secrets, ``join_muc_wait`` must receive the 300.0 default."""
+    inst = adapter_factory({"XMPP_ALLOWED_ROOMS": ROOM1})
+    muc = _FakeMucPlugin(future_factory=_new_resolved_future)
+    inst.client = _FakeMucClient(muc)
+
+    _run(inst._join_muc_rooms())
+
+    assert muc.calls, "join_muc_wait was never called"
+    assert muc.calls[0].get("timeout") == 300.0, (
+        f"absent XMPP_MUC_JOIN_TIMEOUT must yield timeout=300.0, "
+        f"got kwargs={muc.calls[0]}"
+    )
+
+
+def test_plugin_without_join_muc_wait_tracks_room_without_join(
+    adapter_factory, caplog
+):
+    """TASK-15 (F4) / TASK-7 fallback: when the xep_0045 plugin has NO
+    ``join_muc_wait`` attribute, the room IS added to ``_muc_rooms`` (tracked
+    for routing), no join call is recorded on any join-capable method, and
+    the plugin-unavailable warning path is logged."""
+    inst = adapter_factory({"XMPP_ALLOWED_ROOMS": ROOM1})
+    muc = _FakeMucPluginNoWait()
+    inst.client = _FakeMucClient(muc)
+
+    with caplog.at_level(logging.WARNING):
+        _run(inst._join_muc_rooms())
+
+    assert ROOM1 in inst._muc_rooms, (
+        f"{ROOM1} must be tracked in _muc_rooms via the TASK-7 "
+        "plugin-unavailable fallback even without join_muc_wait"
+    )
+    assert muc.join_muc_calls == [], (
+        f"no join-capable method may be called when join_muc_wait is "
+        f"absent, got join_muc calls={muc.join_muc_calls}"
+    )
+    assert any(
+        "plugin unavailable" in m for m in _messages(caplog)
+    ), (
+        "the plugin-unavailable warning must be logged when the xep_0045 "
+        f"plugin lacks join_muc_wait, got logs={_messages(caplog)}"
+    )
