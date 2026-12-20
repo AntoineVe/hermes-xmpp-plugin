@@ -23,11 +23,13 @@ jobs:
 
       - name: Push backlog/ to the wiki (one-way mirror)
         env:
-          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          # PAT secret WIKI_SYNC_TOKEN (scope repo) — the Actions GITEA_TOKEN cannot
+          # push to the separate .wiki.git repo; fallback to it anyway.
+          WIKI_TOKEN: ${{ secrets.WIKI_SYNC_TOKEN || secrets.GITEA_TOKEN }}
         run: |
           set -e
           REPO_PATH="AntoineVe/hermes-xmpp-plugin"
-          WIKI_URL="https://oauth2:${GITEA_TOKEN}@git.antoineve.me/${REPO_PATH}.wiki.git"
+          WIKI_URL="https://oauth2:${WIKI_TOKEN}@git.antoineve.me/${REPO_PATH}.wiki.git"
           git clone --depth 1 "$WIKI_URL" /tmp/wiki
           cd /tmp/wiki
           # full one-way mirror: wipe everything except .git
