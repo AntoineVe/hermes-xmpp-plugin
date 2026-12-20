@@ -1652,7 +1652,19 @@ class XMPPAdapter(BasePlatformAdapter):
         correct for the gateway's long-running "still working" heartbeat bubble
         (which is the last thing sent until the next update), but not for
         arbitrary-message edits. ``message_id`` is the stanza id returned by
-        ``send()``.
+        ``send()`` or by a previous ``edit_message``.
+
+        The correction stanza carries a fresh id and becomes the new last-sent
+        message; that fresh id is returned in ``SendResult.message_id`` so the
+        gateway can chain further edits (run_turn_progress stores it as the id
+        to edit next).
+
+        OMEMO policy (decision-1) mirrors ``_send_text``: a correction in an
+        OMEMO-active DM is encrypted through the same outgoing path as a normal
+        message, fail-closed (never a silent plaintext fallback); a correction
+        in a MUC room goes out plaintext unless the room opted in via
+        ``XMPP_ROOM_OMEMO=true``, in which case it is encrypted and fails closed
+        on any encryption error.
         """
         if self.client is None:
             return SendResult(success=False, error="not connected")
@@ -1676,10 +1688,22 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return SendResult(success=False, error="not the last message")
 
-        force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        # decision-1 / TASK-9: the correction follows the SAME OMEMO policy as
+        # _send_text — a MUC room is plaintext by default and only encrypts when
+        # opted in via XMPP_ROOM_OMEMO=true (fail-closed on any encryption
+        # error); a DM in _omemo_chats is fail-closed OMEMO. An OMEMO-active
+        # session must never receive its correction in plaintext.
+        is_room = self._is_room(recipient_bare)
+        if is_room:
+            force_omemo = self.omemo_enabled and _parse_bool(
+                _get_scoped_secret("XMPP_ROOM_OMEMO"), False
+            )
+        else:
+            force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
         try:
-            # TASK-11: corrections to a tracked MUC room go out as groupchat (same switch as _send_text).
-            mtype = "groupchat" if self._is_room(recipient_bare) else "chat"
+            # TASK-7/11: corrections to a tracked MUC room go out as groupchat
+            # (same switch as _send_text).
+            mtype = "groupchat" if is_room else "chat"
             msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["body"] = content
             msg["id"] = self.client.new_id()
@@ -1687,31 +1711,105 @@ class XMPPAdapter(BasePlatformAdapter):
             # XEP-0308 exposes it as the "replace" plugin on the Message stanza.
             msg["replace"]["id"] = message_id
 
+            # ``sent_encrypted`` tracks whether the OMEMO branch actually sent
+            # an encrypted stanza: encrypt_message() returns the SAME Message
+            # object with its payload replaced, so identity comparison against
+            # ``msg`` cannot detect it.
+            sent = msg
+            sent_encrypted = False
             omemo = self._omemo_plugin()
-            if force_omemo and omemo is not None:
-                # encrypt_message() calls .clear() on the copy, wiping the
-                # <replace/> element; re-attach it after encryption (the same
-                # pattern as the EME tag in _send_text).
-                encrypted, _errors = await omemo.encrypt_message(
-                    msg,
-                    recipient_jids={recipient},
-                    identifier=str(recipient.bare),
-                )
-                if encrypted is None:
-                    return SendResult(success=False, error="OMEMO encryption required but no encrypted stanza produced")
-                if hasattr(encrypted, "xml"):
-                    replace_el = ET.Element("{urn:xmpp:message-correct:0}replace")
-                    replace_el.set("id", message_id)
-                    encrypted.xml.append(replace_el)
-                else:
-                    encrypted["replace"]["id"] = message_id
-                encrypted.send()
-            else:
+            # Same encrypt-when-possible structure as _send_text: DMs attempt
+            # OMEMO whenever the plugin is present and enabled; rooms only when
+            # opted in (decision-1).
+            if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
+                try:
+                    # Match slixmpp-omemo echo client: set explicit to/from on
+                    # the stanza (same as _send_text).
+                    msg.set_to(recipient)
+                    msg.set_from(self.client.boundjid)
+                    encrypted, _errors = await omemo.encrypt_message(
+                        msg,
+                        recipient_jids={recipient},
+                        identifier=str(recipient.bare),
+                    )
+                    if encrypted is not None:
+                        # encrypt_message() calls .clear() on the copy, wiping
+                        # the <replace/> element; re-attach it after encryption
+                        # plus the XEP-0380 EME hint (same pattern as _send_text;
+                        # fastfinge@314dde3 does the same for corrections).
+                        if hasattr(encrypted, "xml"):
+                            replace_el = ET.Element("{urn:xmpp:message-correct:0}replace")
+                            replace_el.set("id", message_id)
+                            encrypted.xml.append(replace_el)
+                            try:
+                                eme_el = ET.Element("{urn:xmpp:eme:0}encryption")
+                                eme_el.set("namespace", "eu.siacs.conversations.axolotl")
+                                eme_el.set("name", "OMEMO")
+                                encrypted.xml.append(eme_el)
+                            except Exception as eme_exc:
+                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
+                        else:
+                            encrypted["replace"]["id"] = message_id
+                            try:
+                                encrypted["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
+                                encrypted["eme"]["name"] = "OMEMO"
+                            except Exception as eme_exc:
+                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
+                        encrypted.send()
+                        sent = encrypted
+                        sent_encrypted = True
+                    elif force_omemo:
+                        logger.error(
+                            "XMPP: OMEMO correction required for %s but failed; "
+                            "not falling back to plaintext",
+                            recipient,
+                        )
+                        return SendResult(success=False, error="OMEMO encryption required but failed")
+                except Exception as exc:
+                    if force_omemo:
+                        logger.error(
+                            "XMPP: OMEMO correction required for %s but failed: %s",
+                            recipient,
+                            exc,
+                        )
+                        return SendResult(
+                            success=False, error=f"OMEMO encryption required but failed: {exc}"
+                        )
+                    logger.warning("XMPP: OMEMO correction failed (%s); falling back to plaintext", exc)
+
+            if not sent_encrypted:
+                if force_omemo:
+                    # OMEMO required but no encrypted stanza was produced
+                    # (plugin unavailable or encryption not attempted): fail
+                    # closed, never a silent plaintext correction.
+                    logger.error(
+                        "XMPP: OMEMO correction required for %s but no encrypted stanza produced",
+                        recipient,
+                    )
+                    return SendResult(
+                        success=False, error="OMEMO encryption required but no encrypted stanza produced"
+                    )
+                if is_room and recipient_bare not in self._room_plaintext_warned:
+                    # decision-1: rooms are plaintext by default; warn once per room.
+                    self._room_plaintext_warned.add(recipient_bare)
+                    logger.warning(
+                        "XMPP: room %s is plaintext by default (OMEMO for rooms is "
+                        "opt-in via XMPP_ROOM_OMEMO=true)",
+                        recipient_bare,
+                    )
                 msg.send()
 
-            # The correction itself is now the last message on the wire.
-            self._last_sent_id[recipient_bare] = msg["id"]
-            return SendResult(success=True, message_id=message_id)
+            # The correction itself is now the last message on the wire. It
+            # carries a FRESH stanza id: return it (not the replaced id) so the
+            # gateway can chain the next edit — run_turn_progress stores
+            # result.message_id as the id to edit next (fastfinge@314dde3
+            # behaves the same way).
+            try:
+                new_id = sent["id"] or msg["id"]
+            except Exception:
+                new_id = msg["id"]
+            self._last_sent_id[recipient_bare] = new_id
+            return SendResult(success=True, message_id=new_id)
         except Exception as exc:
             logger.warning("XMPP: edit_message failed for %s: %s", recipient_bare, exc)
             return SendResult(success=False, error=str(exc))
