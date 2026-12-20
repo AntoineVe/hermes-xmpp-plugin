@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T22:43:00Z'
+updated_date: '2026-12-20T22:49:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -85,7 +85,7 @@ Validation: .venv/bin/python -m pytest tests -q -> 145 passed (143 baseline + 2 
 
 Review fix round 3 (targeted PR #9 review, comment id 1625 by OpenCode; 2 blocking), fixed on top of 134f42a:
 
-Blocking 1 - fragmented sends raced corrections (_send_text): _send_text now records EACH chunk stanza id in _last_sent_id (and pops any open _correction_root/_correction_fresh_id chain) as soon as the chunk is created, BEFORE any await yields control, not only after the chunking loop. A correction targeting the pre-fragmentation message is refused (not the last message) once a newer chunk exists, even while the send is still mid-loop and even when the chunk loop errors right after queueing the first chunk. New tests: test_fragmented_send_invalidates_correction_mid_loop (fragmented send parked mid-loop via the new _ChunkGateOmemo fake; correction refused while chunk 1 exists but is not yet on the wire) and test_correction_refused_after_fragmented_send_fails_mid_loop (chunk loop errors after queueing chunk 1; id still recorded, correction refused at entry).
+Blocking 1 - fragmented sends raced corrections (_send_text): _send_text now records EACH chunk stanza id in _last_sent_id (and pops any open _correction_root/_correction_fresh_id chain) as soon as the chunk is created, BEFORE any await yields control, not only after the chunking loop. A correction targeting the pre-fragmentation message is refused (not the last message) once a newer chunk exists, even while the send is still mid-loop and even when the chunk loop errors right after queueing the first chunk. New tests: test_fragmented_send_invalidates_correction_mid_loop (fragmented send parked mid-loop via the new _ChunkGateOmemo fake; correction refused while chunk 1 exists but is not yet on the wire) and test_correction_refused_after_fragmented_send_fails_mid_loop (chunk loop errors after queueing chunk 1; id still recorded, correction refused at entry). (superseded by round 5, see below)
 
 Blocking 2 - stale plaintext fallback (edit_message): the OMEMO requirement decided at entry could be stale at emission time. New _omemo_required helper; edit_message re-evaluates the requirement IMMEDIATELY BEFORE emission (same revalidation point as the last-message check) and refuses the plaintext fallback fail-closed (SendResult success=False, error set, nothing on the wire) if OMEMO was required at entry OR is required now - decision-1: no silent plaintext ever. A successful encryption still emits the correction encrypted (no over-refusal). New tests: test_correction_refused_when_dm_becomes_omemo_required_during_encryption (DM joins _omemo_chats during the parked encryption await, encryption produces no stanza, correction REFUSED, client.sent unchanged) and test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption (inverse safe: requirement flips but encryption succeeds, emitted encrypted).
 
@@ -93,7 +93,7 @@ Validation: .venv/bin/python -m pytest tests -q gives 149 passed (145 baseline +
 
 Review fix round 4 (targeted PR #9 review, reviewer r5 at 707936d; 4 non-blocking findings N1-N4), fixed on top of 707936d:
 
-N1 - media sends raced corrections (_send_media_stanza): the stanza id is now recorded in _last_sent_id (and any open _correction_root/_correction_fresh_id chain popped) as soon as the stanza exists, BEFORE the encryption await yields control - mirroring _send_text. The id is assigned by the callers (send_voice / send_image_file) before _send_media_stanza is awaited and no await happens in between, so the recording is atomic with stanza creation; the two late post-send writes were removed. A correction targeting the pre-media message is refused ('not the last message') once the media stanza exists, even mid-flow and even when the send later fails. New tests: test_media_send_invalidates_correction_mid_flow (media send parked mid-flow via the new _MediaGateOmemo fake; correction refused while the stanza exists but is not yet on the wire, recorded last id reflects the media stanza) and test_correction_refused_after_media_send_fails_mid_flow (encryption raises right after queueing; id still recorded, correction refused at entry). Both verified RED against pre-fix code (temp copy under /tmp/vibe).
+N1 - media sends raced corrections (_send_media_stanza): the stanza id is now recorded in _last_sent_id (and any open _correction_root/_correction_fresh_id chain popped) as soon as the stanza exists, BEFORE the encryption await yields control - mirroring _send_text. The id is assigned by the callers (send_voice / send_image_file) before _send_media_stanza is awaited and no await happens in between, so the recording is atomic with stanza creation; the two late post-send writes were removed. A correction targeting the pre-media message is refused ('not the last message') once the media stanza exists, even mid-flow and even when the send later fails. New tests: test_media_send_invalidates_correction_mid_flow (media send parked mid-flow via the new _MediaGateOmemo fake; correction refused while the stanza exists but is not yet on the wire, recorded last id reflects the media stanza) and test_correction_refused_after_media_send_fails_mid_flow (encryption raises right after queueing; id still recorded, correction refused at entry). Both verified RED against pre-fix code (temp copy under /tmp/vibe). (superseded by round 5, see below)
 
 N2 - stale entry-time is_room at the revalidation point (edit_message): is_room is now recomputed at the pre-emission revalidation alongside _omemo_required (defensive - room tracking does not mutate mid-await today). Behavior unchanged in practice.
 
@@ -110,4 +110,18 @@ Blocking - last-sent id recorded at stanza CREATION instead of ENQUEUE: new _rec
 Tests: the 4 tests pinning the old eager semantics were updated to the enqueue-time semantics (renamed: test_fragmented_send_records_id_at_enqueue_not_creation, test_fragmented_send_failure_preserves_last_enqueued_id, test_media_send_records_id_at_enqueue_not_creation, test_media_send_failure_preserves_last_enqueued_id) and 2 added: test_concurrent_sends_record_last_enqueued_id (creation order A then B, enqueue order B then A -> recorded id is A's, the last enqueued) and test_send_failure_before_enqueue_preserves_last_id (send() raises before enqueue -> previous id preserved, correction of it still allowed). New fakes: _FirstSendGateOmemo, _MidLoopFailOmemo, _SendBoomStanza. All 6 verified RED against pre-fix adapter.py (temp copy under /tmp/vibe) and GREEN after the fix.
 
 Validation: .venv/bin/python -m pytest tests -q -> 153 passed (151 baseline + 2 new); ruff check . -> No issues found. decision-1 intact (all pre-existing edit-seam tests still pass). Plain push to port/xep-0308-editing on top of b754950; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
+
+Review fix round 6 (targeted PR #9 review, reviewer r7 at 4d16ef9; 5 non-blocking findings F1-F5), fixed on top of 4d16ef9:
+
+F1 - adapter.py _record_enqueued_id: the stanza parameter is now annotated stanza: Any (deliberate: production call sites pass slixmpp Message stanzas, but the helper only relies on the mapping interface for the id lookup and test fakes pass dict-like stanzas without the full Message interface).
+
+F2 - adapter.py _record_enqueued_id: when an enqueued stanza carries no id (previously a silent no-op), a logger.debug now makes it observable; behavior otherwise unchanged.
+
+F3 - adapter.py _send_media_stanza encrypted branch: SendResult.message_id now returns the encrypted stanza id, the SAME value recorded via _record_enqueued_id (previously returned the pre-encryption msg id); record/return symmetric with the plaintext branch. No behavior change in practice (slixmpp-omemo preserves stanza attributes).
+
+F4 - this task file: the round-3 Blocking 1 and round-4 N1 narrative paragraphs that still describe the eager-at-creation recording now carry a (superseded by round 5, see below) cross-reference. Nothing else in the file changed.
+
+F5 - tests/test_edit_corrections.py test_fragmented_send_records_id_at_enqueue_not_creation: the hard-coded len(client.sent) == 5 is now derived from adapter._WIRE_CHUNK_SIZE (frag_len = 4500; expected_chunks = math.ceil(frag_len / adapter._WIRE_CHUNK_SIZE); assertion expects 2 + expected_chunks, i.e. 1 initial + 1 correction + one stanza per wire chunk), equally strict.
+
+Validation: .venv/bin/python -m pytest tests -q -> 153 passed; ruff check . -> All checks passed. decision-1 intact (all 19 edit-seam tests pass). Plain push to port/xep-0308-editing on top of 4d16ef9; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
 <!-- SECTION:NOTES:END -->

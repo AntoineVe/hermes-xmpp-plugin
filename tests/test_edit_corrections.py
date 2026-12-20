@@ -65,6 +65,7 @@ interpreter (e.g. system python3) this module skips cleanly. Async tests use
 
 import asyncio
 import logging
+import math
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -963,6 +964,10 @@ def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
     inst._omemo_chats.add(DM_BARE)
+    # Fragmented-send length; the expected wire-stanza count below derives
+    # from it via adapter._WIRE_CHUNK_SIZE (reviewer r7 F5: no hard-coded
+    # stanza count coupled to the current chunk size).
+    frag_len = 4500
 
     async def scenario():
         result = await inst.send(DM_BARE, "still working")
@@ -973,7 +978,7 @@ def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
         # Close the gate: fresh chunks now park inside their encryption await.
         omemo.gate.clear()
         omemo.chunk_entered.clear()
-        fragmented = asyncio.create_task(inst.send(DM_BARE, "y" * 4500))
+        fragmented = asyncio.create_task(inst.send(DM_BARE, "y" * frag_len))
         # Chunk 1 is created and parked in encryption: the fragmented send is
         # mid-loop and chunk 1 is NOT yet enqueued.
         await asyncio.wait_for(omemo.chunk_entered.wait(), timeout=5)
@@ -1007,10 +1012,13 @@ def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
         f"got refused: {correction.error!r}"
     )
     # The fragmented send then completes normally: initial send + correction +
-    # 3 chunk stanzas on the wire.
+    # one stanza per wire chunk (chunk count derived from
+    # adapter._WIRE_CHUNK_SIZE, reviewer r7 F5).
     assert frag_result.success is True, f"fragmented send failed: {frag_result.error}"
-    assert len(inst.client.sent) == 5, (
-        f"expected 1 initial + 1 correction + 3 chunk stanzas, got {len(inst.client.sent)}"
+    expected_chunks = math.ceil(frag_len / adapter._WIRE_CHUNK_SIZE)
+    assert len(inst.client.sent) == 2 + expected_chunks, (
+        f"expected 1 initial + 1 correction + {expected_chunks} chunk stanzas, "
+        f"got {len(inst.client.sent)}"
     )
     # The recorded id is the LAST chunk actually enqueued, and the correction
     # chain opened by the mid-loop correction was invalidated at enqueue time.

@@ -1125,7 +1125,7 @@ class XMPPAdapter(BasePlatformAdapter):
         logger.warning("XMPP: TTS audio generation failed or empty; skipping voice reply")
         return SendResult(success=False, error="TTS audio generation failed")
 
-    def _record_enqueued_id(self, recipient_bare: str, stanza) -> None:
+    def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
         """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
 
         PR #9 last blocking finding (review round 5): the id is written ONLY
@@ -1135,12 +1135,23 @@ class XMPPAdapter(BasePlatformAdapter):
         enqueue, not creation), and a send that fails before enqueueing
         preserves the previous valid id. No await sits between ``send()`` and
         this write, so the critical section is atomic on the event loop.
+
+        The ``stanza`` parameter is typed ``Any`` deliberately (reviewer r7
+        F1): production call sites pass slixmpp ``Message`` stanzas, but this
+        helper only relies on the mapping interface (``stanza["id"]``) and
+        test fakes pass dict-like stanzas without the full Message interface.
         """
         try:
             stanza_id = stanza["id"]
         except Exception:
             stanza_id = None
         if not stanza_id:
+            # Reviewer r7 F2: an enqueued stanza without id was a silent
+            # no-op; log it so it stays observable. Behavior unchanged.
+            logger.debug(
+                "XMPP: enqueued stanza for %s carries no id; last-sent id left unchanged",
+                recipient_bare,
+            )
             return
         self._last_sent_id[recipient_bare] = stanza_id
         self._correction_root.pop(recipient_bare, None)
@@ -1463,7 +1474,9 @@ class XMPPAdapter(BasePlatformAdapter):
                     # ENQUEUED (PR #9 round 5, enqueue-time semantics).
                     self._record_enqueued_id(recipient_bare, encrypted)
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
-                    return SendResult(success=True, message_id=msg["id"])
+                    # Reviewer r7 F3: return the SAME id that was just recorded
+                    # (record/return symmetry with the plaintext branch below).
+                    return SendResult(success=True, message_id=encrypted["id"])
             except Exception as exc:
                 logger.warning("XMPP: OMEMO %s send failed (%s)", kind_label, exc)
 
