@@ -1405,9 +1405,30 @@ class XMPPAdapter(BasePlatformAdapter):
         ``_send_text``) rather than a silent plaintext fallback. Non-OMEMO chats
         fall back to plaintext, which is the normal XEP-0454 transport for peers
         that do not use OMEMO.
+
+        The stanza id is recorded in ``_last_sent_id`` (and any open
+        correction chain invalidated) EAGERLY at stanza creation, before any
+        await yields control — mirroring ``_send_text`` (PR #9 reviewer r5,
+        N1), so a queued media stanza can never race a correction of the
+        older message.
         """
         recipient_bare = str(recipient.bare)
         force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+
+        # PR #9 reviewer r5 (N1): mirror _send_text — record the stanza id in
+        # _last_sent_id (and pop any open _correction_root/_correction_fresh_id
+        # chain) as soon as the stanza exists, BEFORE the encryption await
+        # below yields control. The id is assigned by the callers
+        # (send_voice / send_image_file) before this method is awaited, and no
+        # await happens between that assignment and this point, so the
+        # recording is atomic with stanza creation. A correction targeting the
+        # previous message is refused ("not the last message") as soon as the
+        # media stanza exists — even while this send is still mid-flow and
+        # even when it later fails — so a queued media stanza can never race a
+        # correction of the older message.
+        self._last_sent_id[recipient_bare] = msg["id"]
+        self._correction_root.pop(recipient_bare, None)
+        self._correction_fresh_id.pop(recipient_bare, None)
 
         omemo = self._omemo_plugin()
         if omemo is not None and self.omemo_enabled:
@@ -1420,7 +1441,8 @@ class XMPPAdapter(BasePlatformAdapter):
                 if encrypted:
                     encrypted.send()
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
-                    self._last_sent_id[recipient_bare] = msg["id"]
+                    # _last_sent_id already records this stanza's id: it was
+                    # written eagerly at stanza creation (see above).
                     return SendResult(success=True, message_id=msg["id"])
             except Exception as exc:
                 logger.warning("XMPP: OMEMO %s send failed (%s)", kind_label, exc)
@@ -1435,7 +1457,7 @@ class XMPPAdapter(BasePlatformAdapter):
 
         msg.send()
         logger.info("XMPP: %s sent to %s", kind_label, recipient.bare)
-        self._last_sent_id[recipient_bare] = msg["id"]
+        # _last_sent_id already records this stanza's id (eager write above).
         return SendResult(success=True, message_id=msg["id"])
 
     async def _upload_media_for_chat(
@@ -1919,7 +1941,16 @@ class XMPPAdapter(BasePlatformAdapter):
                 # XMPP_ROOM_OMEMO flipped). decision-1 is fail-closed:
                 # refuse the plaintext fallback if OMEMO was required at
                 # entry OR is required now. No silent plaintext ever.
-                if force_omemo or self._omemo_required(recipient_bare, is_room):
+                # PR #9 reviewer r5 (N2): recompute is_room at the
+                # revalidation point alongside _omemo_required — defensive
+                # (room tracking does not mutate mid-await today), but the
+                # revalidation must not reuse a stale entry-time value.
+                is_room_now = self._is_room(recipient_bare)
+                # PR #9 reviewer r5 (N3): the 'force_omemo or' disjunct is
+                # unreachable here (the 'if force_omemo:' branch above already
+                # returned); kept to document that the entry-time requirement
+                # also refuses the plaintext fallback.
+                if force_omemo or self._omemo_required(recipient_bare, is_room_now):
                     logger.error(
                         "XMPP: OMEMO correction required for %s but no encrypted "
                         "stanza was produced; refusing the plaintext fallback",

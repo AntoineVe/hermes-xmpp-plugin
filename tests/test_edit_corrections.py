@@ -44,6 +44,12 @@ Pinned contract:
   message is refused once a newer chunk exists, even while the send is still
   mid-loop and even when the chunk loop errors right after queueing the
   first chunk (PR #9 review comment 1625, blocking 1);
+* a media send (``_send_media_stanza``) records its stanza id in
+  ``_last_sent_id`` (and invalidates any open correction chain) as soon as
+  the stanza exists, before the encryption await yields control — a
+  correction targeting the pre-media message is refused once the media
+  stanza exists, even while the send is still mid-flow and even when it
+  fails mid-flow right after queueing the stanza (PR #9 reviewer r5, N1);
 * the OMEMO requirement is re-evaluated immediately before emission: a DM
   that becomes OMEMO-required while the correction's encryption await is
   parked never receives a plaintext correction — the fallback is refused
@@ -331,6 +337,31 @@ class _ChunkGateOmemo(_FakeOmemo):
     async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
         if not msg.fields.get("replace"):
             self.chunk_entered.set()
+            await self.gate.wait()
+        return await super().encrypt_message(
+            msg, recipient_jids=recipient_jids, identifier=identifier
+        )
+
+
+class _MediaGateOmemo(_FakeOmemo):
+    """OMEMO fake parking the encryption of MEDIA stanzas (stanzas carrying a
+    XEP-0066 ``jabber:x:oob`` element, attached by ``_attach_oob_url``) on an
+    ``asyncio.Event`` gate, while text sends and corrections (no OOB element)
+    encrypt immediately. Lets a test park a media send mid-flow (stanza
+    created, id recorded, encryption awaited) and attempt a correction while
+    the send is still in flight (PR #9 reviewer r5, N1 concurrency test). The
+    gate starts OPEN so initial sends pass through.
+    """
+
+    def __init__(self):
+        super().__init__(encrypt_result="encrypted")
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.media_entered = asyncio.Event()
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        if msg.xml.find("{jabber:x:oob}x") is not None:
+            self.media_entered.set()
             await self.gate.wait()
         return await super().encrypt_message(
             msg, recipient_jids=recipient_jids, identifier=identifier
@@ -1055,3 +1086,128 @@ def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(a
     assert len(inst.client.sent) == 2, (
         f"expected 1 initial send + 1 correction, got {len(inst.client.sent)}"
     )
+
+
+def test_media_send_invalidates_correction_mid_flow(adapter_factory, monkeypatch, tmp_path):
+    """PR #9 reviewer r5, N1: ``_send_media_stanza`` must record the media
+    stanza's id in ``_last_sent_id`` (and invalidate any open correction
+    chain) as soon as the stanza exists, BEFORE the encryption await yields
+    control — not only after the send completes. While a media send is parked
+    mid-flow (stanza created but not yet sent), a correction targeting the
+    pre-media message must already be REFUSED ("not the last message"), and
+    the recorded last id must reflect the media stanza."""
+    omemo = _MediaGateOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    async def _fake_upload(recipient, data, filename, content_type):
+        return f"https://example.com/uploads/{filename}"
+
+    # Fake the HTTP-upload slot: no network in tests.
+    monkeypatch.setattr(inst, "_upload_media_for_chat", _fake_upload)
+
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    async def scenario():
+        result = await inst.send(DM_BARE, "still working")
+        assert result.success is True, f"initial send failed: {result.error}"
+        original_id = inst._last_sent_id[DM_BARE]
+        assert len(inst.client.sent) == 1
+
+        # Close the gate: the media stanza now parks inside its encryption
+        # await.
+        omemo.gate.clear()
+        omemo.media_entered.clear()
+        media = asyncio.create_task(inst.send_image_file(DM_BARE, str(image)))
+        # The media stanza is created (id recorded) and parked in encryption:
+        # the send is mid-flow and the stanza is NOT yet on the wire.
+        await asyncio.wait_for(omemo.media_entered.wait(), timeout=5)
+        mid_flow_last_id = inst._last_sent_id[DM_BARE]
+        sent_mid_flow = len(inst.client.sent)
+
+        # The correction targets the pre-media message: it must be refused
+        # NOW, while the media stanza only exists (not yet sent).
+        correction = await inst.edit_message(DM_BARE, original_id, "done")
+
+        # Release the media send so it can complete.
+        omemo.gate.set()
+        media_result = await media
+        return correction, mid_flow_last_id, sent_mid_flow, original_id, media_result
+
+    correction, mid_flow_last_id, sent_mid_flow, original_id, media_result = _run(scenario())
+
+    # Eager recording: the media stanza's id replaced the old last-sent id as
+    # soon as the stanza existed, while the send was still mid-flow.
+    assert mid_flow_last_id != original_id, (
+        "the media stanza's id must be recorded in _last_sent_id as soon as "
+        "the stanza is created (mid-flow), not only after the send completes"
+    )
+    assert sent_mid_flow == 1, (
+        f"the media stanza must not be on the wire yet while parked, got {sent_mid_flow} stanzas"
+    )
+    # The correction is refused: the pre-media message is no longer the
+    # last-sent stanza once the media stanza exists.
+    assert correction.success is False, (
+        "the correction must be refused once a media stanza exists, got "
+        f"success=True (message_id={correction.message_id!r})"
+    )
+    assert correction.error == "not the last message"
+    # The media send then completes normally: initial send + media stanza.
+    assert media_result.success is True, f"media send failed: {media_result.error}"
+    assert len(inst.client.sent) == 2, (
+        f"expected 1 initial send + 1 media stanza, got {len(inst.client.sent)}"
+    )
+    assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+
+
+def test_correction_refused_after_media_send_fails_mid_flow(adapter_factory, monkeypatch, tmp_path):
+    """PR #9 reviewer r5, N1 (error case): the media stanza id must be recorded
+    even when the send FAILS mid-flow right after the stanza was queued. A
+    media send whose encryption raises (fail-closed DM) leaves the queued
+    stanza's id in ``_last_sent_id``: the pre-media message is no longer
+    correctable and no stale correction may be emitted."""
+    omemo = _FakeOmemo(encrypt_result="raise")
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    inst._omemo_chats.add(DM_BARE)
+
+    async def _fake_upload(recipient, data, filename, content_type):
+        return f"https://example.com/uploads/{filename}"
+
+    monkeypatch.setattr(inst, "_upload_media_for_chat", _fake_upload)
+    # Pin the last-sent id directly: with failing OMEMO a fresh send() would
+    # itself fail closed, so simulate a message sent before the key problem.
+    inst._last_sent_id[DM_BARE] = "prior-id"
+
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    # Media send: the stanza is created (id recorded eagerly) but its
+    # encryption raises -> the send fails closed mid-flow, nothing on the wire.
+    result = _run(inst.send_image_file(DM_BARE, str(image)))
+    assert result.success is False, "the failing-OMEMO media send must fail closed"
+    assert inst.client.sent == [], (
+        "no media stanza may reach the wire when its encryption fails"
+    )
+    # The queued media stanza's id was recorded despite the mid-flow failure.
+    assert inst._last_sent_id[DM_BARE] != "prior-id", (
+        "the media stanza's id must be recorded in _last_sent_id even when "
+        "the send fails mid-flow right after queueing it"
+    )
+
+    # The pre-media message is no longer the last-sent stanza: a correction
+    # targeting it must be refused at entry, not emitted.
+    omemo.encrypt_result = "encrypted"
+    encrypt_calls_before = len(omemo.encrypt_calls)
+    correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
+    assert correction.success is False, (
+        "the correction must be refused after the media send queued a newer "
+        f"stanza, got success=True (message_id={correction.message_id!r})"
+    )
+    assert correction.error == "not the last message"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
+        "a correction refused at entry must not attempt OMEMO encryption"
+    )
+    assert inst.client.sent == [], "a refused correction must not emit a stanza"

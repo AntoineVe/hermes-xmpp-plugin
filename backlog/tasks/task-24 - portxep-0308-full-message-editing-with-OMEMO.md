@@ -4,7 +4,7 @@ title: 'port(xep-0308): full message editing with OMEMO'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T22:15:00Z'
+updated_date: '2026-12-20T22:23:00Z'
 labels:
   - reconciliation
   - pr-draft
@@ -90,4 +90,16 @@ Blocking 1 - fragmented sends raced corrections (_send_text): _send_text now rec
 Blocking 2 - stale plaintext fallback (edit_message): the OMEMO requirement decided at entry could be stale at emission time. New _omemo_required helper; edit_message re-evaluates the requirement IMMEDIATELY BEFORE emission (same revalidation point as the last-message check) and refuses the plaintext fallback fail-closed (SendResult success=False, error set, nothing on the wire) if OMEMO was required at entry OR is required now - decision-1: no silent plaintext ever. A successful encryption still emits the correction encrypted (no over-refusal). New tests: test_correction_refused_when_dm_becomes_omemo_required_during_encryption (DM joins _omemo_chats during the parked encryption await, encryption produces no stanza, correction REFUSED, client.sent unchanged) and test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption (inverse safe: requirement flips but encryption succeeds, emitted encrypted).
 
 Validation: .venv/bin/python -m pytest tests -q gives 149 passed (145 baseline + 4 new); ruff check . gives All checks passed. The 3 refusal tests were verified RED against pre-fix code (temp copy under /tmp/vibe); the inverse-safe test passes pre- and post-fix by design. decision-1 intact (all 9 original edit-seam tests still pass). Plain push to port/xep-0308-editing on top of 134f42a; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
+
+Review fix round 4 (targeted PR #9 review, reviewer r5 at 707936d; 4 non-blocking findings N1-N4), fixed on top of 707936d:
+
+N1 - media sends raced corrections (_send_media_stanza): the stanza id is now recorded in _last_sent_id (and any open _correction_root/_correction_fresh_id chain popped) as soon as the stanza exists, BEFORE the encryption await yields control - mirroring _send_text. The id is assigned by the callers (send_voice / send_image_file) before _send_media_stanza is awaited and no await happens in between, so the recording is atomic with stanza creation; the two late post-send writes were removed. A correction targeting the pre-media message is refused ('not the last message') once the media stanza exists, even mid-flow and even when the send later fails. New tests: test_media_send_invalidates_correction_mid_flow (media send parked mid-flow via the new _MediaGateOmemo fake; correction refused while the stanza exists but is not yet on the wire, recorded last id reflects the media stanza) and test_correction_refused_after_media_send_fails_mid_flow (encryption raises right after queueing; id still recorded, correction refused at entry). Both verified RED against pre-fix code (temp copy under /tmp/vibe).
+
+N2 - stale entry-time is_room at the revalidation point (edit_message): is_room is now recomputed at the pre-emission revalidation alongside _omemo_required (defensive - room tracking does not mutate mid-await today). Behavior unchanged in practice.
+
+N3 - unreachable 'force_omemo or' disjunct in the pre-emission guard: kept with a one-line comment documenting that it records the entry-requirement case (the 'if force_omemo:' branch above already returned). Behavior identical; minimal diff.
+
+N4 - worktree hygiene: AGENTS.md and backlog/docs/** NOT touched (handled separately by PR #10); the commit contains only adapter.py, tests/test_edit_corrections.py and this TASK-24 note.
+
+Validation: .venv/bin/python -m pytest tests -q -> 151 passed (149 baseline + 2 new); ruff check . -> All checks passed. decision-1 intact (all 15 pre-existing edit tests still pass). Plain push to port/xep-0308-editing on top of 707936d; PR #9 NOT merged, main untouched. AC checkboxes stay [ ], status stays In Progress.
 <!-- SECTION:NOTES:END -->
