@@ -525,6 +525,16 @@ class XMPPAdapter(BasePlatformAdapter):
         # _resolve_correction_target.
         self._correction_root: Dict[str, str] = {}
         self._correction_fresh_id: Dict[str, str] = {}
+        # XEP-0424 retraction state (TASK-23): per bare JID, the ids of the
+        # stanzas THIS adapter sent that may still be retracted. Filled only
+        # at the post-enqueue recording points (_record_enqueued_id for
+        # sends, edit_message for correction stanzas) — never at stanza
+        # creation — so a stanza that was never enqueued is never
+        # retractable. delete_message refuses any id not in this set
+        # (unknown / foreign ids are never retracted, nothing on the wire),
+        # and a successfully retracted id is discarded so a duplicate call
+        # emits nothing (double-emission guard).
+        self._retractable_ids: Dict[str, set] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -635,6 +645,14 @@ class XMPPAdapter(BasePlatformAdapter):
             self.client.register_plugin("xep_0363")  # HTTP File Upload
             self.client.register_plugin("xep_0199")  # XMPP Ping
             self.client.register_plugin("xep_0308")  # Last Message Correction
+            # TASK-23: XEP-0424 Message Retraction (delete_message).
+            # Optional capability: if this slixmpp lacks the plugin, keep
+            # connecting without retraction rather than failing the whole
+            # connect (same pattern as xep_0444 above).
+            try:
+                self.client.register_plugin("xep_0424")  # Message Retraction (TASK-23)
+            except Exception as exc:
+                logger.warning("XMPP: xep_0424 unavailable, retraction disabled: %s", exc)
             self.client.register_plugin("xep_0045")  # Multi-User Chat (TASK-7)
             # TASK-21: XEP-0444 Message Reactions (👀/✅/❌ processing ack).
             # Optional capability: if this slixmpp lacks the plugin (its
@@ -1140,6 +1158,9 @@ class XMPPAdapter(BasePlatformAdapter):
         F1): production call sites pass slixmpp ``Message`` stanzas, but this
         helper only relies on the mapping interface (``stanza["id"]``) and
         test fakes pass dict-like stanzas without the full Message interface.
+
+        TASK-23: also records the id in ``_retractable_ids`` so the stanza
+        becomes retractable via XEP-0424 (``delete_message``).
         """
         try:
             stanza_id = stanza["id"]
@@ -1154,6 +1175,9 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return
         self._last_sent_id[recipient_bare] = stanza_id
+        # TASK-23: the enqueued stanza is now retractable via XEP-0424
+        # (delete_message refuses any id not recorded here).
+        self._retractable_ids.setdefault(recipient_bare, set()).add(stanza_id)
         self._correction_root.pop(recipient_bare, None)
         self._correction_fresh_id.pop(recipient_bare, None)
 
@@ -2012,6 +2036,10 @@ class XMPPAdapter(BasePlatformAdapter):
             except Exception:
                 new_id = msg["id"]
             self._last_sent_id[recipient_bare] = new_id
+            # TASK-23: the correction stanza is itself a message we sent —
+            # record its fresh id as retractable (the gateway may hold it
+            # via SendResult.message_id chaining).
+            self._retractable_ids.setdefault(recipient_bare, set()).add(new_id)
             # Record the correction chain: the next correction of this message
             # must keep targeting target_id (the original), whether the caller
             # passes the original id or this correction's fresh id.
@@ -2021,6 +2049,128 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("XMPP: edit_message failed for %s: %s", recipient_bare, exc)
             return SendResult(success=False, error=str(exc))
+
+    # -----------------------------------------------------------------
+    # XEP-0424 Message Retraction (delete_message) — TASK-23
+    # -----------------------------------------------------------------
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Delete a previously sent message via XEP-0424 Message Retraction.
+
+        Platform contract (hermes-agent ``gateway/platforms/base.py``,
+        ``BasePlatformAdapter.delete_message``): returns True on success,
+        False when the message cannot be retracted — callers then leave the
+        message in place. Ported from fastfinge@314dde3 (delete_message
+        half) and fastfinge@c04530e (MUC guard), re-expressed on our
+        lineage (histories disjoint, decision-4).
+
+        Refusal semantics — NO stanza is emitted on any refusal path:
+        * unknown / foreign ``message_id``: only stanzas THIS adapter sent
+          are retractable (tracked per bare JID in ``_retractable_ids``,
+          filled by ``_record_enqueued_id`` and ``edit_message`` at their
+          post-enqueue recording points); any other id is refused so we
+          never emit a retraction for a message we do not own;
+        * MUC rooms: a room retraction must reference the room-assigned
+          XEP-0359 ``<stanza-id>`` (XEP-0424 §5.1), not our client-generated
+          id. We capture room stanza-ids only for INBOUND messages
+          (reaction routes, ``_room_assigned_stanza_id``), never for our own
+          reflected outgoing stanzas, so group retractions return False
+          until that mapping exists (fastfinge@c04530e guard kept —
+          ``_last_sent_id`` / ``_retractable_ids`` track client-generated
+          ids only, which is NOT sufficient for XEP-0424 in MUC);
+        * xep_0424 plugin unavailable or client not connected.
+
+        OMEMO policy (decision-6 / decision-1): the retraction stanza is
+        BODY-LESS (no ``<body/>``, no fallback text), so it is sent
+        PLAINTEXT even on OMEMO-active DMs — there is nothing to encrypt
+        and slixmpp-omemo cannot encrypt body-less stanzas
+        (``encrypt_message()`` returns None for them). decision-1's
+        fail-closed gate covers message BODIES only; body-less signaling
+        stanzas are outside its perimeter (decision-6, item 2). NOTE:
+        decision-6's enumeration names XEP-0444/0333 explicitly; its stated
+        rationale covers body-less signaling stanzas generally — flagged
+        in the TASK-23 notes for owner confirmation. The stanza is built
+        directly and never routed through the OMEMO encryption path.
+
+        On success the retracted id is dropped from ``_retractable_ids``
+        (a duplicate call is then refused — double-emission guard). When
+        the retracted id was the chat's last-sent id, ``_last_sent_id``
+        and the XEP-0308 correction-chain state are cleared so a following
+        ``edit_message`` of the retracted message is refused (the gateway
+        falls back to a fresh send) instead of correcting a message that
+        no longer exists. The retraction stanza itself NEVER becomes the
+        last-sent id: it is not a correctable message, and pointing
+        ``_last_sent_id`` at it would break the edit chain of the message
+        that follows it.
+        """
+        if self.client is None:
+            return False
+
+        try:
+            recipient, recipient_bare = self._resolve_recipient(chat_id)
+        except Exception as exc:
+            logger.warning("XMPP: delete_message invalid recipient %s: %s", chat_id, exc)
+            return False
+
+        # MUC guard (fastfinge@c04530e): room retractions need the
+        # room-assigned stanza-id, which we do not track for our own
+        # outgoing stanzas yet.
+        if self._is_room(recipient_bare):
+            logger.debug(
+                "XMPP: refusing MUC retraction for %s (no room stanza-id mapping yet)",
+                recipient_bare,
+            )
+            return False
+
+        # Refuse unknown / foreign ids: only retract stanzas we sent.
+        if message_id not in self._retractable_ids.get(recipient_bare, ()):
+            logger.debug(
+                "XMPP: refusing retraction of id %s in %s (not sent by this adapter)",
+                message_id,
+                recipient_bare,
+            )
+            return False
+
+        try:
+            retract_plugin = self.client.plugin.get("xep_0424", None)
+        except Exception:
+            retract_plugin = None
+        if retract_plugin is None:
+            logger.warning("XMPP: xep_0424 plugin not available; retraction disabled")
+            return False
+
+        try:
+            # Body-less signaling stanza (decision-6): built directly, sent
+            # PLAINTEXT even on OMEMO-active DMs (nothing to encrypt).
+            msg = self.client.make_message(mto=recipient, mtype="chat")
+            msg["id"] = self.client.new_id()
+            msg["retract"]["id"] = message_id
+            try:
+                # XEP-0428 <store/> hint (slixmpp's send_retraction sets it):
+                # asks the server to archive the retraction so MAM clients
+                # see it. Best-effort.
+                msg.enable("store")
+            except Exception as exc:
+                logger.debug("XMPP: could not set store hint on retraction: %s", exc)
+            msg.send()
+        except Exception as exc:
+            logger.warning("XMPP: delete_message failed for %s: %s", recipient_bare, exc)
+            return False
+
+        # State update — no await between send() and here, so the critical
+        # section is atomic on the event loop.
+        retractable = self._retractable_ids.get(recipient_bare)
+        if retractable is not None:
+            retractable.discard(message_id)
+        if self._last_sent_id.get(recipient_bare) == message_id:
+            # The retracted message was the last stanza we sent: it no
+            # longer exists on the wire, so the correction chain targeting
+            # it is dead — clear the state so a following edit_message is
+            # refused and the gateway falls back to a fresh send.
+            self._last_sent_id.pop(recipient_bare, None)
+            self._correction_root.pop(recipient_bare, None)
+            self._correction_fresh_id.pop(recipient_bare, None)
+        return True
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         # TASK-7: tracked MUC rooms report as group chats.
