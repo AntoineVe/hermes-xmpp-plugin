@@ -1863,9 +1863,9 @@ class XMPPAdapter(BasePlatformAdapter):
             msg["replace"]["id"] = target_id
 
             # ``sent_encrypted`` tracks whether the OMEMO branch actually sent
-            # an encrypted stanza: encrypt_message() returns the SAME Message
-            # object with its payload replaced, so identity comparison against
-            # ``msg`` cannot detect it.
+            # an encrypted stanza, regardless of returned object identity (the
+            # installed slixmpp-omemo encrypt_message() returns a copy, while
+            # other implementations may mutate and return ``msg``).
             sent = msg
             sent_encrypted = False
             omemo = self._omemo_plugin()
@@ -1980,11 +1980,10 @@ class XMPPAdapter(BasePlatformAdapter):
                 # (room tracking does not mutate mid-await today), but the
                 # revalidation must not reuse a stale entry-time value.
                 is_room_now = self._is_room(recipient_bare)
-                # PR #9 reviewer r5 (N3): the 'force_omemo or' disjunct is
-                # unreachable here (the 'if force_omemo:' branch above already
-                # returned); kept to document that the entry-time requirement
-                # also refuses the plaintext fallback.
-                if force_omemo or self._omemo_required(recipient_bare, is_room_now):
+                # The entry-time force_omemo guard above already returned if
+                # True; re-check the current requirement immediately before
+                # emitting plaintext.
+                if self._omemo_required(recipient_bare, is_room_now):
                     logger.error(
                         "XMPP: OMEMO correction required for %s but no encrypted "
                         "stanza was produced; refusing the plaintext fallback",

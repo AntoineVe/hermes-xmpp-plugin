@@ -132,6 +132,19 @@ def _secret_lut(mapping):
     return _fake
 
 
+class _ReplaceField(dict):
+    """Dict-like XEP-0308 ``replace`` field that mirrors ``id`` onto XML."""
+
+    def __init__(self, stanza, initial=None):
+        super().__init__(initial or {})
+        self._stanza = stanza
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key == "id":
+            self._stanza._sync_replace_xml(self)
+
+
 class _FakeStanza:
     """Stand-in for an outbound slixmpp Message stanza: records fields/send().
 
@@ -140,6 +153,8 @@ class _FakeStanza:
     plugin interfaces like ``msg["replace"]["id"]`` work, and it exposes
     ``set_to`` / ``set_from`` plus an ``xml`` element (tests/test_muc_omemo.py)
     because the OMEMO branch of ``_send_text`` / ``edit_message`` calls them.
+    Root ``id``, ``<body/>``, and namespaced ``<replace/>`` are mirrored onto
+    ``self.xml`` so pre-encryption XML matches what slixmpp builds.
     """
 
     def __init__(self, client, mto, mtype):
@@ -152,10 +167,42 @@ class _FakeStanza:
         self.to = None
         self.from_ = None
 
+    def _sync_body_xml(self, value):
+        for existing in list(self.xml.findall("body")):
+            self.xml.remove(existing)
+        if value is not None:
+            body_el = ET.SubElement(self.xml, "body")
+            body_el.text = str(value)
+
+    def _sync_replace_xml(self, value):
+        for existing in list(self.xml.findall("{urn:xmpp:message-correct:0}replace")):
+            self.xml.remove(existing)
+        target_id = value.get("id") if isinstance(value, dict) else None
+        if target_id is not None:
+            replace_el = ET.SubElement(self.xml, "{urn:xmpp:message-correct:0}replace")
+            replace_el.set("id", str(target_id))
+
     def __setitem__(self, key, value):
+        if key == "replace" and isinstance(value, dict):
+            value = _ReplaceField(self, value)
         self.fields[key] = value
+        if key == "id":
+            if value is None:
+                self.xml.attrib.pop("id", None)
+            else:
+                self.xml.set("id", str(value))
+        elif key == "body":
+            self._sync_body_xml(value)
+        elif key == "replace":
+            self._sync_replace_xml(value)
 
     def __getitem__(self, key):
+        if key == "replace":
+            current = self.fields.get("replace")
+            if not isinstance(current, _ReplaceField):
+                current = _ReplaceField(self, current if isinstance(current, dict) else None)
+                self.fields["replace"] = current
+            return current
         return self.fields.setdefault(key, {})
 
     def set_to(self, jid):
@@ -286,15 +333,19 @@ class _FakeOmemo:
             stanza.fields["id"] = msg.fields.get("id")
             return stanza, []
         # Mirror the real slixmpp-omemo encrypt_message (xep_0384.py): it
-        # copies the stanza, .clear()s the payload (wiping <body/> and any
-        # <replace/>), sets a GENERIC fallback body, and appends the OMEMO
-        # <encrypted/> element — the plaintext content must not remain in the
-        # outer body. The stanza id (an attribute, not payload) survives.
-        msg.fields.pop("body", None)
-        msg.fields.pop("replace", None)
-        msg.fields["body"] = OMEMO_FALLBACK_BODY
-        msg.xml.append(ET.Element("{urn:xmpp:omemo:2}encrypted"))
-        return msg, []
+        # returns an independent COPY of the stanza with its payload cleared
+        # (wiping <body/> and any <replace/>) while keeping the root envelope
+        # attributes (such as id), sets a GENERIC fallback body, and appends
+        # the OMEMO <encrypted/> element. The input ``msg`` is left untouched.
+        encrypted = type(msg)(msg._client, msg.mto, msg.mtype)
+        encrypted.to = msg.to
+        encrypted.from_ = msg.from_
+        encrypted.xml = ET.Element(msg.xml.tag, dict(msg.xml.attrib))
+        if "id" in msg.fields:
+            encrypted["id"] = msg.fields["id"]
+        encrypted["body"] = OMEMO_FALLBACK_BODY
+        encrypted.xml.append(ET.Element("{urn:xmpp:omemo:2}encrypted"))
+        return encrypted, []
 
 
 class _GatedOmemo(_FakeOmemo):
@@ -475,6 +526,46 @@ def _plaintext_warnings(caplog):
     ]
 
 
+def _assert_encrypted_correction(stanza, expected_target_id, clear_text, *, label="correction"):
+    """Assert common wire invariants on an OMEMO-encrypted XEP-0308 correction."""
+    assert stanza.xml.find(OMEMO2_ENCRYPTED) is not None, (
+        f"the encrypted {label} must carry an <encrypted> payload"
+    )
+    replaces = stanza.xml.findall(CORRECT_REPLACE)
+    assert len(replaces) == 1, (
+        f"the encrypted {label} must carry exactly one namespaced <replace/> "
+        f"element, got {len(replaces)}"
+    )
+    direct_replaces = stanza.xml.findall("{urn:xmpp:message-correct:0}replace")
+    assert direct_replaces == replaces, (
+        f"the encrypted {label} <replace/> must be a direct child of <message>, "
+        f"got {len(direct_replaces)} direct vs {len(replaces)} total"
+    )
+    assert replaces[0].get("id") == expected_target_id, (
+        f"the encrypted {label} <replace/> must target the original id "
+        f"{expected_target_id}, got {replaces[0].get('id')!r}"
+    )
+    root_id = stanza.xml.get("id")
+    assert root_id and root_id == stanza.fields.get("id"), (
+        f"the encrypted {label} must carry matching root XML id and field id, "
+        f"got xml id={root_id!r}, field id={stanza.fields.get('id')!r}"
+    )
+    assert root_id != expected_target_id, (
+        f"the encrypted {label} must carry a fresh root id distinct from "
+        f"{expected_target_id!r}"
+    )
+    outer_body = stanza.fields.get("body") or ""
+    assert clear_text not in outer_body, (
+        f"the outer body of the encrypted {label} leaked the correction text: "
+        f"{outer_body!r}"
+    )
+    xml_text = ET.tostring(stanza.xml, encoding="unicode")
+    assert clear_text not in xml_text, (
+        f"the serialized XML of the encrypted {label} leaked the correction text: "
+        f"{xml_text!r}"
+    )
+
+
 def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     """A XEP-0308 correction in an OMEMO-active DM goes out through the OMEMO
     path (decision-1: same outgoing path as normal messages): the emitted
@@ -510,18 +601,7 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     assert omemo.encrypt_calls[-1]["identifier"] == DM_BARE
     stanza = inst.client.sent[-1]
     assert stanza.mtype == "chat"
-    assert stanza.xml.find(OMEMO2_ENCRYPTED) is not None, (
-        "the OMEMO DM correction must carry an <encrypted> payload"
-    )
-    replace_el = stanza.xml.find(CORRECT_REPLACE)
-    assert replace_el is not None, (
-        "encrypt_message() clears the stanza: the <replace/> correction element "
-        "must be re-attached after encryption"
-    )
-    assert replace_el.get("id") == last_id, (
-        f"<replace/> must target the original stanza id {last_id}, "
-        f"got {replace_el.get('id')!r}"
-    )
+    _assert_encrypted_correction(stanza, last_id, "done", label="DM correction")
     assert stanza.xml.find(EME_ENCRYPTION) is not None, (
         "the encrypted correction must carry the XEP-0380 EME hint (same as "
         "_send_text)"
@@ -536,14 +616,35 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     )
     assert result.message_id != last_id
     assert inst._last_sent_id[DM_BARE] == new_id
-    # Non-blocking review point (PR #9 comment 1622): the outer plaintext body
-    # of an OMEMO-encrypted correction must NOT contain the correction text —
-    # the real slixmpp-omemo encrypt_message clears the payload and sets a
-    # generic fallback body.
-    outer_body = stanza.fields.get("body") or ""
-    assert "done" not in outer_body, (
-        f"the outer body of an OMEMO-encrypted correction leaked the "
-        f"correction text: {outer_body!r}"
+    # Copy independence: encrypt_message returns a distinct stanza copy with
+    # its payload cleared, leaving the pre-encryption input message untouched.
+    pre_encrypt_msg = omemo.encrypt_calls[-1]["msg"]
+    assert stanza is not pre_encrypt_msg, (
+        "encrypt_message must return an independent stanza copy"
+    )
+    assert stanza.xml is not pre_encrypt_msg.xml, (
+        "the encrypted stanza must not share .xml with the pre-encryption input"
+    )
+    assert stanza.fields is not pre_encrypt_msg.fields, (
+        "the encrypted stanza must not share .fields with the pre-encryption input"
+    )
+    assert pre_encrypt_msg.sent is False, (
+        "the pre-encryption input stanza must not be marked sent"
+    )
+    assert pre_encrypt_msg.xml.get("id") == new_id, (
+        "the fresh root id must be retained on both the input and encrypted copy"
+    )
+    assert pre_encrypt_msg.xml.find(OMEMO2_ENCRYPTED) is None, (
+        "the pre-encryption input stanza must not gain <encrypted/>"
+    )
+    pre_replaces = pre_encrypt_msg.xml.findall(CORRECT_REPLACE)
+    assert len(pre_replaces) == 1 and pre_replaces[0].get("id") == last_id, (
+        "the pre-encryption input stanza must retain its original <replace/> XML"
+    )
+    pre_body = pre_encrypt_msg.xml.find("body")
+    assert pre_body is not None and pre_body.text == "done", (
+        "the pre-encryption input stanza must retain its original body XML, "
+        f"got {pre_body.text if pre_body is not None else None!r}"
     )
     # Double-emission guard: the correction must emit EXACTLY ONE stanza —
     # a msg.send() after encrypted.send() would append a second one here.
@@ -558,10 +659,8 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     chained = _run(inst.edit_message(DM_BARE, last_id, "final answer"))
     assert chained.success is True, f"chained edit failed: {chained.error}"
     chained_stanza = inst.client.sent[-1]
-    chained_replace = chained_stanza.xml.find(CORRECT_REPLACE)
-    assert chained_replace is not None and chained_replace.get("id") == last_id, (
-        f"a successive correction must keep targeting the ORIGINAL id {last_id}, "
-        f"got {chained_replace.get('id') if chained_replace is not None else None!r}"
+    _assert_encrypted_correction(
+        chained_stanza, last_id, "final answer", label="chained DM correction"
     )
     assert chained_stanza.fields["id"] != new_id, (
         "each correction stanza must carry a FRESH id"
@@ -576,9 +675,11 @@ def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
     # (SendResult.message_id) resolves to the same original target.
     chained2 = _run(inst.edit_message(DM_BARE, chained.message_id, "final answer v2"))
     assert chained2.success is True, f"second chained edit failed: {chained2.error}"
-    assert inst.client.sent[-1].xml.find(CORRECT_REPLACE).get("id") == last_id, (
-        "fresh-id chaining must still target the ORIGINAL id "
-        f"{last_id}, got {inst.client.sent[-1].xml.find(CORRECT_REPLACE).get('id')!r}"
+    _assert_encrypted_correction(
+        inst.client.sent[-1],
+        last_id,
+        "final answer v2",
+        label="second chained DM correction",
     )
     assert len(inst.client.sent) == 4, (
         "the second chained correction must emit exactly one additional stanza, "
@@ -773,15 +874,7 @@ def test_correction_in_optin_room_is_encrypted(adapter_factory):
     assert result.success is True, f"edit_message failed: {result.error}"
     stanza = client.sent[-1]
     assert stanza.mtype == "groupchat"
-    assert stanza.xml.find(OMEMO2_ENCRYPTED) is not None, (
-        "with XMPP_ROOM_OMEMO=true and working OMEMO the room correction must "
-        "carry an <encrypted> element"
-    )
-    replace_el = stanza.xml.find(CORRECT_REPLACE)
-    assert replace_el is not None and replace_el.get("id") == last_id, (
-        "the encrypted room correction must re-attach <replace/> targeting the "
-        f"original id {last_id}"
-    )
+    _assert_encrypted_correction(stanza, last_id, "done", label="opt-in room correction")
     # Double-emission guard: the correction must emit EXACTLY ONE stanza —
     # a msg.send() after encrypted.send() would append a second one here.
     assert len(client.sent) == 2, (
@@ -864,25 +957,12 @@ def test_successive_corrections_target_original_id(adapter_factory):
         result = _run(inst.edit_message(DM_BARE, original_id, text))
         assert result.success is True, f"correction {i} failed: {result.error}"
         stanza = inst.client.sent[-1]
-        replace_el = stanza.xml.find(CORRECT_REPLACE)
-        assert replace_el is not None, f"correction {i} lost its <replace/>"
-        assert replace_el.get("id") == original_id, (
-            f"correction {i} must target the ORIGINAL id {original_id}, got "
-            f"{replace_el.get('id')!r}"
-        )
+        _assert_encrypted_correction(stanza, original_id, text, label=f"correction {i}")
         fresh_id = stanza.fields["id"]
-        assert fresh_id != original_id, (
-            f"correction {i} must carry a FRESH stanza id, got {fresh_id!r}"
-        )
         assert fresh_id not in fresh_ids, f"correction {i} reused a stanza id"
         assert result.message_id == fresh_id
         # _last_sent_id tracks the fresh id of the latest correction stanza.
         assert inst._last_sent_id[DM_BARE] == fresh_id
-        # The outer plaintext body never leaks the correction text.
-        assert text not in (stanza.fields.get("body") or ""), (
-            f"correction {i} leaked its text into the outer body: "
-            f"{stanza.fields.get('body')!r}"
-        )
         fresh_ids.append(fresh_id)
 
     # Exactly one stanza per correction, on top of the initial send.
@@ -892,7 +972,9 @@ def test_successive_corrections_target_original_id(adapter_factory):
     # The chain is still alive: a 4th correction with the original id succeeds.
     result = _run(inst.edit_message(DM_BARE, original_id, "edit 4"))
     assert result.success is True, f"4th correction failed: {result.error}"
-    assert inst.client.sent[-1].xml.find(CORRECT_REPLACE).get("id") == original_id
+    _assert_encrypted_correction(
+        inst.client.sent[-1], original_id, "edit 4", label="4th correction"
+    )
 
 
 def test_correction_aborted_when_send_interleaves_during_encryption(adapter_factory):
@@ -1186,13 +1268,8 @@ def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(a
         f"an encrypted correction must not be over-refused: {result.error!r}"
     )
     stanza = inst.client.sent[-1]
-    assert stanza.xml.find(OMEMO2_ENCRYPTED) is not None, (
-        "the correction must be emitted ENCRYPTED once the DM is OMEMO-required"
-    )
-    replace_el = stanza.xml.find(CORRECT_REPLACE)
-    assert replace_el is not None and replace_el.get("id") == original_id, (
-        "the encrypted correction must keep targeting the ORIGINAL id "
-        f"{original_id}, got {replace_el.get('id') if replace_el is not None else None!r}"
+    _assert_encrypted_correction(
+        stanza, original_id, "done", label="late-required DM correction"
     )
     assert len(inst.client.sent) == 2, (
         f"expected 1 initial send + 1 correction, got {len(inst.client.sent)}"
