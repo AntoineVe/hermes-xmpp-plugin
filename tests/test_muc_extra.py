@@ -25,6 +25,7 @@ interpreter (e.g. system python3) this module skips cleanly. Async tests use
 """
 
 import asyncio
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -108,6 +109,7 @@ class _FakeStanza:
         self.mtype = mtype
         self.fields = {}
         self.sent = False
+        self.xml = ET.Element("message")
 
     def __setitem__(self, key, value):
         self.fields[key] = value
@@ -327,6 +329,13 @@ def test_edit_message_to_room(adapter_factory):
     send_image_file.
     """
     inst = _make_joined(adapter_factory)
+    # Establish a fully ready XMPP session (same normal setup as
+    # test_retraction._mark_session_ready): decision-19 gates XEP-0308
+    # corrections on session readiness, and the plaintext send() below records
+    # the target as known-clear plaintext provenance.
+    inst._running = True
+    inst._session_started_event.set()
+    inst.client._session_started = True
     client = inst.client
 
     # A prior send() to the room establishes the last-sent id for XEP-0308.
@@ -400,3 +409,215 @@ def test_mention_case_insensitive(adapter_factory, monkeypatch):
     assert source.chat_type == "group"
     assert source.chat_id == ROOM
     assert source.user_id == "alice"
+
+
+class _FakeOmemo:
+    """Minimal OMEMO plugin stand-in for the media guard tests."""
+
+    def __init__(self, result="raise", on_encrypt=None):
+        self.result = result
+        self.on_encrypt = on_encrypt
+        self.calls = 0
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.calls += 1
+        if self.on_encrypt is not None:
+            self.on_encrypt()
+        if self.result == "raise":
+            raise RuntimeError("omemo encryption boom")
+        if self.result == "none":
+            return None, ["no devices"]
+        msg.xml.append(ET.Element("{urn:xmpp:omemo:2}encrypted"))
+        return msg, []
+
+
+class _FakeEncryptedUpload:
+    """xep_0363 stand-in: encrypted (octet-stream) upload fails, plain succeeds."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def upload_file(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs.get("content_type") == "application/octet-stream":
+            raise RuntimeError("encrypted upload failed")
+        return "https://example.com/uploads/plain.bin"
+
+
+def _plain_upload(monkeypatch, inst, url):
+    async def _fake_upload(recipient, data, filename, content_type):
+        return url
+
+    monkeypatch.setattr(inst, "_upload_media_for_chat", _fake_upload)
+
+
+def test_media_upload_opted_in_room_requires_encrypted_no_plain_fallback(adapter_factory):
+    """An opted-in room with a failing encrypted upload returns None and never
+    falls back to the plain (raw) upload path."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true", "XMPP_ROOM_OMEMO": "true"},
+    )
+    upload = _FakeEncryptedUpload()
+    inst.client.plugin["xep_0363"] = upload
+
+    url = _run(inst._upload_media_for_chat(JID(ROOM), b"data", "x.mp3", "audio/mpeg"))
+
+    assert url is None, "required OMEMO chat must not fall back to a plain upload"
+    assert len(upload.calls) == 1, (
+        f"expected exactly one encrypted upload attempt, got {len(upload.calls)}"
+    )
+
+
+def test_media_opted_in_room_encrypted_path_works(adapter_factory, monkeypatch, tmp_path):
+    """The accepted encrypted media path stays functional for an opted-in room."""
+    omemo = _FakeOmemo(result="encrypted")
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true", "XMPP_ROOM_OMEMO": "true"},
+    )
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    _plain_upload(
+        monkeypatch,
+        inst,
+        "AESGCM://example.com/uploads/media#placeholder",
+    )
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    result = _run(inst.send_image_file(ROOM, str(image)))
+
+    assert result.success is True, f"encrypted media send failed: {result.error}"
+    assert len(inst.client.sent) == 1
+    stanza = inst.client.sent[0]
+    assert stanza.xml.find("{urn:xmpp:omemo:2}encrypted") is not None
+    assert stanza.mtype == "groupchat"
+
+
+def test_media_opted_in_room_encryption_failure_refuses_plaintext(
+    adapter_factory, monkeypatch, tmp_path
+):
+    """An opted-in room whose OMEMO encryption fails emits nothing (fail-closed)."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true", "XMPP_ROOM_OMEMO": "true"},
+    )
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _FakeOmemo(result="raise"))
+    _plain_upload(monkeypatch, inst, "https://example.com/uploads/voice.mp3")
+    voice = tmp_path / "voice.mp3"
+    voice.write_bytes(b"\xff\xfb" + b"\x00" * 16)
+
+    result = _run(inst.send_voice(ROOM, str(voice)))
+
+    assert result.success is False
+    assert inst.client.sent == [], "no plaintext stanza may be emitted on failure"
+
+
+def test_media_encrypted_scheme_body_never_cleared(
+    adapter_factory, monkeypatch, tmp_path, caplog
+):
+    """A clear DM with a failing OMEMO plugin must not emit an AESGCM body."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true"},
+    )
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _FakeOmemo(result="raise"))
+    _plain_upload(
+        monkeypatch,
+        inst,
+        "AESGCM://example.com/uploads/media#placeholder",
+    )
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    with caplog.at_level("WARNING", logger="adapter"):
+        result = _run(inst.send_image_file(DM_BARE, str(image)))
+
+    assert result.success is False
+    assert inst.client.sent == []
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "AESGCM" not in joined and "placeholder" not in joined, (
+        "refusal logs must never contain the URL/key"
+    )
+
+
+def test_media_encrypted_scheme_file_url_never_cleared(
+    adapter_factory, monkeypatch, tmp_path
+):
+    """Scheme only in the attached file-sharing URL (benign caption body) is
+    still detected as an encrypted-media scheme, case-insensitively."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true"},
+    )
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _FakeOmemo(result="none"))
+    _plain_upload(
+        monkeypatch,
+        inst,
+        "AESGCM://example.com/uploads/media#placeholder",
+    )
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    result = _run(inst.send_image_file(DM_BARE, str(image), caption="see attached"))
+
+    assert result.success is False
+    assert inst.client.sent == []
+
+
+def test_media_scope_change_during_encryption_refuses_plaintext(
+    adapter_factory, monkeypatch, tmp_path
+):
+    """A DM that becomes OMEMO-required during the encryption await must not
+    receive plaintext media (recheck immediately before send)."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true"},
+    )
+
+    def _make_required():
+        inst._omemo_chats.add(DM_BARE)
+
+    monkeypatch.setattr(
+        inst,
+        "_omemo_plugin",
+        lambda: _FakeOmemo(result="none", on_encrypt=_make_required),
+    )
+    _plain_upload(monkeypatch, inst, "https://example.com/uploads/plain.png")
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    result = _run(inst.send_image_file(DM_BARE, str(image)))
+
+    assert result.success is False
+    assert inst.client.sent == []
+
+
+def test_media_genuine_clear_unchanged(adapter_factory, monkeypatch, tmp_path):
+    """Genuinely clear media stays plaintext: a non-OMEMO DM, and an ordinary
+    room (plaintext default even when the OMEMO plugin is present)."""
+    inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "false"},
+    )
+    _plain_upload(monkeypatch, inst, "https://example.com/uploads/clear.png")
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    dm_result = _run(inst.send_image_file(DM_BARE, str(image)))
+    assert dm_result.success is True, f"clear DM media failed: {dm_result.error}"
+    assert inst.client.sent[-1].mtype == "chat"
+
+    omemo = _FakeOmemo(result="raise")
+    room_inst = _make_joined(
+        adapter_factory,
+        secrets={"XMPP_OMEMO_ENABLED": "true"},
+    )
+    monkeypatch.setattr(room_inst, "_omemo_plugin", lambda: omemo)
+    _plain_upload(monkeypatch, room_inst, "https://example.com/uploads/clear.png")
+
+    room_result = _run(room_inst.send_voice(ROOM, str(image)))
+    assert room_result.success is True, f"clear room media failed: {room_result.error}"
+    assert omemo.calls == 0, "ordinary room media must not attempt OMEMO"
+    assert room_inst.client.sent[-1].mtype == "groupchat"
+    assert room_inst.client.sent[-1].xml.find("{urn:xmpp:omemo:2}encrypted") is None

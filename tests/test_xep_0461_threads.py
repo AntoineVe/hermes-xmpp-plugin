@@ -293,6 +293,41 @@ class _FakeOmemo:
         return encrypted, []
 
 
+class _FakeOmemoDropId:
+    """OMEMO library stand-in that drops the stanza id on encrypted copy."""
+
+    def __init__(self):
+        self.encrypt_calls = []
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.encrypt_calls.append(
+            {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
+        )
+        encrypted = type(msg)(msg._client, msg.mto, msg.mtype)
+        encrypted.fields.update(msg.fields)
+        encrypted.fields.pop("id", None)
+        encrypted.fields["body"] = OMEMO_FALLBACK_BODY
+        return encrypted, []
+
+
+class _FakeOmemoSubstituteId:
+    """OMEMO library stand-in that substitutes a different wire stanza id."""
+
+    def __init__(self, wire_id="substituted-wire-id"):
+        self.wire_id = wire_id
+        self.encrypt_calls = []
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.encrypt_calls.append(
+            {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
+        )
+        encrypted = type(msg)(msg._client, msg.mto, msg.mtype)
+        encrypted.fields.update(msg.fields)
+        encrypted.fields["id"] = self.wire_id
+        encrypted.fields["body"] = OMEMO_FALLBACK_BODY
+        return encrypted, []
+
+
 class _FakeOmemoFail:
     """Stand-in whose encrypt_message FAILS (no devices): returns (None, errors)."""
 
@@ -903,6 +938,188 @@ def test_outbound_room_first_chunk_threads_groupchat(adapter_factory):
     assert inst.client.make_calls == 2
     assert inst._last_sent_id[ROOM] == second.fields["id"]
     assert result.message_id == second.fields["id"]
+
+
+# ----------------------------------------------------------------------
+# Instance-local outbound target ids (TASK-22 follow-up)
+# ----------------------------------------------------------------------
+
+
+def test_outbound_text_target_ids_are_instance_local_and_monotonic(adapter_factory):
+    inst, _ = _make_sending_adapter(adapter_factory)
+    prefix = inst._outbound_target_prefix
+    assert prefix.startswith("hx-") and len(prefix) == len("hx-") + 16
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
+
+    first = _run(inst.send(DM_BARE, "one"))
+    second = _run(inst.send(DM_BARE, "two", reply_to="orig-123"))
+    assert first.success is True and second.success is True
+
+    first_id = inst.client.sent[0].fields["id"]
+    second_id = inst.client.sent[1].fields["id"]
+    assert first_id.startswith(prefix + "-")
+    assert second_id.startswith(prefix + "-")
+    assert first_id != second_id
+    assert int(first_id.rsplit("-", 1)[1]) + 1 == int(second_id.rsplit("-", 1)[1])
+    assert first.message_id == first_id
+    assert second.message_id == second_id
+    assert inst._resolve_outbound_target_state(DM_BARE, first_id) == (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+    assert inst._resolve_outbound_target_state(DM_BARE, second_id) == (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+
+
+def test_outbound_text_target_id_not_reused_after_tracking_eviction(adapter_factory):
+    """Evicting bounded per-chat tracking must not let a later send reuse its id."""
+    inst, _ = _make_sending_adapter(adapter_factory)
+    first = _run(inst.send(DM_BARE, "one"))
+    assert first.success is True
+    first_id = inst.client.sent[0].fields["id"]
+
+    inst._last_sent_id.pop(DM_BARE, None)
+    inst._retractable_ids.pop(DM_BARE, None)
+    for attr in (
+        "_outbound_plaintext_ids",
+        "_outbound_protected_ids",
+        "_outbound_ambiguous_ids",
+        "_outbound_independent_ids",
+        "_outbound_chain_root_of",
+    ):
+        getattr(inst, attr).pop(DM_BARE, None)
+
+    second = _run(inst.send(DM_BARE, "two"))
+    assert second.success is True
+    second_id = inst.client.sent[1].fields["id"]
+    assert second_id != first_id
+    assert second_id.startswith(inst._outbound_target_prefix + "-")
+    assert second.message_id == second_id
+    assert inst._resolve_outbound_target_state(DM_BARE, second_id) == (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+
+
+def test_outbound_omemo_library_preserved_expected_id(adapter_factory):
+    omemo = _FakeOmemo()
+    inst, _ = _make_sending_adapter(
+        adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
+    )
+    inst._omemo_chats.add(DM_BARE)
+    result = _run(inst.send(DM_BARE, "secret text"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    expected_id = omemo.encrypt_calls[0]["msg"].fields["id"]
+    sent = inst.client.sent[0]
+    assert sent.fields["id"] == expected_id
+    assert expected_id.startswith(inst._outbound_target_prefix + "-")
+    assert result.message_id == expected_id
+    assert inst._last_sent_id[DM_BARE] == expected_id
+    assert inst._resolve_outbound_target_state(DM_BARE, expected_id) == (
+        adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_outbound_omemo_library_missing_id_is_filled_with_expected(adapter_factory):
+    omemo = _FakeOmemoDropId()
+    inst, _ = _make_sending_adapter(
+        adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
+    )
+    inst._omemo_chats.add(DM_BARE)
+    result = _run(inst.send(DM_BARE, "secret text"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    expected_id = omemo.encrypt_calls[0]["msg"].fields["id"]
+    sent = inst.client.sent[0]
+    assert sent.fields["id"] == expected_id
+    assert expected_id.startswith(inst._outbound_target_prefix + "-")
+    assert result.message_id == expected_id
+    assert inst._last_sent_id[DM_BARE] == expected_id
+    assert inst._resolve_outbound_target_state(DM_BARE, expected_id) == (
+        adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_outbound_omemo_library_substituted_id_protects_both_and_reports_wire_id(
+    adapter_factory,
+):
+    omemo = _FakeOmemoSubstituteId()
+    inst, _ = _make_sending_adapter(
+        adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
+    )
+    inst._omemo_chats.add(DM_BARE)
+    result = _run(inst.send(DM_BARE, "secret text"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    expected_id = omemo.encrypt_calls[0]["msg"].fields["id"]
+    sent = inst.client.sent[0]
+    wire_id = sent.fields["id"]
+    assert wire_id == "substituted-wire-id"
+    assert wire_id != expected_id
+    assert result.message_id == wire_id
+    assert inst._last_sent_id[DM_BARE] == wire_id
+    assert inst._resolve_outbound_target_state(DM_BARE, wire_id) == (
+        adapter._REPLY_TARGET_PROTECTED
+    )
+    assert inst._resolve_outbound_target_state(DM_BARE, expected_id) == (
+        adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_clear_text_observed_collision_withholds_known_clear(adapter_factory, caplog):
+    inst, _ = _make_sending_adapter(adapter_factory)
+    expected_id = inst._next_outbound_target_id()
+    first = inst.client.make_message(mto=JID(DM_BARE), mtype="chat")
+    first["body"] = "one"
+    first["id"] = expected_id
+    assert inst._record_enqueued_id(
+        DM_BARE, first, expected_id=expected_id
+    ) == expected_id
+    assert inst._resolve_outbound_target_state(DM_BARE, expected_id) == (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+
+    duplicate = inst.client.make_message(mto=JID(DM_BARE), mtype="chat")
+    duplicate["body"] = "two"
+    duplicate["id"] = expected_id
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        wire_id = inst._record_enqueued_id(
+            DM_BARE, duplicate, expected_id=expected_id
+        )
+
+    assert wire_id == expected_id
+    assert inst._resolve_outbound_target_state(DM_BARE, wire_id) != (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+    assert any(
+        "outbound text target id authority mismatch" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_clear_text_wire_id_mismatch_withholds_known_clear(adapter_factory, caplog):
+    inst, _ = _make_sending_adapter(adapter_factory)
+    expected_id = inst._next_outbound_target_id()
+    msg = inst.client.make_message(mto=JID(DM_BARE), mtype="chat")
+    msg["body"] = "hello"
+    msg["id"] = "foreign-wire-id"
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        wire_id = inst._record_enqueued_id(
+            DM_BARE, msg, expected_id=expected_id
+        )
+
+    assert wire_id == "foreign-wire-id"
+    assert inst._last_sent_id[DM_BARE] == wire_id
+    assert inst._resolve_outbound_target_state(DM_BARE, wire_id) != (
+        adapter._REPLY_TARGET_PLAINTEXT
+    )
+    assert any(
+        "outbound text target id authority mismatch" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # ----------------------------------------------------------------------

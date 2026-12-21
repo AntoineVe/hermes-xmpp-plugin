@@ -278,18 +278,58 @@ def _make_event(inst, chat_id=DM_BARE, message_id="m1", chat_type="dm", user_id=
     )
 
 
-def _with_route(event, target_id, mtype, to, encrypted=False):
-    """Attach a captured XEP-0444 reaction route to an event (PR #1 B4) —
-    what _capture_reaction_route() sets in _on_message(). Since decision-19
-    (OpenCode PR #15 comment 1690) the route also carries ``encrypted``:
-    whether the target stanza carried an OMEMO payload, read by
-    _send_reaction()'s fail-closed gate."""
-    event._xmpp_reaction_route = {
+def _make_route(
+    inst,
+    target_id,
+    mtype,
+    to,
+    encrypted=False,
+    *,
+    provenance_key=None,
+    provenance_chat=None,
+    provenance_namespace=None,
+    register_clear=True,
+):
+    """Build a captured route and register legitimate plaintext provenance.
+
+    Synthesizes the same provenance fields _capture_reaction_route() sets
+    from the inbound stanza, recording ``known_plaintext`` for the exact
+    provenance key unless ``register_clear=False`` (unknown-refusal tests).
+    """
+    namespace = provenance_namespace or (
+        adapter._REPLY_TARGET_NS_ROOM_CANONICAL
+        if mtype == "groupchat"
+        else adapter._REPLY_TARGET_NS_DM
+    )
+    key = target_id if provenance_key is None else provenance_key
+    chat = str(JID(to).bare) if provenance_chat is None else provenance_chat
+    if register_clear and key:
+        inst._record_inbound_reply_target(
+            chat,
+            key,
+            adapter._REPLY_TARGET_PLAINTEXT,
+            namespace=namespace,
+        )
+    return {
         "target_id": target_id,
+        "provenance_key": key,
+        "provenance_chat": chat,
+        "provenance_namespace": namespace,
         "mtype": mtype,
         "to": to,
         "encrypted": encrypted,
     }
+
+
+def _with_route(inst, event, target_id, mtype, to, encrypted=False, **kwargs):
+    """Attach a captured XEP-0444 reaction route to an event (PR #1 B4) —
+    what _capture_reaction_route() sets in _on_message(). Since decision-19
+    (OpenCode PR #15 comment 1690) the route also carries ``encrypted``, and
+    since OpenCode PR #15 comments 1702/1703 it carries the exact provenance
+    key/chat/namespace required by _send_reaction()'s positive-clearance gate."""
+    event._xmpp_reaction_route = _make_route(
+        inst, target_id, mtype, to, encrypted, **kwargs
+    )
     return event
 
 
@@ -306,6 +346,9 @@ def adapter_factory(monkeypatch):
         merged.update(secrets or {})
         monkeypatch.setattr(adapter, "_get_scoped_secret", _secret_lut(merged))
         inst = adapter.XMPPAdapter(FakeConfig())
+        # Mark session ready by default for reaction emission tests.
+        inst._running = True
+        inst._session_started_event.set()
         # Authorization is not what these tests pin: allow every sender.
         monkeypatch.setattr(inst, "_sender_authorized", lambda bare: True)
         created.append(inst)
@@ -369,8 +412,8 @@ def test_send_reaction_builds_chat_vs_groupchat(adapter_factory):
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
 
-    dm_route = {"target_id": "m1", "mtype": "chat", "to": DM_BARE}
-    room_route = {"target_id": "sid-room-1", "mtype": "groupchat", "to": ROOM}
+    dm_route = _make_route(inst, "m1", "chat", DM_BARE, encrypted=False)
+    room_route = _make_route(inst, "sid-room-1", "groupchat", ROOM, encrypted=False)
     assert _run(inst._send_reaction(dm_route, ["👀"])) is True
     assert _run(inst._send_reaction(room_route, ["✅"])) is True
 
@@ -393,13 +436,13 @@ def test_send_reaction_missing_plugin_degrades_gracefully(adapter_factory):
     reaction must no-op without raising and report False."""
     inst = adapter_factory()
     inst.client = _FakeClient()  # no xep_0444 plugin
-    route = {"target_id": "m1", "mtype": "chat", "to": DM_BARE}
+    route = _make_route(inst, "m1", "chat", DM_BARE)
 
     assert _run(inst._send_reaction(route, ["👀"])) is False
     assert inst.client.sent == []
 
 
-def test_send_reaction_without_route_fails_closed(adapter_factory):
+def test_send_reaction_without_route_fails_closed(adapter_factory, caplog):
     """B4: with no captured route — or a route without a target_id (room
     message with no room-assigned stanza-id, XEP-0444 §4.2) —
     _send_reaction emits NOTHING. There is deliberately no bare-JID
@@ -410,10 +453,18 @@ def test_send_reaction_without_route_fails_closed(adapter_factory):
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
     inst._muc_rooms.add(ROOM)
 
-    assert _run(inst._send_reaction(None, ["👀"])) is False
-    assert _run(inst._send_reaction({"target_id": None, "mtype": "groupchat", "to": ROOM}, ["👀"])) is False
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst._send_reaction(None, ["👀"])) is False
+        assert _run(inst._send_reaction({"target_id": None, "mtype": "groupchat", "to": ROOM}, ["👀"])) is False
     assert inst.client.sent == []
     assert xep0444.calls == []
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "decision-19" in r.getMessage()
+    ]
+    assert len(warnings) == 2, "each missing reaction target must emit a fixed warning"
+    assert all(ROOM not in msg for msg in warnings)
 
 
 # ----------------------------------------------------------------------
@@ -435,7 +486,7 @@ def test_send_reaction_omemo_target_refused_fail_closed(adapter_factory, caplog)
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
 
     # (1) route flagged encrypted: the target stanza carries an OMEMO payload
-    omemo_route = {"target_id": "m1", "mtype": "chat", "to": DM_BARE, "encrypted": True}
+    omemo_route = _make_route(inst, "m1", "chat", DM_BARE, encrypted=True)
     with caplog.at_level(logging.WARNING, logger="adapter"):
         assert _run(inst._send_reaction(omemo_route, ["👀"])) is False
     assert inst.client.sent == [], "no stanza may be emitted on an OMEMO target"
@@ -446,7 +497,7 @@ def test_send_reaction_omemo_target_refused_fail_closed(adapter_factory, caplog)
 
     # (2) OMEMO-active DM (chat in _omemo_chats) even with a plaintext route
     inst._omemo_chats.add(DM_BARE)
-    plain_route = {"target_id": "m2", "mtype": "chat", "to": DM_BARE, "encrypted": False}
+    plain_route = _make_route(inst, "m2", "chat", DM_BARE, encrypted=False)
     assert _run(inst._send_reaction(plain_route, ["👀"])) is False
     assert inst.client.sent == []
     assert xep0444.calls == []
@@ -462,12 +513,92 @@ def test_send_reaction_plaintext_targets_unaffected(adapter_factory):
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
     inst._muc_rooms.add(ROOM)
 
-    dm_route = {"target_id": "m1", "mtype": "chat", "to": DM_BARE, "encrypted": False}
-    room_route = {"target_id": "sid-1", "mtype": "groupchat", "to": ROOM, "encrypted": False}
+    dm_route = _make_route(inst, "m1", "chat", DM_BARE, encrypted=False)
+    room_route = _make_route(inst, "sid-1", "groupchat", ROOM, encrypted=False)
     assert _run(inst._send_reaction(dm_route, ["👀"])) is True
     assert _run(inst._send_reaction(room_route, ["✅"])) is True
     assert len(inst.client.sent) == 2
     assert [(c[1], c[2]) for c in xep0444.calls] == [("m1", ["👀"]), ("sid-1", ["✅"])]
+
+
+def test_send_reaction_unknown_provenance_refused_not_clear(adapter_factory, caplog):
+    """OpenCode PR #15 comments 1702/1703: ``encrypted=False`` alone is not
+    clearance. A route whose exact provenance key has no positive
+    known_plaintext record (here deliberately unregistered, and also a
+    legacy route missing provenance fields) is refused fail-closed with a
+    fixed warning, no stanza, and no state change."""
+    inst = adapter_factory()
+    xep0444 = _FakeXep0444()
+    inst.client = _FakeClient(plugins={"xep_0444": xep0444})
+
+    unknown_route = _make_route(
+        inst, "m-unknown", "chat", DM_BARE, encrypted=False, register_clear=False
+    )
+    legacy_route = {
+        "target_id": "m-legacy",
+        "mtype": "chat",
+        "to": DM_BARE,
+        "encrypted": False,
+    }
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst._send_reaction(unknown_route, ["👀"])) is False
+        assert _run(inst._send_reaction(legacy_route, ["👀"])) is False
+
+    assert inst.client.sent == []
+    assert xep0444.calls == []
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "decision-19" in r.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert all("m-unknown" not in msg and "m-legacy" not in msg for msg in warnings)
+
+
+def test_send_reaction_refuses_conflicting_protection_on_alternate_representation(
+    adapter_factory, caplog
+):
+    """OpenCode PR #15 comments 1702/1703: the raw wire target id and its
+    ``origin:<id>`` form name the same direct-message wire id. Known-clear
+    provenance on one form must not override retained protection on the
+    other; the refusal emits nothing (dummy ids only)."""
+    inst = adapter_factory()
+    xep0444 = _FakeXep0444()
+    inst.client = _FakeClient(plugins={"xep_0444": xep0444})
+
+    # Wire target in prefixed form; raw form is protected.
+    prefixed_route = _make_route(
+        inst, "origin:dummy-wire-a", "chat", DM_BARE, encrypted=False
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE,
+        "dummy-wire-a",
+        adapter._REPLY_TARGET_PROTECTED,
+        namespace=adapter._REPLY_TARGET_NS_DM,
+    )
+
+    # Wire target in raw form; prefixed origin form is protected.
+    raw_route = _make_route(
+        inst,
+        "dummy-wire-b",
+        "chat",
+        DM_BARE,
+        encrypted=False,
+        provenance_key="dummy-wire-b",
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE,
+        "origin:dummy-wire-b",
+        adapter._REPLY_TARGET_PROTECTED,
+        namespace=adapter._REPLY_TARGET_NS_DM,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst._send_reaction(prefixed_route, ["👀"])) is False
+        assert _run(inst._send_reaction(raw_route, ["👀"])) is False
+
+    assert inst.client.sent == []
+    assert xep0444.calls == []
 
 
 def test_processing_start_omemo_target_no_ack_no_state_change(adapter_factory):
@@ -479,6 +610,7 @@ def test_processing_start_omemo_target_no_ack_no_state_change(adapter_factory):
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
     event = _with_route(
+        inst,
         _make_event(inst, chat_id=DM_BARE, message_id="m1"),
         "m1", "chat", DM_BARE, encrypted=True,
     )
@@ -527,7 +659,7 @@ def test_processing_start_sends_ack_and_records_pending(adapter_factory):
     inst = adapter_factory()
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
-    event = _with_route(_make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
 
     _run(inst.on_processing_start(event))
 
@@ -582,7 +714,7 @@ def test_processing_complete_success_retracts_ack_and_sends_ok(adapter_factory):
     inst = adapter_factory()
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
-    event = _with_route(_make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
     _run(inst.on_processing_start(event))
     assert event._xmpp_pending_ack == "👀"
 
@@ -602,7 +734,7 @@ def test_processing_complete_failure_sends_fail(adapter_factory):
     inst = adapter_factory()
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
-    event = _with_route(_make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
     _run(inst.on_processing_start(event))
 
     _run(inst.on_processing_complete(event, ProcessingOutcome.FAILURE))
@@ -620,7 +752,7 @@ def test_processing_complete_cancelled_leaves_unreacted(adapter_factory):
     inst = adapter_factory()
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
-    event = _with_route(_make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
     _run(inst.on_processing_start(event))
 
     _run(inst.on_processing_complete(event, ProcessingOutcome.CANCELLED))
@@ -629,13 +761,35 @@ def test_processing_complete_cancelled_leaves_unreacted(adapter_factory):
     assert event._xmpp_pending_ack is None
 
 
+def test_processing_complete_keeps_pending_ack_when_removal_fails(adapter_factory, monkeypatch):
+    """Pending ack stays set if retracting the ack returns False (refused or failed)."""
+    inst = adapter_factory()
+    xep0444 = _FakeXep0444()
+    inst.client = _FakeClient(plugins={"xep_0444": xep0444})
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event._xmpp_pending_ack = "👀"
+
+    calls = []
+
+    async def _stub_send_reaction(route, emojis):
+        calls.append((route, list(emojis)))
+        return False if emojis == [] else True
+
+    monkeypatch.setattr(inst, "_send_reaction", _stub_send_reaction)
+
+    _run(inst.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+
+    assert [emojis for _, emojis in calls] == [[]]
+    assert event._xmpp_pending_ack == "👀"
+
+
 def test_reactions_disabled_via_env(adapter_factory):
     """XMPP_REACTIONS=false disables the whole lifecycle: neither hook
     sends anything, even with a captured route on the event."""
     inst = adapter_factory(secrets={"XMPP_REACTIONS": "false"})
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
-    event = _with_route(_make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
+    event = _with_route(inst, _make_event(inst, chat_id=DM_BARE, message_id="m1"), "m1", "chat", DM_BARE)
 
     _run(inst.on_processing_start(event))
     _run(inst.on_processing_complete(event, ProcessingOutcome.SUCCESS))
@@ -652,6 +806,7 @@ def test_room_ack_uses_groupchat(adapter_factory):
     xep0444 = _FakeXep0444()
     inst.client = _FakeClient(plugins={"xep_0444": xep0444})
     event = _with_route(
+        inst,
         _make_event(inst, chat_id=ROOM, message_id="g1", chat_type="group", user_id="alice"),
         "sid-room-1",
         "groupchat",
@@ -1009,6 +1164,9 @@ def test_room_message_with_only_stanza_id_gets_reaction_route(adapter_factory, m
     assert event.message_id is None  # no id attr, no origin-id
     assert event._xmpp_reaction_route == {
         "target_id": "sid-room-9",
+        "provenance_key": "sid-room-9",
+        "provenance_chat": ROOM,
+        "provenance_namespace": adapter._REPLY_TARGET_NS_ROOM_CANONICAL,
         "mtype": "groupchat",
         "to": ROOM,
         "encrypted": False,  # decision-19 route flag: plaintext stanza
