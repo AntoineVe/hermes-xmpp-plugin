@@ -4,10 +4,10 @@ title: 'port(xep-0461): threaded replies'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T16:01:16Z'
+updated_date: '2026-12-21T16:57:25Z'
 field_updated_at:
   status: '2026-12-21T10:15:46.473Z'
-  content: '2026-12-21T16:01:16.536Z'
+  content: '2026-12-21T16:57:25.004Z'
 labels:
   - reconciliation
   - pr-draft
@@ -42,7 +42,7 @@ Implementation Notes — PR body draft (AC#3). Merge remains gated on explicit a
 
 STATUS RECORD (review r3 refresh): PR #15 OPEN on Gitea — https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/15 (branch port/xep-0461-threads). At review iteration 3, local_head == remote_head == 5225cd5 (pushed by the orchestrator; confirmed via git ls-remote gitea refs/heads/port/xep-0461-threads). Each pushed commit is commented on the PR (bcf890f, 771e479, 8cf66fc, f055745, 5225cd5). NO MERGE — owner instruction: deliver without merging into main.
 
-RULING RECORD (orchestrator follow-up on the TASK-22 report): inbound reply_to_text semantics changed from strip_fallback_content() (fastfinge@7e627d9 upstream slip: returns the body with the quote removed, i.e. the reply's own new text) to get_fallback_body() — the QUOTED text of the replied-to message (XEP-0428 fallback body), None when the sender sent no XEP-0428 fallback (no raw-body fallback). Per the hermes contract (gateway/platforms/event.py: reply_to_text = text of the replied-to message) and run_inbound.py (renders a Replying-to pointer). Implemented in commit 8cf66fc; not ported bug-for-bug per decision-2 (we adapt).
+RULING RECORD (orchestrator follow-up on the TASK-22 report): inbound reply_to_text semantics changed from strip_fallback_content() (fastfinge@7e627d9 upstream slip: returns the body with the quote removed, i.e. the reply's own new text) to the validated body[start:end] shared fallback span — the QUOTED text of the replied-to message (XEP-0428 fallback body), None when the sender sent no XEP-0428 fallback (no raw-body fallback). Per the hermes contract (gateway/platforms/event.py: reply_to_text = text of the replied-to message) and run_inbound.py (renders a Replying-to pointer). Implemented in commit 8cf66fc; not ported bug-for-bug per decision-2 (we adapt).
 
 REVIEW R1 RECORD (reviewer-t22-r1, 0 blocking / 10 non-blocking, verifier VERIFIED): all 10 findings fixed in commit f055745 — provenance cites (aesgcm guard = fastfinge@f5f25fc, verified via git log -G; upstream eef531c test characterization corrected), README precision (raw untrimmed fallback region; plugin-unavailable inbound degradation; decision-6/17 misattribution removed), room coverage (outbound groupchat + inbound groupchat tests), dedupe (_make_reply_stanza helper, dead hasattr guard dropped), fake make_reply delegation, and the known-duplication note.
 
@@ -68,10 +68,14 @@ Source: port/xep-0461-threads (PR #15)
 Body: identical to the live PR #15 body (rewritten in clear synthetic French at e963fd1 per the style rule on main 131c501; see that PR for the current text).
 
 ## Status
-PR #15 OPEN on Gitea: https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/15 (branch port/xep-0461-threads). Current local head d1975cd (3 commits unpushed at write time: 421065c, 32bee36, d1975cd; pushed head e963fd1). OpenCode comment 1686 (2026-12-21T14:23:45) treated — two remaining blocking points fixed in 421065c (OMEMO quote only from TRUSTED device; aesgcm keys redacted from model-facing text incl. download failure) and 32bee36 (r8 findings: log redaction, pinned contract, case-insensitive redaction). Suite 212 passed (35 tests in tests/test_xep_0461_threads.py), ruff clean. Reviews r8 (0 blocking / 3 non-blocking doc) and r9 (0 blocking / 5 non-blocking doc) with all findings fixed in this pass; verifier VERIFIED at 32bee36. Review r10 = APPROVED, 0 blocking / 0 non-blocking on the PR diff at head d1975cd; verifier VERIFIED at d1975cd (212 passed, ruff clean). decision-18 (reply_anchor_override + decrypted-only quote context) status per CLI: accepted. NO MERGE — owner instruction: deliver without merging into main; merge remains the owner's call.
+PR #15 OPEN on Gitea: https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/15 (branch port/xep-0461-threads). Current head dc5261f (polish on top of 634c285, which implemented OpenCode PR #15 comments 1701/1702/1703: W1 validated shared fallback span body[start:end] for quote extraction with overlap guard, omit-on-doubt; W2 target/chain-scoped OMEMO protection for edits (XEP-0308) and retractions (XEP-0424) incl. after corrections; W3 thread-break instead of a cleartext <reply/> to an OMEMO-received message). Suite 241 tests passed, ruff clean; reviewer r14 APPROVED 0 blocking; verifier r14 VERIFIED. NO MERGE — owner instruction: deliver without merging into main; merge remains the owner's call.
 --- END PR DRAFT ---
 
 REVIEW R11/R12 RECORD (OpenCode comment 1690 on PR #15; corrections on branch port/xep-0461-threads): commit 062d697 implements OpenCode 1690 F1+F2 — OMEMO-payload stanzas never yield a quote because the slixmpp_omemo decrypt_message copy(stanza) keeps the wire <reply/>+<fallback/> unauthenticated, so the TrustLevel.TRUSTED quote gate is withdrawn (reply_to_text is never populated for OMEMO-payload stanzas); aesgcm URLs masked whole-token incl. IPv6 hosts, with a quote-overlap guard. Commits 7a17bfc + the r12 fix commit implement decision-19 fail-closed target-scoped reactions/retractions (XEP-0444/XEP-0424 on an OMEMO-protected target refused: no plaintext stanza, explicit warning, no silent change, reception unaffected; XEP-0308 editions remain OMEMO-encrypted or refused). Reviewer r11 verdict: 1 blocking, fixed in r12. Verifier VERIFIED 223 passed, ruff clean.
+
+REVIEW R13 RECORD (OpenCode PR #15 comments 1701/1702/1703, implemented in commit 634c285): W1 — validated shared fallback span body[start:end] for quote extraction with overlap guard, omit-on-doubt; W2 — target/chain-scoped OMEMO protection for edits (XEP-0308) and retractions (XEP-0424), including after corrections; W3 — thread-break instead of a cleartext <reply/> to an OMEMO-received message. Suite: 239 tests passed, ruff clean. Reviewer APPROVED 0 blocking; verifier VERIFIED. NO MERGE — owner instruction: deliver without merging into main.
+
+REVIEW R13-POLISH / R14 RECORD (polish commit dc5261f on top of 634c285: single _THREAD_BROKEN_OMEMO_WARNING constant, single hoisted source_body read, 2 new tests, README scoping): reviewer r14 APPROVED 0 blocking / 4 non-blocking doc-only; verifier r14 VERIFIED — 241 tests passed, ruff clean. NO MERGE — owner instruction.
 <!-- SECTION:NOTES:END -->
 
 ## Comments

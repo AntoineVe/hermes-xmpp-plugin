@@ -1,4 +1,5 @@
 ---
+updated_date: '2026-12-21T16:53:24Z'
 id: decision-20
 title: >-
   Addendum (OpenCode PR #15 comment 1690 amendment): TrustLevel.TRUSTED quote
@@ -16,13 +17,13 @@ OpenCode review comment 1690 on Gitea PR #15 (TASK-22, branch port/xep-0461-thre
 ## Decision
 
 <!-- SECTION:DECISION:BEGIN -->
-1. The TrustLevel.TRUSTED quote gate of decision-18 is withdrawn as insufficient: reply_to_text is never populated for OMEMO-payload stanzas (implemented in commit 062d697). 2. The clause of decision-18 reusing the _extract_url regex for aesgcm redaction is replaced by the dedicated full-token redaction pattern aesgcm://\S+ , masking whole tokens incl. IPv6 hosts, with a quote-overlap guard. 3. Per decision-19, retraction refusal is target-scoped (per sent-id protection), not only chat-scoped. References: decision-18, decision-19, PR #15 comment 1690.
+1. The TrustLevel.TRUSTED quote gate of decision-18 is withdrawn as insufficient: reply_to_text is never populated for OMEMO-payload stanzas (implemented in commit 062d697). 2. The clause of decision-18 reusing the _extract_url regex for aesgcm redaction is replaced by the dedicated full-token redaction pattern aesgcm://\S+ , masking whole tokens incl. IPv6 hosts, with a quote-overlap guard. 3. Per decision-19, retraction refusal is target-scoped (per sent-id protection), not only chat-scoped. 4. Owner clarification (PR #15 comment 1702): "notification côté client" means a WARNING/INFO log entry in the XMPP client software logs, never an XMPP message sent to the sender or recipient. Genuine cleartext remains allowed (decision-1/decision-7); content or actions tied to an OMEMO message are never retransmitted in cleartext — prefer breaking the thread over mixing. 5. W1 (comment 1701): quote extraction uses the validated shared fallback span body[start:end] with an overlap guard, omit-on-doubt. 6. W2 (comment 1703): OMEMO protection is target/chain-scoped for edits (XEP-0308) and retractions (XEP-0424), including after corrections. 7. W3 (comment 1703): use a thread-break instead of a cleartext <reply/> to an OMEMO-received message. References: decision-18, decision-19, decision-1, decision-7, PR #15 comments 1690/1701/1702/1703.
 <!-- SECTION:DECISION:END -->
 
 ## Consequences
 
 <!-- SECTION:CONSEQUENCES:BEGIN -->
-Quotes can no longer leak from unauthenticated wire citation metadata carried on OMEMO-payload stanzas; aesgcm keys are masked whole-token regardless of host form; reactions and retractions on OMEMO-protected targets fail closed per decision-19. Accepted decision-18/decision-19 files are untouched.
+Quotes can no longer leak from unauthenticated wire citation metadata carried on OMEMO-payload stanzas; aesgcm keys are masked whole-token regardless of host form; reactions and retractions on OMEMO-protected targets fail closed per decision-19. The client-side notification is a log entry only — no XMPP message is ever sent to sender or recipient for an OMEMO-protection refusal, and cleartext content genuinely sent in cleartext remains allowed while anything tied to an OMEMO message is never retransmitted in cleartext (thread-break preferred over mixing). W1/W2/W3 are implemented in commit 634c285 (239 tests passed, ruff clean, reviewer APPROVED 0 blocking, verifier VERIFIED). Accepted decision-18/decision-19 files are untouched.
 <!-- SECTION:CONSEQUENCES:END -->
 
 ## Alternatives
