@@ -736,6 +736,9 @@ def test_outbound_first_chunk_threads_later_chunks_plain(adapter_factory):
     to = the resolved recipient, reply id = reply_to, mto/mbody/mtype passed
     through), later chunks stay plain make_message stanzas."""
     inst, threads = _make_sending_adapter(adapter_factory)
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
     chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
     chunk2 = "y" * 500
     result = _run(inst.send(DM_BARE, chunk1 + chunk2, reply_to="orig-123"))
@@ -784,6 +787,9 @@ def test_outbound_plugin_unavailable_sends_plain(adapter_factory, caplog):
     """Plugin unavailable -> plain send with a debug log (documented
     degradation; connect() already warned at registration time)."""
     inst, threads = _make_sending_adapter(adapter_factory, with_threads=False)
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
     with caplog.at_level(logging.DEBUG, logger="adapter"):
         result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
     assert result.success is True
@@ -805,6 +811,9 @@ def test_outbound_forced_omemo_dm_sent_unthreaded(adapter_factory, caplog):
         adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
     )
     inst._omemo_chats.add(DM_BARE)  # forced-OMEMO DM
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
     with caplog.at_level(logging.DEBUG, logger="adapter"):
         result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
     assert result.success is True, f"send failed: {result.error}"
@@ -834,7 +843,11 @@ def test_outbound_omemo_attempt_failed_fallback_threads(adapter_factory):
         adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
     )
     # NOT in _omemo_chats: non-forced DM, encryption failure falls back to
-    # plaintext (decision-1 fail-closed applies to forced chats only).
+    # plaintext (decision-1 fail-closed applies to forced chats only) when the
+    # reply target is explicitly known_plaintext.
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
     result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
     assert result.success is True, f"send failed: {result.error}"
 
@@ -856,6 +869,12 @@ def test_outbound_room_first_chunk_threads_groupchat(adapter_factory):
     (mtype="groupchat", addressed to the room bare JID), later chunks plain."""
     inst, threads = _make_sending_adapter(adapter_factory)
     inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
+    inst._record_inbound_reply_target(
+        ROOM,
+        "room-msg-1",
+        adapter._REPLY_TARGET_PLAINTEXT,
+        namespace=adapter._REPLY_TARGET_NS_ROOM_CANONICAL,
+    )
     chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
     chunk2 = "y" * 100
     result = _run(inst.send(ROOM, chunk1 + chunk2, reply_to="room-msg-1"))
@@ -897,6 +916,12 @@ def test_enqueued_id_recorded_only_after_successful_send(adapter_factory):
     A reply stanza whose send() raises is built but never recorded — the
     previous valid last-sent id is preserved."""
     inst, threads = _make_sending_adapter(adapter_factory)
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-123", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE, "orig-456", adapter._REPLY_TARGET_PLAINTEXT
+    )
 
     ok = _run(inst.send(DM_BARE, "first"))
     assert ok.success is True
@@ -1003,6 +1028,12 @@ def test_outbound_room_reply_to_stanza_id_threads_first_chunk(adapter_factory):
     later chunks are plain follow-ups with no reply element."""
     inst, threads = _make_sending_adapter(adapter_factory)
     inst._muc_rooms = {ROOM}
+    inst._record_inbound_reply_target(
+        ROOM,
+        "S1",
+        adapter._REPLY_TARGET_PLAINTEXT,
+        namespace=adapter._REPLY_TARGET_NS_ROOM_CANONICAL,
+    )
     chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
     chunk2 = "y" * 100
     result = _run(inst.send(ROOM, chunk1 + chunk2, reply_to="S1"))
@@ -1691,50 +1722,52 @@ def test_outbound_reply_to_inbound_omemo_message_sent_unthreaded(
     adapter_factory, monkeypatch, caplog
 ):
     """W3 (comments 1702/1703): an inbound OMEMO-payload message (id X) is
-    recorded in _omemo_inbound_ids; an outbound reply with reply_to=X on a
-    PLAINTEXT chat (OMEMO disabled, chat not in _omemo_chats) must NOT
-    thread — chunk 1 goes out as an ordinary unthreaded message, make_reply
-    is never called, and a WARNING is logged ("thread broken")."""
+    classified as known_protected; an outbound reply with reply_to=X when
+    OMEMO is disabled/unavailable must emit ZERO chunks (no plaintext body,
+    no cleartext <reply/>, no network notice) and log a clear WARNING."""
     inst = adapter_factory()  # OMEMO disabled: no decryption, plaintext chat
     threads = _make_send_capable(inst)
     wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="omemo-in-1")
     events = _feed(inst, monkeypatch, wire)
     assert len(events) == 1
-    assert "omemo-in-1" in inst._omemo_inbound_ids.get(DM_BARE, ())
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "omemo-in-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
     assert DM_BARE not in inst._omemo_chats, "the chat stays plaintext"
 
     with caplog.at_level(logging.WARNING, logger="adapter"):
         result = _run(inst.send(DM_BARE, "answer", reply_to="omemo-in-1"))
 
-    assert result.success is True, f"send failed: {result.error}"
-    assert threads.calls == [], "no make_reply call: the thread is broken"
-    assert len(inst.client.sent) == 1
-    sent = inst.client.sent[0]
-    assert "reply" not in sent.fields, "no cleartext <reply/> to an OMEMO message"
-    assert sent.fields.get("body") == "answer"
-    assert any("thread broken" in r.getMessage() for r in caplog.records), (
-        "the thread break must be logged as a WARNING"
-    )
+    assert result.success is False
+    assert threads.calls == [], "no make_reply call: send refused"
+    assert inst.client.sent == [], "zero chunks emitted when encryption unavailable"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "reply send refused" in warnings[0]
+    assert "known_protected" in warnings[0]
 
 
 def test_outbound_reply_to_plaintext_inbound_message_threads_normally(
     adapter_factory, monkeypatch
 ):
     """W3 positive counterpart: a reply to a genuinely PLAINTEXT inbound
-    message (id Y, not recorded in _omemo_inbound_ids) threads normally —
-    the break must not over-block genuine cleartext threads (decision-1 /
-    decision-7)."""
+    message (id Y, classified known_plaintext) threads normally — the gate
+    must not over-block genuine cleartext threads (decision-1 / decision-7)."""
     inst = adapter_factory()
     threads = _make_send_capable(inst)
     plain = _make_inbound("<body>plain question</body>", stanza_id="plain-in-1")
     events = _feed(inst, monkeypatch, plain)
     assert len(events) == 1
-    assert "plain-in-1" not in inst._omemo_inbound_ids.get(DM_BARE, ())
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "plain-in-1")
+        == adapter._REPLY_TARGET_PLAINTEXT
+    )
 
     result = _run(inst.send(DM_BARE, "answer", reply_to="plain-in-1"))
 
     assert result.success is True, f"send failed: {result.error}"
-    assert len(threads.calls) == 1, "a plaintext target threads normally"
+    assert len(threads.calls) == 1, "a known_plaintext target threads normally"
     assert threads.calls[0]["reply_id"] == "plain-in-1"
     sent = inst.client.sent[0]
     assert sent.fields["reply"]["id"] == "plain-in-1"
@@ -1745,10 +1778,10 @@ def test_outbound_room_reply_to_inbound_omemo_stanza_id_unthreaded(
     adapter_factory, monkeypatch, caplog
 ):
     """W3 groupchat anchor case: an inbound OMEMO-payload room message
-    records BOTH the event message id and the room-assigned XEP-0359
-    stanza-id (the anchor a reply actually uses); an outbound room reply
-    with reply_to = that stanza-id on the plaintext room path goes out
-    UNTHREADED (no <reply/> element) with a WARNING logged."""
+    classifies BOTH the event message id and the room-assigned XEP-0359
+    stanza-id as known_protected; an outbound room reply with reply_to = that
+    stanza-id when encryption is unavailable produces zero sent chunks and a
+    clear WARNING log."""
     inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
     inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
     threads = _make_send_capable(inst)
@@ -1763,45 +1796,48 @@ def test_outbound_room_reply_to_inbound_omemo_stanza_id_unthreaded(
     assert len(events) == 1
     ev = events[0]
     assert ev.reply_anchor_override == "room-sid-9"
-    window = inst._omemo_inbound_ids.get(ROOM, ())
-    assert "g-omemo-1" in window, "the event message id is recorded"
-    assert "room-sid-9" in window, "the room-assigned stanza-id anchor is recorded"
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "g-omemo-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "room-sid-9")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
 
     with caplog.at_level(logging.WARNING, logger="adapter"):
         result = _run(inst.send(ROOM, "room answer", reply_to="room-sid-9"))
 
-    assert result.success is True, f"send failed: {result.error}"
-    assert threads.calls == [], "no make_reply call: the thread is broken"
-    assert len(inst.client.sent) == 1
-    sent = inst.client.sent[0]
-    assert sent.mtype == "groupchat"
-    assert "reply" not in sent.fields, "no cleartext <reply/> to an OMEMO message"
-    assert sent.fields.get("body") == "room answer"
-    assert any("thread broken" in r.getMessage() for r in caplog.records)
+    assert result.success is False
+    assert threads.calls == [], "no make_reply call: send refused"
+    assert inst.client.sent == [], "zero chunks emitted when encryption unavailable"
+    assert any(
+        "reply send refused" in r.getMessage() and "known_protected" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # ----------------------------------------------------------------------
-# Review r13 follow-ups (non-blocking): the W3 thread break also applies on
-# the failed-OMEMO-attempt plaintext FALLBACK emission, and the
-# _omemo_inbound_ids per-chat window stays bounded like _retractable_ids.
+# Defensive reply-target policy: encrypted send, unknown/evicted target,
+# non-downgrade, decrypt failure classification, and revalidation.
 # ----------------------------------------------------------------------
 
 
 def test_outbound_omemo_attempt_failed_fallback_to_omemo_target_unthreaded(
     adapter_factory, monkeypatch, caplog
 ):
-    """W3 (comments 1702/1703) x plaintext-fallback counterpart (review r13):
-    on a non-forced chat whose opportunistic OMEMO attempt FAILS, chunk 1
-    falls back to the plaintext emission — and when reply_to hits a recorded
-    OMEMO inbound id the break applies AT THAT FALLBACK EMISSION too: the
-    chunk goes out unthreaded (no <reply/> element, make_reply never called)
-    with the "thread broken" WARNING logged."""
+    """On a non-forced chat whose opportunistic OMEMO attempt FAILS for a
+    known_protected reply target, NO plaintext fallback is emitted: zero
+    chunks sent, make_reply never called, and a WARNING is logged."""
     inst = adapter_factory()  # OMEMO disabled at construction: inbound feed
     threads = _make_send_capable(inst)
     wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="omemo-in-fb1")
     events = _feed(inst, monkeypatch, wire)
     assert len(events) == 1
-    assert "omemo-in-fb1" in inst._omemo_inbound_ids.get(DM_BARE, ())
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "omemo-in-fb1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
     assert DM_BARE not in inst._omemo_chats, "the chat stays non-forced"
 
     # Enable a FAILING opportunistic OMEMO attempt on this non-forced chat.
@@ -1812,37 +1848,611 @@ def test_outbound_omemo_attempt_failed_fallback_to_omemo_target_unthreaded(
     with caplog.at_level(logging.WARNING, logger="adapter"):
         result = _run(inst.send(DM_BARE, "answer", reply_to="omemo-in-fb1"))
 
-    assert result.success is True, f"send failed: {result.error}"
+    assert result.success is False
     assert len(omemo.encrypt_calls) == 1, "the OMEMO attempt was made and failed"
-    assert threads.calls == [], "no make_reply call: the thread is broken"
-    assert len(inst.client.sent) == 1
-    sent = inst.client.sent[0]
-    assert "reply" not in sent.fields, (
-        "no cleartext <reply/> on the plaintext fallback emission"
-    )
-    assert sent.fields.get("body") == "answer"
-    assert any("thread broken" in r.getMessage() for r in caplog.records), (
-        "the thread break must be logged as a WARNING on the fallback path"
+    assert threads.calls == [], "no make_reply call: send refused"
+    assert inst.client.sent == [], "no plaintext fallback for protected target"
+    assert any(
+        "reply send refused" in r.getMessage() and "known_protected" in r.getMessage()
+        for r in caplog.records
     )
 
 
-def test_omemo_inbound_ids_window_bounded_oldest_evicted(adapter_factory):
-    """Review r13: ``_omemo_inbound_ids`` is bounded per chat to the last
-    ``_RETRACTABLE_IDS_CAP`` ids (deque maxlen trims the oldest on insert),
-    mirroring tests/test_retraction.py's
-    test_retractable_ids_window_bounded_oldest_evicted — after CAP+1
-    recorded ids the OLDEST has fallen out of the window while the NEWEST
-    is still tracked."""
+def test_omemo_inbound_ids_window_bounded_oldest_evicted(
+    adapter_factory, monkeypatch
+):
+    """``_protected_reply_targets`` is bounded per chat to
+    ``_PROTECTED_REPLY_TARGETS_CAP`` entries (FIFO eviction on overflow):
+    after CAP+1 recorded ids the oldest becomes ``unknown``, saturation is
+    latched for that chat, and the newest stays ``known_protected``."""
+    monkeypatch.setattr(adapter, "_PROTECTED_REPLY_TARGETS_CAP", 4)
     inst = adapter_factory()
-    cap = adapter._RETRACTABLE_IDS_CAP
+    cap = adapter._PROTECTED_REPLY_TARGETS_CAP
 
     for i in range(cap + 1):
-        inst._record_omemo_inbound_id(DM_BARE, f"omemo-in-{i}")
+        inst._record_inbound_reply_target(
+            DM_BARE, f"omemo-in-{i}", adapter._REPLY_TARGET_PROTECTED
+        )
 
-    window = inst._omemo_inbound_ids[DM_BARE]
-    assert len(window) == cap, "the per-chat window must be capped"
-    assert "omemo-in-0" not in window, "the oldest id must have been evicted"
-    assert f"omemo-in-{cap}" in window, "the newest id must still be tracked"
+    bucket = inst._protected_reply_targets[DM_BARE]
+    assert len(bucket) == cap, "the per-chat protected window must be capped"
+    assert DM_BARE in inst._reply_targets_saturated
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "omemo-in-0")
+        == adapter._REPLY_TARGET_UNKNOWN
+    ), "the oldest id must have been evicted to unknown"
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, f"omemo-in-{cap}")
+        == adapter._REPLY_TARGET_PROTECTED
+    ), "the newest id must remain protected"
+
+
+def test_outbound_reply_to_protected_target_encrypts_without_reply_link(
+    adapter_factory, monkeypatch, caplog
+):
+    """When body encryption succeeds for a known_protected target, the
+    encrypted body is emitted with NO <reply/> element and a thread-break
+    WARNING is logged."""
+    inst = adapter_factory()
+    threads = _make_send_capable(inst)
+    wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="omemo-enc-1")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+
+    omemo = _FakeOmemo()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    inst.omemo_enabled = True
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "synthetic answer", reply_to="omemo-enc-1"))
+
+    assert result.success is True, f"send failed: {result.error}"
+    assert len(omemo.encrypt_calls) == 1
+    assert threads.calls == []
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert sent.fields.get("body") == OMEMO_FALLBACK_BODY
+    assert "reply" not in sent.fields
+    assert any("thread broken" in r.getMessage() for r in caplog.records)
+
+
+def test_outbound_reply_to_unknown_target_refused_in_plaintext(
+    adapter_factory, caplog
+):
+    """An unobserved (unknown) target is never permitted plaintext emission
+    or a cleartext <reply/> link."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "unseen-1")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "synthetic answer", reply_to="unseen-1"))
+
+    assert result.success is False
+    assert threads.calls == []
+    assert inst.client.sent == []
+    assert any(
+        "reply send refused" in r.getMessage() and "unknown" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_outbound_reply_to_evicted_target_refused_in_plaintext(
+    adapter_factory, monkeypatch, caplog
+):
+    """A target that fell out of the bounded plaintext window becomes unknown
+    and is never sent in plaintext or given a cleartext <reply/> link."""
+    monkeypatch.setattr(adapter, "_PLAINTEXT_REPLY_TARGETS_CAP", 3)
+    inst, threads = _make_sending_adapter(adapter_factory)
+    cap = adapter._PLAINTEXT_REPLY_TARGETS_CAP
+    inst._record_inbound_reply_target(
+        DM_BARE, "old-plain", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    for i in range(cap):
+        inst._record_inbound_reply_target(
+            DM_BARE, f"newer-plain-{i}", adapter._REPLY_TARGET_PLAINTEXT
+        )
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "old-plain")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "synthetic answer", reply_to="old-plain"))
+
+    assert result.success is False
+    assert threads.calls == []
+    assert inst.client.sent == []
+    assert any(
+        "reply send refused" in r.getMessage() and "unknown" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_inbound_omemo_decrypt_failure_still_classifies_protected(
+    adapter_factory, monkeypatch
+):
+    """Presence of an OMEMO envelope classifies the target as known_protected
+    even when decryption fails and _on_message returns early."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true", "XMPP_ALLOW_BOTS": "all"})
+    inst.client = _FakeClient()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _FakeOmemoDecryptFail())
+    inner = (
+        _OMEMO_WIRE_INNER
+        + f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="room-fail-sid"/>'
+    )
+    wire = _make_inbound(
+        inner,
+        stanza_id="omemo-fail-1",
+        msg_type="groupchat",
+        sender=f"{ROOM}/alice",
+    )
+    inst._muc_rooms = {ROOM}
+    events = _feed(inst, monkeypatch, wire)
+    assert events == []
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "omemo-fail-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "room-fail-sid")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_inbound_protected_never_downgraded_by_plaintext_observation(
+    adapter_factory,
+):
+    """Protection is monotonic: a later/duplicate plaintext observation for
+    the same (chat, id) never downgrades known_protected."""
+    inst = adapter_factory()
+    inst._record_inbound_reply_target(
+        DM_BARE, "dup-id", adapter._REPLY_TARGET_PROTECTED
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE, "dup-id", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "dup-id")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_outbound_revalidates_reply_target_after_encrypt_failure_await(
+    adapter_factory, monkeypatch, caplog
+):
+    """If the target upgrades to known_protected during the awaited OMEMO
+    attempt on a non-forced chat, the post-await fallback refuses plaintext
+    emission and makes zero make_reply calls."""
+
+    class _UpgradingOmemoFail:
+        def __init__(self, adapter_inst):
+            self._adapter = adapter_inst
+
+        async def encrypt_message(self, msg, recipient_jids, identifier):
+            self._adapter._record_inbound_reply_target(
+                DM_BARE, "race-id", adapter._REPLY_TARGET_PROTECTED
+            )
+            return None, {"error": "unavailable"}
+
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._record_inbound_reply_target(
+        DM_BARE, "race-id", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _UpgradingOmemoFail(inst))
+    inst.omemo_enabled = True
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "synthetic answer", reply_to="race-id"))
+
+    assert result.success is False
+    assert threads.calls == []
+    assert inst.client.sent == []
+    assert any(
+        "reply send refused" in r.getMessage() and "known_protected" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_outbound_revalidates_subsequent_chunk_after_sleep_await(
+    adapter_factory, monkeypatch, caplog
+):
+    """If a known_plaintext target upgrades to known_protected while waiting
+    between chunks, chunk 2 is refused instead of emitted in plaintext."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._record_inbound_reply_target(
+        DM_BARE, "chunk-race", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    orig_sleep = asyncio.sleep
+
+    async def _upgrade_during_sleep(_delay):
+        inst._record_inbound_reply_target(
+            DM_BARE, "chunk-race", adapter._REPLY_TARGET_PROTECTED
+        )
+        await orig_sleep(0)
+
+    monkeypatch.setattr(adapter.asyncio, "sleep", _upgrade_during_sleep)
+    chunk1 = "a" * adapter._WIRE_CHUNK_SIZE
+    chunk2 = "b" * 100
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, chunk1 + chunk2, reply_to="chunk-race"))
+
+    assert result.success is False
+    assert len(threads.calls) == 1
+    assert len(inst.client.sent) == 1, "chunk 2 must be refused after upgrade"
+    assert any(
+        "reply send refused" in r.getMessage() and "known_protected" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_inbound_duplicate_omemo_after_plaintext_upgrades_without_redispatch(
+    adapter_factory, monkeypatch
+):
+    """A duplicate inbound stanza carrying an OMEMO envelope is still dropped
+    by dedup (no extra event dispatch), yet upgrades the recorded target class
+    from known_plaintext to known_protected."""
+    inst = adapter_factory()
+    plain = _make_inbound("<body>dummy plain</body>", stanza_id="dup-upgrade-1")
+    events1 = _feed(inst, monkeypatch, plain)
+    assert len(events1) == 1
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "dup-upgrade-1")
+        == adapter._REPLY_TARGET_PLAINTEXT
+    )
+
+    dup_omemo = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="dup-upgrade-1")
+    events2 = _feed(inst, monkeypatch, dup_omemo)
+    assert events2 == [], "ordinary duplicate handling skips second dispatch"
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "dup-upgrade-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    ), "protected duplicate observation must upgrade classification"
+
+
+def test_send_diagnostics_exclude_content_and_raw_exception(
+    adapter_factory, monkeypatch, caplog
+):
+    """send() and _send_text() logs/errors exclude message content previews
+    and raw exception details/tracebacks."""
+    dummy_body = "dummy-body-marker"
+    dummy_exc = "dummy-exc-detail"
+
+    class _RaisingOmemo:
+        async def encrypt_message(self, msg, recipient_jids, identifier):
+            raise RuntimeError(dummy_exc)
+
+    inst, _threads = _make_sending_adapter(adapter_factory)
+    inst._omemo_chats.add(DM_BARE)
+    inst.omemo_enabled = True
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _RaisingOmemo())
+
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result = _run(inst.send(DM_BARE, dummy_body, reply_to="unknown-diag-id"))
+
+    assert result.success is False
+    assert result.error == "OMEMO encryption required but failed"
+    assert dummy_body not in (result.error or "")
+    assert dummy_exc not in (result.error or "")
+    combined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert dummy_body not in combined_logs
+    assert dummy_exc not in combined_logs
+    assert all(r.exc_info is None for r in caplog.records)
+
+    # Outer _send_text exception path also returns a fixed error without traceback.
+    caplog.clear()
+    inst._omemo_chats.clear()
+    inst.omemo_enabled = False
+
+    def _boom(**_kwargs):
+        raise RuntimeError(dummy_exc)
+
+    monkeypatch.setattr(inst.client, "make_message", _boom)
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result2 = _run(inst.send(DM_BARE, dummy_body))
+
+    assert result2.success is False
+    assert result2.error == "send failed"
+    combined_logs2 = "\n".join(r.getMessage() for r in caplog.records)
+    assert dummy_body not in combined_logs2
+    assert dummy_exc not in combined_logs2
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_inbound_unmentioned_room_omemo_recorded_without_dispatch_and_plain_not_authorized(
+    adapter_factory, monkeypatch
+):
+    """Unmentioned non-self room stanzas carrying an OMEMO envelope still
+    record known_protected for their ids without dispatching an event, while
+    unmentioned plaintext room stanzas are neither dispatched nor authorized
+    as known_plaintext, and self-echo room stanzas are ignored."""
+    inst = adapter_factory({"XMPP_MUC_NICK": "hermes"})
+    inst._muc_rooms = {ROOM}
+
+    # Unmentioned OMEMO room stanza: recorded as protected, not dispatched.
+    omemo_inner = (
+        _OMEMO_WIRE_INNER
+        + f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="room-sid-filtered-1"/>'
+    )
+    omemo_wire = _make_inbound(
+        omemo_inner,
+        stanza_id="g-filtered-omemo-1",
+        msg_type="groupchat",
+        sender=f"{ROOM}/alice",
+    )
+    assert _feed(inst, monkeypatch, omemo_wire) == []
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "g-filtered-omemo-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "room-sid-filtered-1")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+
+    # Unmentioned plaintext room stanza: neither dispatched nor recorded.
+    plain_inner = (
+        "<body>dummy unmentioned plain</body>"
+        + f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="room-sid-filtered-plain-1"/>'
+    )
+    plain_wire = _make_inbound(
+        plain_inner,
+        stanza_id="g-filtered-plain-1",
+        msg_type="groupchat",
+        sender=f"{ROOM}/alice",
+    )
+    assert _feed(inst, monkeypatch, plain_wire) == []
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "g-filtered-plain-1")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "room-sid-filtered-plain-1")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+    # Self-echo room stanza carrying OMEMO: ignored before observation recording.
+    self_inner = (
+        _OMEMO_WIRE_INNER
+        + f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="room-sid-self-1"/>'
+    )
+    self_wire = _make_inbound(
+        self_inner,
+        stanza_id="g-self-omemo-1",
+        msg_type="groupchat",
+        sender=f"{ROOM}/hermes",
+    )
+    assert _feed(inst, monkeypatch, self_wire) == []
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "g-self-omemo-1")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+    assert (
+        inst._get_inbound_reply_target_state(ROOM, "room-sid-self-1")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+
+def test_send_text_omemo_return_errors_and_eme_exception_use_fixed_diagnostics(
+    adapter_factory, monkeypatch, caplog
+):
+    """encrypt_message() returned errors and EME tagging exceptions are never
+    interpolated into logs or results; fixed diagnostics preserve behavior."""
+    dummy_return_err = {"detail": "dummy-return-error-marker"}
+    dummy_eme_exc = "dummy-eme-exc-marker"
+
+    class _ReturningNoneWithErrors:
+        async def encrypt_message(self, msg, recipient_jids, identifier):
+            return None, dummy_return_err
+
+    inst, _threads = _make_sending_adapter(adapter_factory)
+    inst._omemo_chats.add(DM_BARE)
+    inst.omemo_enabled = True
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _ReturningNoneWithErrors())
+
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "dummy-body-marker"))
+
+    assert result.success is False
+    assert result.error == "OMEMO encryption required but failed"
+    combined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "dummy-return-error-marker" not in combined_logs
+    assert "dummy-return-error-marker" not in (result.error or "")
+    assert "has_errors=True" in combined_logs
+    assert all(r.exc_info is None for r in caplog.records)
+
+    # EME tagging failure still sends the encrypted stanza with a fixed log line.
+    caplog.clear()
+
+    class _BadEmeStanza:
+        def __init__(self):
+            self.sent = False
+
+        def __getitem__(self, key):
+            if key == "eme":
+                raise RuntimeError(dummy_eme_exc)
+            if key == "id":
+                return "enc-id-1"
+            raise KeyError(key)
+
+        def send(self):
+            self.sent = True
+
+    bad_stanza = _BadEmeStanza()
+
+    class _ReturningBadEmeWithErrors:
+        async def encrypt_message(self, msg, recipient_jids, identifier):
+            return bad_stanza, dummy_return_err
+
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: _ReturningBadEmeWithErrors())
+
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result2 = _run(inst.send(DM_BARE, "dummy-body-marker"))
+
+    assert result2.success is True
+    assert bad_stanza.sent is True
+    combined_logs2 = "\n".join(r.getMessage() for r in caplog.records)
+    assert "dummy-return-error-marker" not in combined_logs2
+    assert dummy_eme_exc not in combined_logs2
+    assert "XMPP: failed to set EME namespace" in combined_logs2
+    assert "has_errors=True" in combined_logs2
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_room_canonical_threads_and_raw_plain_emits_no_link(
+    adapter_factory, monkeypatch
+):
+    """In a room, only a known room_canonical id may emit an XEP-0461 <reply/>
+    link; a known raw clear room id emits ordinary clear text with no link."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}
+    threads = _make_send_capable(inst)
+    inner = (
+        "<body>plain room question</body>"
+        f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="canon-sid-1"/>'
+    )
+    msg = _make_inbound(
+        inner, stanza_id="raw-room-1", msg_type="groupchat", sender=f"{ROOM}/alice"
+    )
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+
+    # Canonical room stanza-id: clear AND linked.
+    res_canon = _run(inst.send(ROOM, "canon reply", reply_to="canon-sid-1"))
+    assert res_canon.success is True
+    assert len(threads.calls) == 1
+    assert inst.client.sent[-1].fields["reply"]["id"] == "canon-sid-1"
+
+    # Raw clear room id: ordinary clear text with NO XEP-0461 link.
+    res_raw = _run(inst.send(ROOM, "raw reply", reply_to="raw-room-1"))
+    assert res_raw.success is True
+    assert len(threads.calls) == 1, "raw room id must not call make_reply"
+    assert "reply" not in inst.client.sent[-1].fields
+    assert inst.client.sent[-1].fields.get("body") == "raw reply"
+
+
+def test_protected_alias_dominates_and_purges_matching_plaintext(
+    adapter_factory, caplog
+):
+    """Protected evidence for an id string dominates across namespaces and
+    purges matching plaintext authorizations so clear emission is refused."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._muc_rooms = {ROOM}
+    inst._record_inbound_reply_target(
+        ROOM,
+        "shared-id-1",
+        adapter._REPLY_TARGET_PLAINTEXT,
+        namespace=adapter._REPLY_TARGET_NS_ROOM_CANONICAL,
+    )
+    assert inst._resolve_inbound_reply_target(ROOM, "shared-id-1", True) == (
+        adapter._REPLY_TARGET_PLAINTEXT,
+        True,
+    )
+
+    # Protected observation in the disjoint `raw` namespace purges canonical clear.
+    inst._record_inbound_reply_target(
+        ROOM,
+        "shared-id-1",
+        adapter._REPLY_TARGET_PROTECTED,
+        namespace=adapter._REPLY_TARGET_NS_RAW,
+    )
+    assert inst._resolve_inbound_reply_target(ROOM, "shared-id-1", True) == (
+        adapter._REPLY_TARGET_PROTECTED,
+        False,
+    )
+    assert (
+        adapter._REPLY_TARGET_NS_ROOM_CANONICAL,
+        "shared-id-1",
+    ) not in inst._plaintext_reply_targets.get(ROOM, {})
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(ROOM, "dummy answer", reply_to="shared-id-1"))
+    assert result.success is False
+    assert threads.calls == []
+    assert inst.client.sent == []
+
+
+def test_protected_survives_plaintext_eviction(adapter_factory, monkeypatch):
+    """Plaintext window eviction only yields unknown for old clear ids and
+    never evicts protected tombstones."""
+    monkeypatch.setattr(adapter, "_PLAINTEXT_REPLY_TARGETS_CAP", 2)
+    inst = adapter_factory()
+    inst._record_inbound_reply_target(
+        DM_BARE, "prot-keep", adapter._REPLY_TARGET_PROTECTED
+    )
+    for i in range(5):
+        inst._record_inbound_reply_target(
+            DM_BARE, f"plain-{i}", adapter._REPLY_TARGET_PLAINTEXT
+        )
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "prot-keep")
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "plain-0")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+
+def test_protected_saturation_latches_and_unanchored_fallback_allowed(
+    adapter_factory, monkeypatch, caplog
+):
+    """On first protected eviction, the chat latches anchor-only saturation:
+    evicted protected id becomes unknown (refused in clear), no new clear
+    authorizations are added, existing disjoint clear entries remain valid,
+    and unanchored fallback sends remain allowed."""
+    monkeypatch.setattr(adapter, "_PROTECTED_REPLY_TARGETS_CAP", 2)
+    inst, threads = _make_sending_adapter(adapter_factory)
+
+    inst._record_inbound_reply_target(
+        DM_BARE, "pre-clear", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE, "prot-0", adapter._REPLY_TARGET_PROTECTED
+    )
+    inst._record_inbound_reply_target(
+        DM_BARE, "prot-1", adapter._REPLY_TARGET_PROTECTED
+    )
+    assert DM_BARE not in inst._reply_targets_saturated
+
+    # Third protected entry forces eviction of prot-0 and latches saturation.
+    inst._record_inbound_reply_target(
+        DM_BARE, "prot-2", adapter._REPLY_TARGET_PROTECTED
+    )
+    assert DM_BARE in inst._reply_targets_saturated
+
+    # Evicted protected id is now unknown -> refused in plaintext.
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "prot-0")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        res_evicted = _run(inst.send(DM_BARE, "dummy", reply_to="prot-0"))
+    assert res_evicted.success is False
+    assert inst.client.sent == []
+
+    # New clear authorization is blocked after saturation latch.
+    inst._record_inbound_reply_target(
+        DM_BARE, "post-clear", adapter._REPLY_TARGET_PLAINTEXT
+    )
+    assert (
+        inst._get_inbound_reply_target_state(DM_BARE, "post-clear")
+        == adapter._REPLY_TARGET_UNKNOWN
+    )
+
+    # Pre-existing disjoint clear entry stays usable until expiry/purge.
+    res_pre = _run(inst.send(DM_BARE, "dummy pre", reply_to="pre-clear"))
+    assert res_pre.success is True
+    assert len(threads.calls) == 1
+    assert inst.client.sent[-1].fields["reply"]["id"] == "pre-clear"
+
+    # Unanchored fallback remains allowed.
+    res_unanchored = _run(inst.send(DM_BARE, "dummy unanchored"))
+    assert res_unanchored.success is True
+    assert "reply" not in inst.client.sent[-1].fields
 
 
 # ----------------------------------------------------------------------
