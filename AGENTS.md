@@ -22,6 +22,10 @@ Deux mandats permanents distincts s'appliquent sur le dépôt Gitea canonique `g
 
 Restent exclus : `merge`, `--force`/`--force-with-lease`, réécriture d'historique, tags, toute modification hors périmètre `decision-8`, ainsi que toute action sur le miroir GitHub ou `fastfinge/hermes-xmpp-plugin` ([decision-2](<backlog/decisions/decision-2 - Repository-and-hosting-strategy-for-hermes-xmpp-plugin-Gitea-canonical-GitHub-mirror-fastfinge-targeted-PRs.md>)). Les exclusions portant sur `main`, la branche miroir `fastfinge` ([decision-4](<backlog/decisions/decision-4 - Strategie-de-branches-pour-integrer-le-travail-du-fork-externe-fastfinge-miroir-read-only-branche-fastfinge-ports-via-PR-port-topic.md>)) et les branches tierces/forks externes visent les éditions et `git push`, sans empêcher un commentaire de synthèse indépendamment autorisé (`decision-9`) sur une PR du dépôt Gitea canonique (jamais sur le fork lui-même ni sur une autre forge).
 
+## Rédaction des commentaires de forge (PR, tickets)
+
+Tout texte publié sur la forge — commentaire de PR (y compris le commentaire accompagnant chaque commit poussé dans une PR), commentaire ou corps de ticket, corps de PR, synthèse de revue — se rédige en **français clair et synthétique**, compréhensible sans ouvrir le code : une phrase par idée, vocabulaire usuel, zéro jargon technique ni abréviation. Le détail technique appartient au code documenté et aux fiches `backlog/`, jamais aux commentaires. Aucun secret, token, chemin personnel ou donnée déductible dans une publication.
+
 ## Exception locale Backlog — corps d'une nouvelle décision
 
 Autorisation explicite du propriétaire du projet : « Je confirme explicitement l'autorisation d'écriture directe de la fiche si ni la cli ni le mcp ne le permet. Cette autorisation est à consigner en modifiant AGENTS.md ».
