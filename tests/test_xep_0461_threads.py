@@ -1843,3 +1843,120 @@ def test_omemo_inbound_ids_window_bounded_oldest_evicted(adapter_factory):
     assert len(window) == cap, "the per-chat window must be capped"
     assert "omemo-in-0" not in window, "the oldest id must have been evicted"
     assert f"omemo-in-{cap}" in window, "the newest id must still be tracked"
+
+
+# ----------------------------------------------------------------------
+# Strict XEP-0461 quote-range validation (_reply_fallback_span):
+# keep exactly one valid, nonempty, in-range, explicitly bounded reply
+# fallback declaration; omit incomplete/empty bounds and ambiguous
+# duplicate reply fallback/body declarations while preserving a plain
+# valid declaration and ignoring unrelated fallback namespaces.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_id,inner_xml,expected",
+    [
+        (
+            "valid_plain",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0" end="5"/></fallback>'
+            ),
+            (0, 5),
+        ),
+        (
+            "valid_with_unrelated_fallback_ns",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="urn:xmpp:other:0">'
+                '<body start="0" end="3"/></fallback>'
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="6" end="11"/></fallback>'
+            ),
+            (6, 11),
+        ),
+        (
+            "missing_start",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body end="5"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "missing_end",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "empty_start",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="" end="5"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "empty_end",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0" end=""/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "empty_range_zero",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0" end="0"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "empty_range_nonzero",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="2" end="2"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "duplicate_reply_fallback",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0" end="5"/></fallback>'
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="6" end="11"/></fallback>'
+            ),
+            None,
+        ),
+        (
+            "duplicate_reply_body",
+            (
+                "<body>hello world</body>"
+                f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+                '<body start="0" end="5"/>'
+                '<body start="6" end="11"/></fallback>'
+            ),
+            None,
+        ),
+    ],
+)
+def test_reply_fallback_span_strict_validation(case_id, inner_xml, expected):
+    """_reply_fallback_span accepts only one valid, nonempty, in-range,
+    explicitly bounded reply fallback declaration and omits incomplete,
+    empty, or ambiguous duplicate declarations."""
+    msg = _make_inbound(inner_xml)
+    assert adapter._reply_fallback_span(msg) == expected, case_id

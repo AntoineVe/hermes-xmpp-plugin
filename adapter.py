@@ -354,32 +354,51 @@ def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
     left for the scheme guard to see).
 
     OpenCode PR #15 comments 1701/1703: the bounds are VALIDATED against the
-    stanza body — ``(start, end)`` is returned only when
-    ``0 <= start <= end <= len(body)``, else None. slixmpp's
-    ``Reply.get_fallback_body()`` slices ``body[start:end]`` with only
-    ``start <= end`` checked, so a negative start silently wraps around and
-    an oversized end mis-slices; non-integer attributes must not be coerced
-    either. One validated span now serves BOTH the quote extraction and the
-    overlap check, and the quote is omitted on any doubt.
+    stanza body — ``(start, end)`` is returned only when there is exactly one
+    direct ``<fallback for="urn:xmpp:reply:0">`` with exactly one direct
+    ``{urn:xmpp:fallback:0}body`` selector, explicit nonempty unsigned ASCII
+    integer ``start``/``end`` attributes, and ``0 <= start < end <= len(body)``,
+    else None. Unrelated ``<fallback for="...">`` declarations are ignored.
+    slixmpp's ``Reply.get_fallback_body()`` slices ``body[start:end]`` with
+    only ``start <= end`` checked, so a negative start silently wraps around
+    and an oversized end mis-slices; non-integer, empty, or ambiguous
+    duplicate declarations must not be coerced or accepted either. One
+    validated span now serves BOTH the quote extraction and the overlap check,
+    and the quote is omitted on any doubt.
     """
     body = stanza.get("body") or ""
-    for fallback in stanza.xml.findall("{urn:xmpp:fallback:0}fallback"):
-        if (fallback.get("for") or "") != "urn:xmpp:reply:0":
-            continue
-        body_el = fallback.find("{urn:xmpp:fallback:0}body")
-        if body_el is None:
-            return None
-        try:
-            start = int(body_el.get("start") or 0)
-            end = int(body_el.get("end") or 0)
-        except (TypeError, ValueError):
-            return None
-        if not (0 <= start <= end <= len(body)):
-            # Invalid bounds (negative start, start > end, end beyond the
-            # body): omit the quote on doubt (comments 1701/1703).
-            return None
-        return start, end
-    return None
+    fallbacks = [
+        fallback
+        for fallback in stanza.xml.findall("{urn:xmpp:fallback:0}fallback")
+        if (fallback.get("for") or "") == "urn:xmpp:reply:0"
+    ]
+    if len(fallbacks) != 1:
+        return None
+    body_els = fallbacks[0].findall("{urn:xmpp:fallback:0}body")
+    if len(body_els) != 1:
+        return None
+    body_el = body_els[0]
+    raw_start = body_el.get("start")
+    raw_end = body_el.get("end")
+    if not raw_start or not raw_end:
+        return None
+    if not (
+        raw_start.isascii()
+        and raw_start.isdigit()
+        and raw_end.isascii()
+        and raw_end.isdigit()
+    ):
+        return None
+    try:
+        start = int(raw_start)
+        end = int(raw_end)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start < end <= len(body)):
+        # Invalid bounds (negative start, empty range, start > end, end beyond
+        # the body): omit the quote on doubt (comments 1701/1703).
+        return None
+    return start, end
 
 
 def _is_blocked_ssrf_url(url: str) -> bool:
