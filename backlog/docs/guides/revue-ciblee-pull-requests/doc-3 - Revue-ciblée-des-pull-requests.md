@@ -1,12 +1,12 @@
 ---
+labels:
+  - revue
+  - pull-request
 id: doc-3
 title: Revue ciblée des pull requests
 type: guide
 created_date: '2026-12-20T16:05:00Z'
 updated_date: '2026-12-20T22:16:00Z'
-tags:
-  - revue
-  - pull-request
 ---
 # Revue ciblée des pull requests
 
