@@ -322,9 +322,13 @@ def _redact_aesgcm_urls(text: str) -> str:
     (XEP-0454), and that key is the only secret protecting the uploaded
     ciphertext: it must never reach the model-facing text, in ANY case —
     including when the media download fails and the raw body would otherwise
-    be delivered unchanged. Trailing sentence punctuation (.,;:!?) is
-    stripped from the match (the same convention as
-    :meth:`XMPPAdapter._extract_url`) and kept after the placeholder.
+    be delivered unchanged. The scheme match is CASE-INSENSITIVE (RFC 3986
+    schemes are case-insensitive): an "AESGCM://" variant bypasses the
+    case-sensitive download path (``url.startswith("aesgcm://")`` /
+    :meth:`XMPPAdapter._extract_url`, pre-existing) but must still be redacted
+    here. Trailing sentence punctuation (.,;:!?) is stripped from the match
+    (the same convention as :meth:`XMPPAdapter._extract_url`) and kept after
+    the placeholder.
     """
     if not text:
         return text
@@ -333,7 +337,7 @@ def _redact_aesgcm_urls(text: str) -> str:
         url = match.group(0).rstrip(".,;:!?")
         return "[media chiffre]" + match.group(0)[len(url):]
 
-    return re.sub(_AESGCM_URL_PATTERN, _replace, text)
+    return re.sub(_AESGCM_URL_PATTERN, _replace, text, flags=re.IGNORECASE)
 
 
 def _is_blocked_ssrf_url(url: str) -> bool:
@@ -2929,7 +2933,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 return
 
             body = msg.get("body", "").strip()
-            logger.debug("XMPP: _on_message body=%r has_encrypted check next", body)
+            logger.debug("XMPP: _on_message body=%r has_encrypted check next", _redact_aesgcm_urls(body))
             encrypted = False
             # Reply-context extraction source (XEP-0461 + OMEMO): the wire
             # stanza by default; switched to the decrypted stanza when OMEMO
@@ -3157,11 +3161,11 @@ class XMPPAdapter(BasePlatformAdapter):
                             msg_type = MessageType.PHOTO
                             media_path = self._cache_media(data, "image")
                     else:
-                        logger.warning("XMPP: failed to download media from %s", url)
+                        logger.warning("XMPP: failed to download media from %s", _log_safe_url(url))
                         msg_type = MessageType.TEXT
                 else:
                     # Plain hyperlink, not media; leave as text.
-                    logger.debug("XMPP: treating URL as text link: %s", url)
+                    logger.debug("XMPP: treating URL as text link: %s", _log_safe_url(url))
                     msg_type = MessageType.TEXT
 
                 # Remember that this was a voice message before we convert it to TEXT
@@ -3322,8 +3326,8 @@ class XMPPAdapter(BasePlatformAdapter):
             # This covers a failed media download (the raw body would
             # otherwise carry the key-bearing URL), residual occurrences
             # after a successful download, voice transcripts, and URLs that
-            # only appear in oob. The internal raw body and the logs are not
-            # touched (_log_safe_url already covers URL logs).
+            # only appear in oob. The internal raw body is not touched; logs
+            # redact via _log_safe_url / _redact_aesgcm_urls.
             display_text = _redact_aesgcm_urls(display_text)
             event = MessageEvent(
                 text=display_text,

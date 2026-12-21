@@ -25,13 +25,19 @@ Pinned contract:
   sender sent no XEP-0428 fallback (the raw body is the reply's own text and
   is deliberately not used); presence is checked on the raw XML because
   slixmpp auto-vivifies msg["reply"] even when no <reply/> element is on the
-  wire; the extraction source is the DECRYPTED stanza when OMEMO decryption
-  succeeded (AEAD-authenticated payload), the wire stanza otherwise — never
-  mixed — and a stanza whose decryption fails is dropped with NO event
-  dispatched; an aesgcm:// URL inside the QUOTED text nulls reply_to_text
-  (XEP-0454: the URL fragment is the AES-256-GCM key — it must never reach
-  the LLM), while one in the reply's own text outside the quoted region does
-  NOT (the guard scans the exact transmitted quote); no <reply/> element ->
+  wire; the quote source is a genuinely plaintext wire stanza (no OMEMO
+  payload), or the decrypted stanza when decryption succeeded AND the
+  sending device trust_level_name == TRUSTED — on any OMEMO stanza without
+  verified origin reply_to_text is None (reply_to_message_id is kept), with
+  never any fallback to the unverified wire body of an OMEMO stanza; a
+  stanza whose decryption fails is dropped with NO event dispatched; an
+  aesgcm:// URL inside the QUOTED text nulls reply_to_text (XEP-0454: the
+  URL fragment is the AES-256-GCM key — it must never reach the LLM), while
+  one in the reply's own text outside the quoted region does NOT null the
+  quote (the guard scans the exact transmitted quote); every aesgcm:// URL
+  is replaced by the placeholder [media chiffre] in the model-facing event
+  text in ALL cases (download success, download failure, oob-only, multiple
+  URLs); no <reply/> element ->
   both fields None; groupchat events additionally carry reply_anchor_override
   = the room-assigned XEP-0359 stanza-id (by == the room bare JID exactly,
   direct children only), "" when the room assigned none (core do-not-quote
@@ -1262,3 +1268,27 @@ def test_inbound_plain_https_media_url_unchanged(adapter_factory, monkeypatch):
     assert "[media chiffre]" not in ev.text
     assert ev.text == "look at /cache/xmpp_pic.png please"
     assert ev.media_urls == ["/cache/xmpp_pic.png"]
+
+
+def test_inbound_uppercase_aesgcm_url_redacted(adapter_factory, monkeypatch):
+    """(B) URI schemes are case-insensitive (RFC 3986): an UPPERCASE
+    AESGCM:// URL in the body bypasses the case-sensitive download path
+    (url.startswith("aesgcm://") and _extract_url stay case-sensitive —
+    pre-existing, out of scope), so NO download is attempted and the body is
+    treated as plain text — but the model-facing redaction must still catch
+    it: the placeholder appears and neither the scheme nor the key fragment
+    reaches the event text."""
+    inst = adapter_factory()
+    fragment = "ab" * 44  # 88 hex chars, the real aesgcm fragment length
+    body = f"see AESGCM://example.com/f#{fragment} now"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m14")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "see [media chiffre] now"
+    assert "[media chiffre]" in ev.text
+    assert "AESGCM" not in ev.text
+    assert "aesgcm" not in ev.text.lower()
+    assert fragment not in ev.text
+    assert "#" not in ev.text
+    assert ev.media_urls == []
