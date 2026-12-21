@@ -11,17 +11,20 @@
   correction marker verified in encrypted XML (TASK-24).
 - **XEP-0424 message retraction (PR #12).** `delete_message` retracts the
   original id and closes the full correction chain, refusing while the OMEMO
-  session is not ready (TASK-23, decision-17).
+  session is not ready (TASK-23, decision-17; §1 superseded on OMEMO targets
+  by decision-19).
 - **XEP-0461 threaded replies (PR #15).** Inbound replies carry a thread
   anchor and `reply_to_text` is the quoted fallback text per the Hermes
   contract, ported from the fastfinge lineage (TASK-22).
-- **TASK-34 provenance tracking docs.** Backlog tracking of the Hermes
-  provenance for each ported lineage (merged via PR #19).
+- **TASK-34 provenance tracking (backlog task opened only).** PR #19 opened
+  the still-To-Do backlog task for tracking the Hermes provenance of each
+  ported lineage; no code or docs for it shipped in this release.
 
 ### Fixed
-- **OMEMO confidentiality hardening (decisions 18/19/20).** Quotes and
-  citations are now taken only from plaintext (trusted, decrypted) stanzas,
-  never from ciphertext bodies.
+- **OMEMO confidentiality hardening (decisions 18/19/20).** No quote is
+  extracted from OMEMO-payload stanzas (wire reply/fallback metadata is
+  unauthenticated after decryption); citations come only from genuinely
+  plaintext stanzas; `aesgcm://` URLs are whole-token masked.
 - **Whole-token `aesgcm://` masking.** Redaction masks the entire URL token,
   including bare IPv6 bracket hosts, and preserves trailing delimiters so
   surrounding closers are not swallowed.

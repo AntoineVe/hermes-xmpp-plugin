@@ -5,7 +5,7 @@ Hermes venv by the native ``hermes plugins install`` command; the plugin does
 not vendor its own dependency tree.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 from .adapter import register
 
