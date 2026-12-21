@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          python3 -m venv .venv-ci
+          .venv-ci/bin/pip install --quiet pytest ruff pyyaml
+
+      - name: Lint with ruff
+        run: .venv-ci/bin/ruff check .
+
+      - name: Run tests
+        run: .venv-ci/bin/pytest
+
+  validate-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate plugin modules parse
+        run: |
+          python3 -m py_compile __init__.py
+          python3 -m py_compile adapter.py
+          python3 -m py_compile omemo_plugin.py
+          python3 -m py_compile post_install.py
+          python3 -m py_compile hermes_xmpp_plugin_common.py
+
+      - name: Validate the repository root is a plugin
+        run: |
+          python3 -c "
+          import pathlib, sys
+          root = pathlib.Path('.').resolve()
+          for name in ('plugin.yaml', '__init__.py', 'adapter.py'):
+              assert (root / name).is_file(), f'missing {name} at the repository root'
+          text = (root / 'plugin.yaml').read_text()
+          assert 'name: xmpp-platform' in text, 'plugin.yaml must declare name: xmpp-platform'
+          assert 'kind: platform' in text, 'plugin.yaml must declare kind: platform'
+          print('Repository root is a valid plugin root')
+          "
+
+  plugin-guard-v107:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Hermes Agent v1.0.7 and plugin deps
+        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service ; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Set HERMES_SRC for the audit script
+        run: echo "HERMES_SRC=$HOME/.hermes/hermes-agent" >> "$GITHUB_ENV"
+
+      - name: Audit plugin imports vs public plugin API
+        run: python3 scripts/audit_plugin_imports.py
+
+      - name: hermes plugins validate
+        run: |
+          hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --ref "$(git rev-parse HEAD)" --yes-deps --enable
+          hermes plugins validate . --json --install-deps
+
+      - name: hermes plugins doctor
+        run: hermes plugins doctor . --ci
