@@ -1,7 +1,8 @@
 """Behavior tests for the pure helper functions of ``adapter.py`` (TASK-3).
 
 Covers the module-level helpers that do not require a connected client:
-``_parse_bool``, ``_log_safe_url``, ``_is_blocked_ssrf_url``,
+``_parse_bool``, ``_log_safe_url``, ``_redact_aesgcm_urls``,
+``_is_blocked_ssrf_url``,
 ``_media_download_blocked``, the content-type/extension sniffers,
 ``_is_audio_url``/``_is_media_url``, and the platform registration hooks
 (``check_requirements``, ``validate_config``, ``is_configured``,
@@ -81,6 +82,37 @@ def test_log_safe_url_leaves_plain_urls_unchanged():
     url = "https://example.com/photo.jpg?size=large#frag"
     assert adapter._log_safe_url(url) == url
     assert adapter._log_safe_url("") == ""
+
+
+# --- _redact_aesgcm_urls -----------------------------------------------------
+
+
+def test_redact_aesgcm_urls_preserves_trailing_closing_paren():
+    # OpenCode PR #15 comment 1708: the whole-token pattern must not swallow
+    # trailing closers; the fragment key stays inside the masked token.
+    redacted = adapter._redact_aesgcm_urls("see (aesgcm://h/f#SECRETKEY) ok")
+    assert redacted == "see ([media chiffre]) ok"
+    assert "SECRETKEY" not in redacted
+    assert "#" not in redacted
+
+
+def test_redact_aesgcm_urls_preserves_trailing_comma():
+    redacted = adapter._redact_aesgcm_urls("aesgcm://h/f#SECRETKEY, next")
+    assert redacted == "[media chiffre], next"
+    assert "SECRETKEY" not in redacted
+    assert "#" not in redacted
+
+
+def test_redact_aesgcm_urls_masks_ipv6_bracket_host_fully():
+    redacted = adapter._redact_aesgcm_urls("aesgcm://[2001:db8::1]/i#SECRETKEY")
+    assert redacted == "[media chiffre]"
+    assert "SECRETKEY" not in redacted
+
+
+def test_redact_aesgcm_urls_masks_uppercase_scheme_fully():
+    redacted = adapter._redact_aesgcm_urls("AESGCM://h/f#SECRETKEY")
+    assert redacted == "[media chiffre]"
+    assert "SECRETKEY" not in redacted
 
 
 # --- _is_blocked_ssrf_url ----------------------------------------------------

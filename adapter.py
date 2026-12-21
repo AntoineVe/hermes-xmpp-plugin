@@ -380,15 +380,17 @@ def _redact_aesgcm_urls(text: str) -> str:
     here. The match covers the ENTIRE URL token (OpenCode PR #15 comment
     1690, finding 2) — including IPv6 bracket hosts, which the old pattern
     truncated at "]", leaving the key-bearing tail in the text. Trailing
-    sentence punctuation (.,;:!?) is stripped from the match
-    (the same convention as :meth:`XMPPAdapter._extract_url`) and kept after
-    the placeholder.
+    sentence punctuation and closers (.,;:!?)]}"') are stripped from the
+    match and kept after the placeholder: the XEP-0454 key lives in the URL
+    fragment, whose base64url alphabet (A-Z a-z 0-9 - _) never contains any
+    of those characters, so trailing chars AFTER the fragment can be safely
+    kept outside the placeholder (OpenCode PR #15 comment 1708).
     """
     if not text:
         return text
 
     def _replace(match: re.Match) -> str:
-        url = match.group(0).rstrip(".,;:!?")
+        url = match.group(0).rstrip(".,;:!?)]}\"'")
         return "[media chiffre]" + match.group(0)[len(url):]
 
     return re.sub(_AESGCM_URL_PATTERN, _replace, text, flags=re.IGNORECASE)
