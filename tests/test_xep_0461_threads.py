@@ -15,13 +15,18 @@ Pinned contract:
   try/except pattern as xep_0424 / xep_0444) — when the plugin is missing,
   connect() CONTINUES and logs a warning;
 * inbound: a stanza carrying a <reply/> element puts the replied-to message
-  id (reply_to_message_id) and text (reply_to_text) on the MessageEvent —
-  the text is the stanza body with the XEP-0428 quoted fallback stripped
-  when fallback markers exist (strip_fallback_content()), the raw body
-  otherwise; presence is checked on the raw XML because slixmpp
-  auto-vivifies msg["reply"] even when no <reply/> element is on the wire;
-  an aesgcm:// URL anywhere in the body nulls reply_to_text (the XEP-0454
-  key must never reach the LLM); no <reply/> element -> both fields None;
+  id (reply_to_message_id, the <reply/> id) and the QUOTED text of the
+  replied-to message (reply_to_text — the XEP-0428 fallback body via
+  get_fallback_body()) on the MessageEvent; reply_to_text is None when the
+  sender sent no XEP-0428 fallback (the raw body is the reply's own text and
+  is deliberately not used); presence is checked on the raw XML because
+  slixmpp auto-vivifies msg["reply"] even when no <reply/> element is on the
+  wire; an aesgcm:// URL anywhere in the body nulls reply_to_text (the
+  XEP-0454 key must never reach the LLM); no <reply/> element -> both fields
+  None. Orchestrator ruling (TASK-22 follow-up): fastfinge@7e627d9 uses
+  strip_fallback_content(), which returns the body with the quote REMOVED
+  (the reply's own new text) — an upstream semantic slip we do not port
+  bug-for-bug (decision-2: we adapt);
 * outbound: send()'s reply_to is wired through _send_text(); ONLY the first
   chunk threads, via the xep_0461 plugin's make_reply() (reply to = the
   resolved recipient, reply id = reply_to, NO fallback/quoted text — the
@@ -443,8 +448,10 @@ def test_connect_continues_when_xep_0461_missing(adapter_factory, monkeypatch, c
 
 def test_inbound_reply_with_fallback_markers(adapter_factory, monkeypatch):
     """A stanza with <reply/> AND XEP-0428 fallback markers puts the
-    replied-to message id and the fallback-stripped text
-    (strip_fallback_content()) on the event."""
+    replied-to message id and the QUOTED text of the replied-to message
+    (get_fallback_body() — the XEP-0428 fallback portion of the body) on the
+    event, per the hermes contract (reply_to_text = text of the replied-to
+    message, rendered by the gateway as a 'Replying to:' pointer)."""
     inst = adapter_factory()
     quoted = "> Bob:\n> original question\n"
     body_text = quoted + "my answer"
@@ -453,19 +460,43 @@ def test_inbound_reply_with_fallback_markers(adapter_factory, monkeypatch):
     assert len(events) == 1
     ev = events[0]
     assert ev.reply_to_message_id == "orig-123"
-    assert ev.reply_to_text == "my answer"
+    assert ev.reply_to_text == quoted
 
 
-def test_inbound_reply_without_fallback_markers_raw_body(adapter_factory, monkeypatch):
-    """A stanza with <reply/> but NO XEP-0428 fallback markers falls back to
-    the raw body for reply_to_text."""
+def test_inbound_reply_text_is_quoted_not_own_text(adapter_factory, monkeypatch):
+    """Explicit pin of the orchestrator ruling: with fallback markers present,
+    reply_to_text must be the QUOTED (replied-to) text, NOT the reply's own
+    new text — strip_fallback_content() would return the own text and make
+    the gateway render 'Replying to:' pointing at the user's own new message.
+    fastfinge@7e627d9 has that upstream slip; we do not port it bug-for-bug
+    (decision-2). The own text still reaches the LLM as the event text."""
+    inst = adapter_factory()
+    quoted = "> Bob:\n> original question\n"
+    own_text = "my answer"
+    body_text = quoted + own_text
+    msg = _make_inbound(_reply_inner_xml(body_text, "orig-999", DM_FULL, quoted=quoted))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-999"
+    assert ev.reply_to_text == quoted
+    assert ev.reply_to_text != own_text, "reply_to_text must not be the reply's own new text"
+    assert own_text in ev.text  # the own text is still delivered as the message text
+
+
+def test_inbound_reply_without_fallback_markers_text_none(adapter_factory, monkeypatch):
+    """A stanza with <reply/> but NO XEP-0428 fallback markers: no quoted text
+    is available, so reply_to_text is None (the raw body is the reply's own
+    text and is deliberately not used — the gateway then skips the reply
+    pointer) — while reply_to_message_id is still extracted from the
+    <reply/> id."""
     inst = adapter_factory()
     msg = _make_inbound(_reply_inner_xml("plain reply no markers", "orig-456", DM_FULL))
     events = _feed(inst, monkeypatch, msg)
     assert len(events) == 1
     ev = events[0]
     assert ev.reply_to_message_id == "orig-456"
-    assert ev.reply_to_text == "plain reply no markers"
+    assert ev.reply_to_text is None
 
 
 def test_inbound_reply_aesgcm_guard_nulls_text(adapter_factory, monkeypatch):
