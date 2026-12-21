@@ -2888,6 +2888,10 @@ class XMPPAdapter(BasePlatformAdapter):
             body = msg.get("body", "").strip()
             logger.debug("XMPP: _on_message body=%r has_encrypted check next", body)
             encrypted = False
+            # Reply-context extraction source (XEP-0461 + OMEMO): the wire
+            # stanza by default; switched to the decrypted stanza when OMEMO
+            # decryption succeeds below — the two are never mixed.
+            reply_source = msg
 
             # Only attempt OMEMO decryption if the stanza actually contains an
             # OMEMO <encrypted> payload. If OMEMO is enabled but the message is
@@ -2902,6 +2906,11 @@ class XMPPAdapter(BasePlatformAdapter):
             if omemo is not None and self.omemo_enabled and has_encrypted:
                 try:
                     decrypted, _device_info = await omemo.decrypt_message(msg)
+                    # Decryption succeeded: the decrypted payload is
+                    # AEAD-authenticated (OMEMO), so the reply context is
+                    # extracted from the decrypted stanza, never from the
+                    # wire stanza.
+                    reply_source = decrypted
                     body_text = str(decrypted.get("body", "") or "").strip()
                     if body_text and body_text != body:
                         body = body_text
@@ -3182,44 +3191,66 @@ class XMPPAdapter(BasePlatformAdapter):
                     if origin_el is not None and origin_el.get("id"):
                         event_message_id = f"origin:{origin_el.get('id')}"
                         break
-            # TASK-22 / XEP-0461: extract the reply context (replied-to message
-            # id + quoted text) from the stanza onto the event for gateway
-            # context injection. Best-effort, wrapped in try/except pass like
-            # fastfinge@7e627d9: the xep_0461 stanza plugin is optional, and
-            # slixmpp auto-vivifies msg["reply"] even when no <reply/> element
-            # is on the wire — presence is therefore checked on the raw XML.
-            # The <reply/> element carries no body of its own per XEP-0461
-            # (Reply.interfaces == {"id", "to"}); the text is the QUOTED
-            # portion of the stanza body — the XEP-0428 fallback body
+            # XEP-0461: extract the reply context (replied-to message id +
+            # quoted text) from the stanza onto the event for gateway context
+            # injection. Best-effort, wrapped in try/except pass: the xep_0461
+            # stanza plugin is optional, and slixmpp auto-vivifies
+            # msg["reply"] even when no <reply/> element is on the wire —
+            # presence is therefore checked on the raw XML. The extraction
+            # source is reply_source: the DECRYPTED stanza when OMEMO
+            # decryption succeeded (AEAD-authenticated payload), the wire
+            # stanza otherwise — never mixed, so an unauthenticated
+            # cleartext <reply/> riding next to an OMEMO payload cannot
+            # inject a quote. The <reply/> element carries no body of its own
+            # per XEP-0461 (Reply.interfaces == {"id", "to"}); the text is the
+            # QUOTED portion of the stanza body — the XEP-0428 fallback body
             # (get_fallback_body()), i.e. the text of the REPLIED-TO message,
-            # which is what the hermes contract
-            # documents reply_to_text as (gateway/platforms/event.py) and what
-            # the gateway renders as a 'Replying to:' pointer
-            # (gateway/run_inbound.py). When the sender included no XEP-0428
-            # fallback there is no quoted text available, so reply_to_text
-            # stays None (the gateway then skips the pointer) — we deliberately
-            # do NOT fall back to the raw body, which is the reply's own text.
-            # Orchestrator ruling (TASK-22 follow-up): fastfinge@7e627d9 uses
-            # strip_fallback_content() here, which returns the body with the
-            # quote REMOVED (the reply's own new text) — an upstream semantic
-            # slip we do not port bug-for-bug (decision-2: we adapt).
+            # which is what the hermes contract documents reply_to_text as
+            # (gateway/platforms/event.py) and what the gateway renders as a
+            # 'Replying to:' pointer (gateway/run_inbound.py). When the sender
+            # included no XEP-0428 fallback there is no quoted text available,
+            # so reply_to_text stays None (the gateway then skips the pointer)
+            # — we deliberately do NOT fall back to the raw body, which is the
+            # reply's own text.
             reply_to_message_id: Optional[str] = None
             reply_to_text: Optional[str] = None
             try:
-                if msg.xml.find("{urn:xmpp:reply:0}reply") is not None:
-                    reply_elem = msg.get("reply")
+                if reply_source.xml.find("{urn:xmpp:reply:0}reply") is not None:
+                    reply_elem = reply_source.get("reply")
                     if reply_elem is not None:
                         reply_to_message_id = reply_elem.get("id")
                         quoted = reply_elem.get_fallback_body()
                         reply_to_text = quoted if quoted else None
             except Exception:
                 pass
-            # XEP-0454: an aesgcm:// URL carries its AES-256-GCM key in the URL
-            # fragment — never route key-bearing text to the LLM through the
-            # reply context (guard entered fastfinge at f5f25fc; the reply
-            # extraction itself is fastfinge@7e627d9).
-            if reply_to_text and "aesgcm://" in body.lower():
+            # XEP-0454 §3/§7: an aesgcm:// URL carries its AES-256-GCM key in
+            # the URL fragment and must never reach the LLM through the reply
+            # context. The quote is taken only from the wire plaintext body or
+            # from the GCM-authenticated decrypted stanza (OMEMO AEAD
+            # verification), and the guard checks the quote itself — an
+            # aesgcm:// URL in the reply's OWN text (outside the quoted
+            # fallback region) does not null the quote.
+            if reply_to_text and "aesgcm://" in reply_to_text.lower():
                 reply_to_text = None
+            # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
+            # room-assigned stanza-id, never on the stanza id attribute;
+            # without one the message cannot be replied to, so the override is
+            # "" (core do-not-quote semantics) and the send goes out
+            # unthreaded (reply_to="" is falsy at the threading gate).
+            # Non-groupchat events keep the None default (anchor =
+            # message_id).
+            reply_anchor_override: Optional[str] = None
+            if is_groupchat:
+                reply_anchor_override = (
+                    self._room_assigned_stanza_id(msg, room_bare) or ""
+                )
+                if not reply_anchor_override:
+                    logger.debug(
+                        "XMPP: room %s assigned no XEP-0359 stanza-id to the"
+                        " message from %s; any reply goes out unthreaded",
+                        room_bare,
+                        nick,
+                    )
             event = MessageEvent(
                 text=display_text,
                 message_type=msg_type,
@@ -3229,6 +3260,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 media_types=media_types,
                 metadata={},
                 message_id=event_message_id,
+                reply_anchor_override=reply_anchor_override,
                 reply_to_message_id=reply_to_message_id,
                 reply_to_text=reply_to_text,
             )

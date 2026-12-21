@@ -25,12 +25,23 @@ Pinned contract:
   sender sent no XEP-0428 fallback (the raw body is the reply's own text and
   is deliberately not used); presence is checked on the raw XML because
   slixmpp auto-vivifies msg["reply"] even when no <reply/> element is on the
-  wire; an aesgcm:// URL anywhere in the body nulls reply_to_text (the
-  XEP-0454 key must never reach the LLM); no <reply/> element -> both fields
-  None. Orchestrator ruling (TASK-22 follow-up): fastfinge@7e627d9 uses
-  strip_fallback_content(), which returns the body with the quote REMOVED
-  (the reply's own new text) — an upstream semantic slip we do not port
-  bug-for-bug (decision-2: we adapt);
+  wire; the extraction source is the DECRYPTED stanza when OMEMO decryption
+  succeeded (AEAD-authenticated payload), the wire stanza otherwise — never
+  mixed — and a stanza whose decryption fails is dropped with NO event
+  dispatched; an aesgcm:// URL inside the QUOTED text nulls reply_to_text
+  (XEP-0454: the URL fragment is the AES-256-GCM key — it must never reach
+  the LLM), while one in the reply's own text outside the quoted region does
+  NOT (the guard scans the exact transmitted quote); no <reply/> element ->
+  both fields None; groupchat events additionally carry reply_anchor_override
+  = the room-assigned XEP-0359 stanza-id (by == the room bare JID exactly,
+  direct children only), "" when the room assigned none (core do-not-quote
+  semantics: the message cannot be replied to, so the send goes out
+  unthreaded), and None for non-groupchat events (XEP-0461 §4.1: a room
+  reply anchors on the room-assigned stanza-id, never the stanza id
+  attribute). fastfinge@7e627d9 uses strip_fallback_content() here, which
+  returns the body with the quote REMOVED (the reply's own new text) — an
+  upstream semantic slip we do not port bug-for-bug; we extract the quoted
+  fallback text instead;
 * outbound: send()'s reply_to is wired through _send_text(); ONLY the first
   chunk threads, via the xep_0461 plugin's make_reply() (reply id = reply_to,
   NO fallback/quoted text — per XEP-0461 the <reply/> element carries only
@@ -272,6 +283,40 @@ class _FakeOmemoFail:
         self.encrypt_calls.append(
             {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
         )
+        return None, ["no OMEMO devices"]
+
+
+class _FakeOmemoDecrypt:
+    """Stand-in for the slixmpp-omemo plugin whose decrypt_message SUCCEEDS:
+    returns a prebuilt DECRYPTED stanza (independent of the wire stanza, like
+    the installed slixmpp-omemo) plus device info."""
+
+    def __init__(self, decrypted):
+        self._decrypted = decrypted
+        self.decrypt_calls = []
+
+    async def decrypt_message(self, msg):
+        self.decrypt_calls.append(msg)
+        return self._decrypted, {"device_id": 7}
+
+
+class _FakeOmemoDecryptFail:
+    """Stand-in whose decrypt_message RAISES (undecryptable stanza); mirrors
+    the adapter's recovery-notice seams (build_recovery_message /
+    encrypt_message)."""
+
+    def __init__(self):
+        self.decrypt_calls = []
+        self.recovery_calls = []
+
+    async def decrypt_message(self, msg):
+        self.decrypt_calls.append(msg)
+        raise RuntimeError("simulated decryption failure")
+
+    async def build_recovery_message(self, sender_bare, text):
+        self.recovery_calls.append((sender_bare, text))
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
         return None, ["no OMEMO devices"]
 
 
@@ -805,3 +850,215 @@ def test_enqueued_id_recorded_only_after_successful_send(adapter_factory):
     # TASK-23 interop: the enqueued reply stanza is retractable like any send.
     assert reply_id in inst._retractable_ids[DM_BARE]
     assert first_id in inst._retractable_ids[DM_BARE]
+
+
+# ----------------------------------------------------------------------
+# F1: groupchat reply anchor (XEP-0461 §4.1 + XEP-0359)
+# ----------------------------------------------------------------------
+
+
+def test_inbound_groupchat_reply_anchor_is_room_stanza_id(adapter_factory, monkeypatch):
+    """A groupchat event anchors its reply on the ROOM-ASSIGNED XEP-0359
+    stanza-id (by == the room bare JID exactly, direct children only), NOT on
+    the stanza id attribute — event.message_id keeps its existing semantics
+    (the stanza id attribute) untouched."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
+    inner = (
+        f"<body>{_xml_escape('hello room')}</body>"
+        f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="S1"/>'
+    )
+    msg = _make_inbound(inner, stanza_id="m1", msg_type="groupchat", sender=f"{ROOM}/alice")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.message_id == "m1"
+    assert ev.reply_anchor_override == "S1"
+
+
+def test_inbound_groupchat_without_stanza_id_anchor_empty_string(adapter_factory, monkeypatch):
+    """When the room assigned no XEP-0359 stanza-id, the groupchat reply
+    anchor is EXACTLY "" (core do-not-quote semantics: the message cannot be
+    replied to per XEP-0461 §4.1, so the send goes out unthreaded) — not
+    None."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}
+    msg = _make_inbound(
+        f"<body>{_xml_escape('hello room')}</body>",
+        stanza_id="m2", msg_type="groupchat", sender=f"{ROOM}/alice",
+    )
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_anchor_override == ""
+    assert ev.reply_anchor_override is not None
+
+
+def test_inbound_dm_reply_anchor_none(adapter_factory, monkeypatch):
+    """Non-groupchat events keep the None default (the core derives the reply
+    anchor from message_id) — even when the DM stanza carries a stanza-id
+    element."""
+    inst = adapter_factory()
+    inner = (
+        f"<body>{_xml_escape('hello')}</body>"
+        f'<stanza-id xmlns="urn:xmpp:sid:0" by="{DM_BARE}" id="S5"/>'
+    )
+    msg = _make_inbound(inner, stanza_id="d1")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    assert events[0].reply_anchor_override is None
+
+
+def test_inbound_groupchat_resourced_stanza_id_by_ignored(adapter_factory, monkeypatch):
+    """A stanza-id whose `by` is a RESOURCED JID (room/nick) is not the
+    room's own assignment — XEP-0359 `by` must equal the room bare JID
+    exactly — so it is ignored and the anchor stays ""."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}
+    inner = (
+        f"<body>{_xml_escape('hello room')}</body>"
+        f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}/alice" id="S9"/>'
+    )
+    msg = _make_inbound(inner, stanza_id="m3", msg_type="groupchat", sender=f"{ROOM}/alice")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    assert events[0].reply_anchor_override == ""
+
+
+def test_outbound_room_reply_to_stanza_id_threads_first_chunk(adapter_factory):
+    """Outbound groupchat send with reply_to = the room-assigned stanza-id:
+    the FIRST chunk is a groupchat message to the room bare JID whose
+    <reply/> carries id=S1 and NO to attribute (the XEP-0461 §4.1 anchor);
+    later chunks are plain follow-ups with no reply element."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._muc_rooms = {ROOM}
+    chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
+    chunk2 = "y" * 100
+    result = _run(inst.send(ROOM, chunk1 + chunk2, reply_to="S1"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    assert len(threads.calls) == 1, "exactly one chunk may thread"
+    call = threads.calls[0]
+    assert call["reply_id"] == "S1"
+    assert call["kwargs"]["mto"] == ROOM
+    assert call["kwargs"]["mtype"] == "groupchat"
+
+    assert len(inst.client.sent) == 2
+    first, second = inst.client.sent
+    assert first.mtype == "groupchat"
+    assert first.mto == ROOM, "addressed to the room bare JID"
+    assert first.fields["reply"] == {"id": "S1"}, "groupchat reply omits the to hint"
+    assert first.fields.get("body") == chunk1
+    assert "reply" not in second.fields
+    assert second.fields.get("body") == chunk2
+
+
+def test_outbound_room_reply_to_empty_string_unthreaded(adapter_factory):
+    """reply_to="" (the room assigned no stanza-id, so the core's reply
+    anchor is the do-not-quote empty string) is falsy at the threading gate:
+    NO chunk carries a <reply/> element — the send goes out unthreaded."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._muc_rooms = {ROOM}
+    result = _run(inst.send(ROOM, "hello room", reply_to=""))
+    assert result.success is True, f"send failed: {result.error}"
+    assert threads.calls == []
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert sent.mtype == "groupchat"
+    assert "reply" not in sent.fields
+
+
+# ----------------------------------------------------------------------
+# F2: quote confidentiality (XEP-0454 + OMEMO)
+# ----------------------------------------------------------------------
+
+
+def test_inbound_reply_aesgcm_in_own_text_keeps_quote(adapter_factory, monkeypatch):
+    """No over-blocking: an aesgcm:// URL in the reply's OWN text — OUTSIDE
+    the quoted XEP-0428 fallback region — does NOT null reply_to_text; the
+    guard scans the exact transmitted quote, not the whole body. (The
+    fragment is deliberately invalid so the media download path returns
+    before any network I/O.)"""
+    inst = adapter_factory()
+    quoted = "> Bob:\n> original question\n"
+    own_text = "my answer, see aesgcm://example.com/f#abc"
+    body_text = quoted + own_text
+    msg = _make_inbound(_reply_inner_xml(body_text, "orig-555", DM_FULL, quoted=quoted))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-555"
+    assert ev.reply_to_text == quoted
+
+
+def test_inbound_omemo_reply_extracted_from_decrypted_stanza(adapter_factory, monkeypatch):
+    """When OMEMO decryption succeeds, the reply context is extracted from
+    the DECRYPTED stanza (its body + <reply/> live in the AEAD-authenticated
+    payload), never from the wire stanza — and the wire stanza itself is
+    left unmodified."""
+    quoted = "> Bob:\n> secret question\n"
+    own_text = "secret answer"
+    decrypted = _make_inbound(
+        _reply_inner_xml(quoted + own_text, "orig-777", DM_FULL, quoted=quoted),
+        stanza_id="dec-1",
+    )
+    omemo = _FakeOmemoDecrypt(decrypted)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    wire_inner = (
+        "<body>This message is OMEMO encrypted.</body>"
+        '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+    )
+    wire = _make_inbound(wire_inner, stanza_id="w1")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-777"
+    assert ev.reply_to_text == quoted
+    assert own_text in ev.text  # the event text is the decrypted body
+    # The wire stanza is NOT modified by the extraction.
+    assert wire.xml.find(f"{{{REPLY_NS}}}reply") is None
+    assert wire.get("body") == "This message is OMEMO encrypted."
+
+
+def test_inbound_mixed_stanza_wire_reply_ignored_fail_closed(adapter_factory, monkeypatch):
+    """Fail-closed mix: the wire stanza carries BOTH an OMEMO encrypted
+    payload AND a cleartext body with <reply/> + fallback whose quoted region
+    contains an aesgcm:// key URL. Decryption succeeds, so the extraction
+    source is the DECRYPTED stanza — the unauthenticated wire reply is
+    ignored: reply_to_text is None and no aesgcm fragment reaches the event
+    text or the reply context."""
+    wire_quoted = "> Bob:\n> see aesgcm://example.com/f#abc\n"
+    wire_body = wire_quoted + "wire own text"
+    decrypted = _make_inbound("<body>secret decrypted text</body>", stanza_id="dec-2")
+    omemo = _FakeOmemoDecrypt(decrypted)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    wire_inner = (
+        _reply_inner_xml(wire_body, "wire-reply-1", DM_FULL, quoted=wire_quoted)
+        + '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+    )
+    wire = _make_inbound(wire_inner, stanza_id="w2")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id is None, "wire reply ignored: source = decrypted stanza"
+    assert ev.reply_to_text is None
+    assert "aesgcm" not in ev.text
+    assert "aesgcm" not in (ev.reply_to_text or "")
+
+
+def test_inbound_omemo_decrypt_failure_drops_stanza(adapter_factory, monkeypatch):
+    """An OMEMO payload that FAILS to decrypt drops the stanza entirely: no
+    event is dispatched (the ciphertext must never reach the agent), and the
+    recovery path runs (session re-establishment notice)."""
+    omemo = _FakeOmemoDecryptFail()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()  # the recovery notice is built via the client
+    wire_inner = (
+        "<body>This message is OMEMO encrypted.</body>"
+        '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+    )
+    wire = _make_inbound(wire_inner, stanza_id="w3")
+    events = _feed(inst, monkeypatch, wire)
+    assert events == [], "no event may be dispatched for an undecryptable stanza"
+    assert len(omemo.decrypt_calls) == 1
+    assert omemo.recovery_calls == [(DM_BARE, "")]
