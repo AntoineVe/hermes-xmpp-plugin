@@ -690,6 +690,16 @@ class XMPPAdapter(BasePlatformAdapter):
                 self.client.register_plugin("xep_0444")  # Message Reactions (TASK-21)
             except Exception as exc:
                 logger.warning("XMPP: xep_0444 unavailable, reactions disabled: %s", exc)
+            # TASK-22: XEP-0461 Message Replies (threaded replies).
+            # Optional capability: if this slixmpp lacks the plugin (its
+            # xep_0030 / xep_0428 deps are registered above / auto-loaded by
+            # register_plugin), keep connecting without reply threading
+            # rather than failing the whole connect (same pattern as
+            # xep_0424 / xep_0444 above).
+            try:
+                self.client.register_plugin("xep_0461")  # Message Replies (TASK-22)
+            except Exception as exc:
+                logger.warning("XMPP: xep_0461 unavailable, reply threading disabled: %s", exc)
 
             if self.omemo_enabled:
                 from hermes_constants import get_hermes_home
@@ -1047,8 +1057,10 @@ class XMPPAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        # reply_to is accepted for base-class compatibility but unused: XMPP has
-        # no reply-threading primitive wired into this adapter's delivery path.
+        # reply_to is the stanza id of the inbound message this send answers
+        # (base-class contract). TASK-22 / XEP-0461: it is wired through to
+        # _send_text(), which threads the FIRST chunk as a reply on the
+        # plaintext path when the xep_0461 plugin is available.
         logger.debug("XMPP: send() called chat_id=%s content=%r", chat_id, content[:80])
         if self.client is None:
             logger.error("XMPP: cannot send, client not connected")
@@ -1069,12 +1081,12 @@ class XMPPAdapter(BasePlatformAdapter):
         # fires only after the agent turn has settled.
         if recipient_bare in self._voice_reply_chats:
             if is_tool_progress:
-                return await self._send_text(recipient, text)
+                return await self._send_text(recipient, text, reply_to=reply_to)
             self._voice_reply_chats[recipient_bare]["text"] = text
             self._schedule_voice_reply(recipient_bare, recipient)
-            return await self._send_text(recipient, text)
+            return await self._send_text(recipient, text, reply_to=reply_to)
 
-        return await self._send_text(recipient, text)
+        return await self._send_text(recipient, text, reply_to=reply_to)
 
     @staticmethod
     def _is_tool_progress_message(
@@ -1235,7 +1247,19 @@ class XMPPAdapter(BasePlatformAdapter):
         self._correction_root.pop(recipient_bare, None)
         self._correction_fresh_id.pop(recipient_bare, None)
 
-    async def _send_text(self, recipient: JID, text: str) -> SendResult:
+    async def _send_text(self, recipient: JID, text: str, reply_to: Optional[str] = None) -> SendResult:
+        """Send ``text`` to ``recipient``, split into wire-sized chunks.
+
+        ``reply_to`` is the stanza id of the inbound message this send answers
+        (TASK-22 / XEP-0461, ported from fastfinge@7e627d9 and re-expressed on
+        our lineage): the FIRST chunk threads as a reply via the xep_0461
+        plugin's ``make_reply()`` when the chunk is emitted on the PLAINTEXT
+        path and the plugin is available; later chunks are always plain
+        follow-up messages. A chunk emitted via the OMEMO-encrypted path is
+        never threaded (see the loop below). The stanza id is recorded only
+        after each chunk's ``send()`` succeeded (PR #9 enqueue-time semantics),
+        reply stanzas included.
+        """
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
 
@@ -1258,8 +1282,44 @@ class XMPPAdapter(BasePlatformAdapter):
         last_msg_id: Optional[str] = None
         try:
             for i, chunk in enumerate(chunks):
-                msg = self.client.make_message(mto=recipient, mtype=mtype)
-                msg["body"] = chunk
+                omemo = self._omemo_plugin()
+                # Rooms never attempt OMEMO unless opted in (decision-1); DMs
+                # keep the existing opportunistic encrypt-when-possible path.
+                omemo_attempt = (
+                    omemo is not None and self.omemo_enabled and (not is_room or force_omemo)
+                )
+                # TASK-22 / XEP-0461 reply threading. ONLY the first chunk can
+                # thread, and ONLY when it is emitted on the PLAINTEXT path:
+                # * a chunk that goes out via the OMEMO-encrypted path is never
+                #   threaded — encrypt_message() clears the stanza payload (it
+                #   would wipe <reply/> exactly like it wipes <replace/> in
+                #   edit_message), and fastfinge's _send_encrypted does not
+                #   thread replies either;
+                # * when an OMEMO attempt FAILS on a non-forced chat and the
+                #   chunk falls back to the plaintext emission, the stanza is
+                #   built as a reply stanza at that emission point below (the
+                #   plain stanza built here fed the attempt and was never
+                #   sent).
+                # make_reply is called WITHOUT fallback/quoted text: the
+                # <reply/> element carries only id/to, no body content
+                # (decision-6 / decision-17). The plugin is accessed through
+                # _xep_0461_plugin() (client.plugin.get) rather than the
+                # deprecated client["xep_0461"] accessor.
+                thread_plugin = None
+                if i == 0 and reply_to:
+                    thread_plugin = self._xep_0461_plugin()
+                    if thread_plugin is None:
+                        logger.debug(
+                            "XMPP: reply_to set but xep_0461 unavailable; chunk 1 sent unthreaded"
+                        )
+                if thread_plugin is not None and not omemo_attempt:
+                    msg = thread_plugin.make_reply(
+                        str(recipient), reply_to,
+                        mto=str(recipient), mbody=chunk, mtype=mtype,
+                    )
+                else:
+                    msg = self.client.make_message(mto=recipient, mtype=mtype)
+                    msg["body"] = chunk
                 msg["id"] = self.client.new_id()
                 last_msg_id = msg["id"]
                 # PR #9 last blocking finding (round 5): the chunk id is NOT
@@ -1273,10 +1333,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 # "composing" indicator, that is a known gap (see the follow-up
                 # comment at the end of this method).
 
-                omemo = self._omemo_plugin()
-                # Rooms never attempt OMEMO unless opted in (decision-1); DMs
-                # keep the existing opportunistic encrypt-when-possible path.
-                if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
+                if omemo_attempt:
                     try:
                         # Match slixmpp-omemo echo client: set explicit to/from on the stanza
                         msg.set_to(recipient)
@@ -1307,6 +1364,15 @@ class XMPPAdapter(BasePlatformAdapter):
                             # Record the id only now: the chunk was successfully
                             # ENQUEUED (PR #9 round 5, enqueue-time semantics).
                             self._record_enqueued_id(recipient_bare, encrypted)
+                            if i == 0 and reply_to and thread_plugin is not None:
+                                # TASK-22: threading is plaintext-path only —
+                                # this chunk went out OMEMO-encrypted, so it is
+                                # sent unthreaded (documented choice, see the
+                                # code comment at the top of the loop and the
+                                # README XEP-0461 section).
+                                logger.debug(
+                                    "XMPP: reply_to set but chunk 1 goes out OMEMO-encrypted; sent unthreaded"
+                                )
                             logger.debug("XMPP: OMEMO message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                             if i < len(chunks) - 1:
                                 await asyncio.sleep(0.2)
@@ -1333,6 +1399,19 @@ class XMPPAdapter(BasePlatformAdapter):
                         "opt-in via XMPP_ROOM_OMEMO=true)",
                         recipient_bare,
                     )
+                if i == 0 and reply_to and omemo_attempt and thread_plugin is not None:
+                    # TASK-22: an OMEMO encryption was attempted for this chunk
+                    # and failed (non-forced chat), so it falls back to the
+                    # plaintext emission after all — build the reply stanza
+                    # here. The plain stanza built at the top of the loop fed
+                    # the attempt and was never sent; the fresh id below is
+                    # recorded only after send() succeeds (PR #9 semantics).
+                    msg = thread_plugin.make_reply(
+                        str(recipient), reply_to,
+                        mto=str(recipient), mbody=chunk, mtype=mtype,
+                    )
+                    msg["id"] = self.client.new_id()
+                    last_msg_id = msg["id"]
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
                 # Record the id only now: the chunk was successfully ENQUEUED.
@@ -3075,6 +3154,32 @@ class XMPPAdapter(BasePlatformAdapter):
                     if origin_el is not None and origin_el.get("id"):
                         event_message_id = f"origin:{origin_el.get('id')}"
                         break
+            # TASK-22 / XEP-0461: extract the reply context (replied-to message
+            # id + text) from the stanza onto the event for gateway context
+            # injection. Best-effort, wrapped in try/except pass like
+            # fastfinge@7e627d9: the xep_0461 stanza plugin is optional, and
+            # slixmpp auto-vivifies msg["reply"] even when no <reply/> element
+            # is on the wire — presence is therefore checked on the raw XML.
+            # The <reply/> element itself carries no body (decision-6 /
+            # decision-17); the text comes from the stanza body, XEP-0428
+            # fallback-stripped when fallback markers exist, raw body
+            # otherwise.
+            reply_to_message_id: Optional[str] = None
+            reply_to_text: Optional[str] = None
+            try:
+                if msg.xml.find("{urn:xmpp:reply:0}reply") is not None:
+                    reply_elem = msg.get("reply")
+                    if reply_elem is not None:
+                        reply_to_message_id = reply_elem.get("id")
+                        stripped = reply_elem.strip_fallback_content()
+                        reply_to_text = stripped if stripped else msg.get("body")
+            except Exception:
+                pass
+            # XEP-0454: an aesgcm:// URL carries its AES-256-GCM key in the URL
+            # fragment — never route key-bearing text to the LLM through the
+            # reply context (fastfinge@7e627d9 guard).
+            if reply_to_text and "aesgcm://" in body.lower():
+                reply_to_text = None
             event = MessageEvent(
                 text=display_text,
                 message_type=msg_type,
@@ -3084,6 +3189,8 @@ class XMPPAdapter(BasePlatformAdapter):
                 media_types=media_types,
                 metadata={},
                 message_id=event_message_id,
+                reply_to_message_id=reply_to_message_id,
+                reply_to_text=reply_to_text,
             )
 
             # PR #1 review B1/B2 + counter-review B4 + final review
@@ -3172,6 +3279,20 @@ class XMPPAdapter(BasePlatformAdapter):
             return None
         try:
             return self.client.plugin.get("xep_0444", None)
+        except Exception:
+            return None
+
+    def _xep_0461_plugin(self) -> Any:
+        """The loaded slixmpp xep_0461 plugin, or None when not registered.
+
+        TASK-22: used by _send_text() for outbound reply threading. Accessed
+        via client.plugin.get — the deprecated client["xep_0461"] accessor
+        (which returns False, not None, when unloaded) is deliberately avoided.
+        """
+        if self.client is None:
+            return None
+        try:
+            return self.client.plugin.get("xep_0461", None)
         except Exception:
             return None
 

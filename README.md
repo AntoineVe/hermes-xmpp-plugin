@@ -22,6 +22,7 @@ This repository IS a Hermes plugin: the plugin manifest (`plugin.yaml`), the ada
 - [Voice and Audio](#voice-and-audio)
 - [Avatar](#avatar)
 - [Read Receipts (Chat Markers)](#read-receipts-chat-markers)
+- [Threaded Replies (XEP-0461)](#threaded-replies-xep-0461)
 - [Inbound Images and Files](#inbound-images-and-files)
 - [Typing Indicator](#typing-indicator)
 - [Streaming Behavior](#streaming-behavior)
@@ -36,6 +37,7 @@ This repository IS a Hermes plugin: the plugin manifest (`plugin.yaml`), the ada
 - XEP-0333 read receipts / chat markers
 - XEP-0444 message reactions (👀 while processing, ✅/❌ on completion)
 - XEP-0424 message retraction (delete a previously sent message; DMs only)
+- XEP-0461 threaded replies (inbound reply context + outbound reply threading)
 - XEP-0066 / XEP-0363 inbound images, files, and voice messages
 - `aesgcm://` OMEMO media sharing decryption
 - XEP-0084 avatar publishing
@@ -228,6 +230,15 @@ On connect the adapter checks the server's current avatar and only publishes whe
 ## Read Receipts (Chat Markers)
 
 The adapter supports XEP-0333 Chat Markers. When a client such as Conversations sends a markable message, the bot replies with a `displayed` marker after processing it, which gives you the second checkmark in Conversations.
+
+## Threaded Replies (XEP-0461)
+
+The adapter supports XEP-0461 message replies (threaded replies), ported from the fastfinge lineage:
+
+- **Inbound:** when a message carries a `<reply/>` element, the adapter extracts the replied-to message id and a text snippet onto the Hermes `MessageEvent` (`reply_to_message_id` / `reply_to_text`) so the gateway can inject the reply context into the prompt. The snippet is the stanza body with the XEP-0428 quoted-fallback range stripped when fallback markers are present, otherwise the raw body. If the body contains an `aesgcm://` URL, the snippet is dropped entirely — an `aesgcm://` fragment carries the AES-256-GCM key and must never reach the LLM.
+- **Outbound:** the gateway's `reply_to` (the stanza id of the message being answered) is honored by `send()`: the **first** chunk of a reply threads via the xep_0461 plugin's `make_reply()`, later chunks go out as plain follow-up messages. The `<reply/>` element carries only `id`/`to` — no quoted fallback text is added (consistent with decision-6/decision-17: metadata elements carry no body content).
+- The xep_0461 slixmpp plugin is **optional**: if it is unavailable, the bot connects and sends normally, just without reply threading (a warning is logged at connect, and outbound sends fall back to plain stanzas with a debug log).
+- **OMEMO note:** reply threading happens on the plaintext path only. A chunk emitted OMEMO-encrypted is sent unthreaded — slixmpp-omemo's `encrypt_message()` clears the stanza payload (it would wipe `<reply/>` the same way it wipes `<replace/>` on XEP-0308 corrections), and the fastfinge encrypted path does not thread replies either. On a non-forced chat where an OMEMO attempt fails and the chunk falls back to plaintext, the chunk is threaded at that plaintext emission. Forced-OMEMO (fail-closed) DMs are unaffected: the message is still sent encrypted, just without the reply thread.
 
 ## Inbound Images and Files
 
