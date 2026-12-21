@@ -35,6 +35,10 @@ Document de référence décrivant le processus de revue ciblée déjà utilisé
 8. Pour toute clôture avec publication, suivre la section « Clôture avec mandats permanents bornés » ci-dessous ; elle distingue les mandats permanents de push et de commentaire, leurs opt-outs et les contrôles SHA applicables.
 
 
+## Style de rédaction des publications
+
+Règle de rédaction (détails dans `AGENTS.md`, section « Rédaction des commentaires de forge (PR, tickets) ») : tout commentaire Gitea de PR ou de ticket, tout corps de PR et toute synthèse de revue s'écrit en **français clair et synthétique**, compréhensible sans lire le code — pas de jargon technique, le détail technique va dans le code documenté. Chaque commit poussé dans une PR peut être accompagné d'un commentaire de ce style. Aucun secret, token ou donnée personnelle dans les publications.
+
 ## Corrections mineures lors d'une revue (decision-8)
 
 La décision [decision-8](<../../../decisions/decision-8 - Autorisation-par-défaut-des-corrections-mineures-en-revue-de-PR-critères-cumulatifs-et-protocole.md>) fixe les critères cumulatifs, les exclusions et les garanties. Le présent guide en donne uniquement le mode opératoire.
