@@ -384,12 +384,19 @@ def _redact_aesgcm_urls(text: str) -> str:
     match and kept after the placeholder: the XEP-0454 key lives in the URL
     fragment, whose base64url alphabet (A-Z a-z 0-9 - _) never contains any
     of those characters, so trailing chars AFTER the fragment can be safely
-    kept outside the placeholder (OpenCode PR #15 comment 1708).
+    kept outside the placeholder (OpenCode PR #15 comment 1708). Caveat: the
+    rstrip may also move closers that belong to the URL itself (a bare IPv6
+    bracket host "aesgcm://[2001:db8::1]" redacts to "[media chiffre]]"; a
+    path ending in ) ] } likewise) — still safe for the key because the
+    base64url fragment never contains those characters; cosmetic only.
     """
     if not text:
         return text
 
     def _replace(match: re.Match) -> str:
+        # Divergence from _extract_url's narrower rstrip set (".,;:!?") is
+        # INTENTIONAL: redaction-only, secrecy-first — strip more closers so
+        # no key-bearing tail can leak. Do not "align" the two sets.
         url = match.group(0).rstrip(".,;:!?)]}\"'")
         return "[media chiffre]" + match.group(0)[len(url):]
 
@@ -3636,6 +3643,10 @@ class XMPPAdapter(BasePlatformAdapter):
         if not match:
             return None
         url = match.group(0)
+        # Divergence from _redact_aesgcm_urls' wider rstrip set
+        # (".,;:!?)]}\"'") is INTENTIONAL: this download-path extraction
+        # keeps more URL characters; redaction is the secrecy-first site.
+        # Do not "align" the two sets.
         return url.rstrip(".,;:!?")
 
     # -- Avatar --------------------------------------------------------------

@@ -107,6 +107,7 @@ def test_redact_aesgcm_urls_masks_ipv6_bracket_host_fully():
     redacted = adapter._redact_aesgcm_urls("aesgcm://[2001:db8::1]/i#SECRETKEY")
     assert redacted == "[media chiffre]"
     assert "SECRETKEY" not in redacted
+    assert "2001" not in redacted
 
 
 def test_redact_aesgcm_urls_masks_uppercase_scheme_fully():
@@ -145,6 +146,14 @@ def test_redact_aesgcm_urls_strips_closing_bracket_of_bare_ipv6_host():
     assert redacted == "[media chiffre]]"
     assert "#" not in redacted
     assert "2001" not in redacted
+
+
+def test_redact_aesgcm_urls_preserves_trailing_path_closer():
+    # Path ending in ")": the closer is stripped from the match and kept
+    # after the placeholder (it may belong to the URL itself — cosmetic
+    # only). Pins the current behavior.
+    redacted = adapter._redact_aesgcm_urls("aesgcm://h/p)")
+    assert redacted == "[media chiffre])"
 
 
 # --- _is_blocked_ssrf_url ----------------------------------------------------
