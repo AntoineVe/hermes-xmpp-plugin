@@ -36,7 +36,7 @@ Pinned contract:
   one in the reply's own text outside the quoted region does NOT null the
   quote (the guard scans the exact transmitted quote); every aesgcm:// URL
   is replaced by the placeholder [media chiffre] in the model-facing event
-  text in ALL cases (download success, download failure, oob-only, multiple
+  text in ALL cases (download success, download failure, multiple
   URLs); no <reply/> element ->
   both fields None; groupchat events additionally carry reply_anchor_override
   = the room-assigned XEP-0359 stanza-id (by == the room bare JID exactly,

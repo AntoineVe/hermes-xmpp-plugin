@@ -3325,9 +3325,9 @@ class XMPPAdapter(BasePlatformAdapter):
             # text in ALL cases — the URL fragment is the AES-256-GCM key.
             # This covers a failed media download (the raw body would
             # otherwise carry the key-bearing URL), residual occurrences
-            # after a successful download, voice transcripts, and URLs that
-            # only appear in oob. The internal raw body is not touched; logs
-            # redact via _log_safe_url / _redact_aesgcm_urls.
+            # after a successful download, and voice transcripts. The
+            # internal raw body is not touched; logs redact via
+            # _log_safe_url / _redact_aesgcm_urls.
             display_text = _redact_aesgcm_urls(display_text)
             event = MessageEvent(
                 text=display_text,
