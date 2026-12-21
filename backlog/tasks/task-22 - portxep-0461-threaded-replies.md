@@ -4,10 +4,10 @@ title: 'port(xep-0461): threaded replies'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T16:57:25Z'
+updated_date: '2026-12-21T18:54:03Z'
 field_updated_at:
   status: '2026-12-21T10:15:46.473Z'
-  content: '2026-12-21T16:57:25.004Z'
+  content: '2026-12-21T18:54:03.344Z'
 labels:
   - reconciliation
   - pr-draft
@@ -76,6 +76,8 @@ REVIEW R11/R12 RECORD (OpenCode comment 1690 on PR #15; corrections on branch po
 REVIEW R13 RECORD (OpenCode PR #15 comments 1701/1702/1703, implemented in commit 634c285): W1 — validated shared fallback span body[start:end] for quote extraction with overlap guard, omit-on-doubt; W2 — target/chain-scoped OMEMO protection for edits (XEP-0308) and retractions (XEP-0424), including after corrections; W3 — thread-break instead of a cleartext <reply/> to an OMEMO-received message. Suite: 239 tests passed, ruff clean. Reviewer APPROVED 0 blocking; verifier VERIFIED. NO MERGE — owner instruction: deliver without merging into main.
 
 REVIEW R13-POLISH / R14 RECORD (polish commit dc5261f on top of 634c285: single _THREAD_BROKEN_OMEMO_WARNING constant, single hoisted source_body read, 2 new tests, README scoping): reviewer r14 APPROVED 0 blocking / 4 non-blocking doc-only; verifier r14 VERIFIED — 241 tests passed, ruff clean. NO MERGE — owner instruction.
+
+REVIEW D20-REBASE RECORD (follow-up branch rebased onto new PR #15 head ad0c85c, OpenCode commits 6fb5b1c, 5d7979a, ad0c85c): only the aesgcm trailing-delimiter preservation + tests and the README decision-20 citation were ported as a new commit; the typed OMEMOActionRefusedError/callback idea from the Vibe follow-up branch was NOT ported per OpenCode PR #15 comment 1708 (do not port without agreement on the contract); suite 296+ tests passed at the new head ad0c85c; decision-20 stays proposed (flips to accepted only at the merge of PR #15); NO MERGE. Status head reference updated: dc5261f -> ad0c85c.
 <!-- SECTION:NOTES:END -->
 
 ## Comments
