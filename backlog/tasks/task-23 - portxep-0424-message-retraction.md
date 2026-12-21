@@ -4,10 +4,10 @@ title: 'port(xep-0424): message retraction'
 status: Done
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T00:47:04Z'
+updated_date: '2026-12-21T16:01:11Z'
 field_updated_at:
-  content: '2026-12-21T00:47:04.090Z'
   status: '2026-12-21T00:47:04.090Z'
+  content: '2026-12-21T16:01:11.141Z'
 labels:
   - reconciliation
   - pr-draft
@@ -88,4 +88,6 @@ Review fix round 2 (PR #12 review comment 1649, OpenCode; 3 blocking + 1 doc non
 Review fix round 3 (PR #12 comment 1652, owner-relecture follow-ups, NON-BLOCKING): N1 — refreshed the Drafted PR body (AC#3) block to the current state (XEP-0334 store hint citation, namespace urn:xmpp:message-retract:1, decision-17 accepted addendum to decision-6, B1/B2/B3 from comment 1649 included, commits 78410d8..1c90ef8 + this fix commit, review/verification status; counts 172 passed / 19 retraction tests at reviewed head 1c90ef8, 177 passed / 24 retraction tests with this round). N2 — added 5 eviction edge-case tests to tests/test_retraction.py for the _retractable_ids window (cap _RETRACTABLE_IDS_CAP=50): (a) exactly at CAP all ids retractable, CAP+1th send evicts the OLDEST and only it; (b) retraction of an evicted id refused (False), nothing on wire; (c) eviction of a correction fresh id prunes _correction_root_of consistently (no dangling mapping, resolution falls back to the id itself, retraction refused); (d) retraction of the newest id at a full window succeeds, window shrinks to CAP-1; (e) 2*CAP sends, window length stays equal to CAP. Validation: .venv/bin/python -m pytest tests -q -> 177 passed (172 + 5 new), 0 skipped; ruff check . -> clean. Committed on top of 1c90ef8 on port/xep-0424-retraction; NOT pushed, no merge, main untouched (AC#4). ACs stay unchecked, status stays In Progress.
 
 CLOSURE NOTE (2026-12-21): merged via PR #12 (branch port/xep-0424-retraction, 7 commits, head 228bcc9 = current main) with explicit owner approval. Suite 177 passed / ruff clean; reviewer APPROVED 0 findings (r1-r4); verifier VERIFIED; decision-17 accepted (XEP-0424 plaintext on OMEMO, addendum decision-6). 3 review blockers from PR #12 comment 1649 fixed: original-id retraction per XEP-0424 section 5, full chain invalidation, _session_ready gate. AC#4 satisfied: push/PR done WITH explicit owner approval (2026-12-21).
+
+CORRECTION RECORD (decision-19 accepted; OpenCode PR #15 comment 1690 corrections on branch port/xep-0461-threads, commits 062d697 + 7a17bfc + r12 fix): the passages above stating the XEP-0424 retraction is sent PLAINTEXT even on OMEMO-active DMs (the decision-6 scope FLAG bullet, the PR-draft OMEMO bullet citing decision-17, the round-1 F2 README clause, and the CLOSURE NOTE decision-17 accepted (XEP-0424 plaintext on OMEMO)) are SUPERSEDED. Per decision-19 (which partially replaces decision-17 §1): retractions (XEP-0424) on an OMEMO-protected target are REFUSED fail-closed — no plaintext stanza on the wire, explicit client warning, no silent local or remote change, reception of following messages unaffected. Editions (XEP-0308) remain OMEMO-encrypted or refused. decision-6 item 3 (XEP-0333 markers / chat-states) and decision-1/decision-7 are unchanged.
 <!-- SECTION:NOTES:END -->
