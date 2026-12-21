@@ -1,0 +1,654 @@
+"""GREEN pinning tests for backlog TASK-22 (XEP-0461 threaded replies).
+
+Covers the reconciled reply threading (adapter.py) ported from
+fastfinge@7e627d9 (inbound extraction + optional first-class plugin
+registration) and the fastfinge@d8390a7 outbound make_reply anchor — port B2
+of the reconciliation program (decision-2), re-expressed on our lineage
+(histories disjoint, decision-4). Upstream tests (fastfinge@eef531c
+tests/test_first_class_features.py) only list xep_0461 in a registration
+test, so these tests are written from the TASK-22 acceptance list in this
+repository's own harness style (tests/test_retraction.py /
+tests/test_reactions.py fakes).
+
+Pinned contract:
+* registration: xep_0461 is registered OPTIONALLY in connect() (same
+  try/except pattern as xep_0424 / xep_0444) — when the plugin is missing,
+  connect() CONTINUES and logs a warning;
+* inbound: a stanza carrying a <reply/> element puts the replied-to message
+  id (reply_to_message_id) and text (reply_to_text) on the MessageEvent —
+  the text is the stanza body with the XEP-0428 quoted fallback stripped
+  when fallback markers exist (strip_fallback_content()), the raw body
+  otherwise; presence is checked on the raw XML because slixmpp
+  auto-vivifies msg["reply"] even when no <reply/> element is on the wire;
+  an aesgcm:// URL anywhere in the body nulls reply_to_text (the XEP-0454
+  key must never reach the LLM); no <reply/> element -> both fields None;
+* outbound: send()'s reply_to is wired through _send_text(); ONLY the first
+  chunk threads, via the xep_0461 plugin's make_reply() (reply to = the
+  resolved recipient, reply id = reply_to, NO fallback/quoted text — the
+  <reply/> element carries only id/to per decision-6 / decision-17), and
+  ONLY on the plaintext emission path: a chunk emitted OMEMO-encrypted is
+  sent unthreaded (encrypt_message() clears the stanza payload;
+  fastfinge's _send_encrypted does not thread either), while a chunk whose
+  OMEMO attempt failed on a non-forced chat is threaded at its plaintext
+  fallback emission; plugin unavailable -> plain send with a debug log;
+* PR #9 enqueued-id semantics are preserved for reply stanzas: the stanza
+  id is recorded (last-sent id + retractable window) ONLY after the
+  stanza's send() succeeded — a reply stanza whose send() raises leaves the
+  previous last-sent id untouched.
+
+Environment: run with the repo .venv python (tests/conftest.py bootstraps
+the Hermes core source onto sys.path only for that interpreter). Under any
+other interpreter (e.g. system python3) this module skips cleanly. Async
+tests use ``asyncio.run`` wrappers because the .venv has no pytest-asyncio.
+"""
+
+import asyncio
+import logging
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
+
+import pytest
+
+pytest.importorskip("slixmpp")
+
+try:
+    import adapter
+except ImportError as exc:
+    pytest.skip(
+        f"adapter not importable in this interpreter ({exc}); run with the "
+        "repo .venv python (see the Hermes core bootstrap in tests/conftest.py)",
+        allow_module_level=True,
+    )
+
+from gateway.config import Platform
+from slixmpp import JID
+from slixmpp.plugins.xep_0428 import stanza as fallback_stanza
+from slixmpp.plugins.xep_0461 import stanza as reply_stanza
+from slixmpp.stanza import Message
+
+# The inbound tests parse real stanza XML (the way messages arrive from the
+# wire); slixmpp only binds stanza-plugin interfaces (msg["reply"], the
+# XEP-0428 "fallbacks") to parsed elements when the stanza plugins are
+# registered on the Message class FIRST, so register them at import time.
+fallback_stanza.register_plugins()
+reply_stanza.register_plugins()
+
+# The core Platform enum only resolves plugin platforms dynamically
+# (Platform._missing_) for bundled or runtime-registered plugins; "xmpp" is
+# neither inside the test process, so create the same pseudo-member the
+# platform registry would create when the plugin is enabled at runtime.
+if "xmpp" not in Platform._value2member_map_:
+    Platform._add_pseudo_member("xmpp")
+
+DM_FULL = "alice@example.com/home"
+DM_BARE = "alice@example.com"
+
+REPLY_NS = "urn:xmpp:reply:0"
+FALLBACK_NS = "urn:xmpp:fallback:0"
+
+# Generic outer body a fake OMEMO encrypt_message sets on the encrypted
+# stanza (mirrors tests/test_retraction.py).
+OMEMO_FALLBACK_BODY = "This message is OMEMO encrypted."
+
+DEFAULT_SECRETS = {
+    "XMPP_ALLOW_ALL_USERS": "true",
+    "XMPP_OMEMO_ENABLED": "false",
+    "XMPP_USER_JID": "hermes@example.com",
+    "XMPP_PASSWORD": "secret",
+}
+
+
+def _run(coro):
+    """Run a coroutine on a fresh event loop (no pytest-asyncio in the .venv)."""
+    return asyncio.run(coro)
+
+
+class FakeConfig:
+    """Minimal stand-in for the gateway PlatformConfig (only ``extra`` is read)."""
+
+    extra = {}
+
+
+def _secret_lut(mapping):
+    """Replacement for ``adapter._get_scoped_secret`` backed by a dict."""
+
+    def _fake(name, default=None, *args, **kwargs):
+        return mapping.get(name, default)
+
+    return _fake
+
+
+class _Recorder:
+    """Async stand-in for ``handle_message`` recording every inbound event."""
+
+    def __init__(self):
+        self.events = []
+
+    async def __call__(self, event):
+        self.events.append(event)
+
+
+class _FakeStanza:
+    """Stand-in for an outbound slixmpp Message stanza: records fields/send()."""
+
+    def __init__(self, client, mto, mtype):
+        self._client = client
+        self.mto = mto
+        self.mtype = mtype
+        self.fields = {}
+        self.sent = False
+        self.to = None
+        self.from_ = None
+
+    def __setitem__(self, key, value):
+        self.fields[key] = value
+
+    def __getitem__(self, key):
+        return self.fields.setdefault(key, {})
+
+    def set_to(self, jid):
+        self.to = jid
+
+    def set_from(self, jid):
+        self.from_ = jid
+
+    def send(self):
+        if self._client.fail_send:
+            # Test seam: simulate send() raising before the stanza is enqueued.
+            raise RuntimeError("simulated send() failure")
+        self.sent = True
+        self._client.sent.append(self)
+
+
+class _FakeClient:
+    """Offline stand-in for ClientXMPP for the send seams."""
+
+    def __init__(self, plugins=None):
+        self.sent = []
+        self.make_calls = 0
+        self._counter = 0
+        self.fail_send = False  # seam: when True, stanza.send() raises
+        self.boundjid = JID("bot@example.com/resource")
+        self.plugin = dict(plugins or {})
+
+    def make_message(self, mto=None, mtype=None):
+        self.make_calls += 1
+        return _FakeStanza(self, mto, mtype)
+
+    def new_id(self):
+        self._counter += 1
+        return f"fake-id-{self._counter}"
+
+    def __getitem__(self, name):
+        return self.plugin[name]
+
+
+class _FakeXep0461:
+    """Recording stand-in for the slixmpp xep_0461 plugin's make_reply().
+
+    Mirrors the real signature ``make_reply(reply_to, reply_id, **msg_kwargs)``
+    (msg_kwargs feed make_message: mto/mbody/mtype) and returns the stanza
+    WITHOUT sending, like slixmpp.
+    """
+
+    def __init__(self, client):
+        self._client = client
+        self.calls = []
+
+    def make_reply(self, reply_to, reply_id, **msg_kwargs):
+        self.calls.append(
+            {"reply_to": reply_to, "reply_id": reply_id, "kwargs": dict(msg_kwargs)}
+        )
+        stanza = _FakeStanza(self._client, msg_kwargs.get("mto"), msg_kwargs.get("mtype"))
+        stanza.fields["body"] = msg_kwargs.get("mbody")
+        stanza.fields["reply"] = {"to": reply_to, "id": reply_id}
+        return stanza
+
+
+class _FakeOmemo:
+    """Stand-in for the slixmpp-omemo plugin whose encrypt_message SUCCEEDS.
+
+    Returns an independent COPY of the stanza (like the installed
+    slixmpp-omemo) with a generic fallback body, mirroring
+    tests/test_retraction.py's _FakeOmemo.
+    """
+
+    def __init__(self):
+        self.encrypt_calls = []
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.encrypt_calls.append(
+            {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
+        )
+        encrypted = type(msg)(msg._client, msg.mto, msg.mtype)
+        encrypted.fields.update(msg.fields)
+        encrypted.fields["body"] = OMEMO_FALLBACK_BODY
+        return encrypted, []
+
+
+class _FakeOmemoFail:
+    """Stand-in whose encrypt_message FAILS (no devices): returns (None, errors)."""
+
+    def __init__(self):
+        self.encrypt_calls = []
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.encrypt_calls.append(
+            {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
+        )
+        return None, ["no OMEMO devices"]
+
+
+class _FakeConnectClient:
+    """Offline stand-in for ClientXMPP that drives connect() up to session_start.
+
+    ``fail_plugins`` names make register_plugin() raise, simulating a slixmpp
+    without that plugin (the adapter's optional-registration fallback).
+    """
+
+    def __init__(self, fail_plugins=()):
+        self.fail_plugins = set(fail_plugins)
+        self.registered = []
+        self.handlers = {}
+        self.plugin = {}
+        self.boundjid = JID("hermes@example.com/Hermes")
+        self.use_message_ids = False
+
+    def register_plugin(self, name, *args, **kwargs):
+        if name in self.fail_plugins:
+            raise RuntimeError(f"simulated missing plugin: {name}")
+        self.registered.append(name)
+
+    def add_event_handler(self, event, handler):
+        self.handlers[event] = handler
+
+    def connect(self, host=None, port=None):
+        # Fire session_start like a real server would; the handler is a
+        # coroutine, so schedule it on the running loop.
+        handler = self.handlers.get("session_start")
+        if handler is not None:
+            asyncio.get_running_loop().create_task(handler(None))
+        return None
+
+    def send_presence(self, *args, **kwargs):
+        pass
+
+    def get_roster(self):
+        return None
+
+
+@pytest.fixture
+def adapter_factory(monkeypatch):
+    """Build XMPPAdapter instances offline: fake config, dict-driven secrets.
+
+    ``omemo`` is installed as the adapter's ``_omemo_plugin()`` result (None
+    by default). Closes the httpx client each __init__ creates so tests do not
+    leak them.
+    """
+    created = []
+
+    def _make(secrets=None, omemo=None):
+        merged = dict(DEFAULT_SECRETS)
+        merged.update(secrets or {})
+        monkeypatch.setattr(adapter, "_get_scoped_secret", _secret_lut(merged))
+        inst = adapter.XMPPAdapter(FakeConfig())
+        monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+        # Authorization is not what these tests pin: allow every sender so a
+        # future auth gate cannot mask the routing.
+        monkeypatch.setattr(inst, "_sender_authorized", lambda bare: True)
+        created.append(inst)
+        return inst
+
+    yield _make
+    for inst in created:
+        _run(inst._http.aclose())
+
+
+def _feed(inst, monkeypatch, msg):
+    """Run _on_message with a recording handle_message; return the events."""
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+    _run(inst._on_message(msg))
+    return recorder.events
+
+
+def _make_inbound(inner_xml: str, stanza_id: str = "s1") -> Message:
+    """Build a real inbound slixmpp Message by parsing XML — the way stanzas
+    arrive from the wire, so the stanza plugins bind to their elements."""
+    return Message(
+        xml=ET.fromstring(
+            '<message xmlns="jabber:client" type="chat" '
+            f'from="{DM_FULL}" to="hermes@example.com" id="{stanza_id}">'
+            f"{inner_xml}</message>"
+        )
+    )
+
+
+def _reply_inner_xml(body_text: str, reply_id: str, reply_to: str, quoted: str | None = None) -> str:
+    """Inner XML of an inbound reply stanza: <body/>, <reply/>, and — when
+    ``quoted`` is given — the XEP-0428 fallback markers covering the quoted
+    prefix of the body (body_text must start with ``quoted``)."""
+    parts = [f"<body>{_xml_escape(body_text)}</body>"]
+    parts.append(
+        f'<reply xmlns="{REPLY_NS}" to="{_xml_escape(reply_to)}" '
+        f'id="{_xml_escape(reply_id)}"/>'
+    )
+    if quoted is not None:
+        parts.append(
+            f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+            f'<body start="0" end="{len(quoted)}"/></fallback>'
+        )
+    return "".join(parts)
+
+
+def _make_sending_adapter(adapter_factory, secrets=None, omemo=None, with_threads=True):
+    """Adapter + fake client for the outbound seams; returns (inst, threads)."""
+    inst = adapter_factory(secrets, omemo=omemo)
+    client = _FakeClient()
+    threads = _FakeXep0461(client)
+    if with_threads:
+        client.plugin["xep_0461"] = threads
+    inst.client = client
+    return inst, threads
+
+
+def _drive_connect(inst, monkeypatch, fake_client):
+    """Drive connect() offline against a fake client; returns its result."""
+    monkeypatch.setattr(adapter, "ClientXMPP", lambda *a, **k: fake_client)
+    # No runtime-status file writes from the test process.
+    monkeypatch.setattr(inst, "_write_runtime_status_safe", lambda *a, **k: None)
+
+    async def _drive():
+        ok = await inst.connect()
+        task = inst._keepalive_task
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return ok
+
+    return _run(_drive())
+
+
+# ----------------------------------------------------------------------
+# Registration (real slixmpp wire form + connect() fallback)
+# ----------------------------------------------------------------------
+
+
+def test_xep_0461_make_reply_wire_form_offline():
+    """The repo .venv slixmpp provides xep_0461 once xep_0030 is registered
+    (xep_0428 auto-loads as a dependency), and make_reply() must produce the
+    wire form _send_text() relies on: a <reply to=... id=.../> child, the
+    chunk as <body/>, and NO quoted fallback content (the adapter passes no
+    fallback argument — the <reply/> element carries only id/to, per
+    decision-6 / decision-17)."""
+    from slixmpp import ClientXMPP
+
+    client = ClientXMPP("bot@example.com", "secret")
+    client.use_message_ids = True
+    # Same registration order dependency as adapter.connect() (xep_0030 first).
+    client.register_plugin("xep_0030")
+    client.register_plugin("xep_0461")
+    assert "xep_0461" in client.plugin
+    assert "xep_0428" in client.plugin  # dependency auto-loaded by register_plugin
+
+    plugin = client.plugin["xep_0461"]
+    msg = plugin.make_reply(
+        "alice@example.com/home", "orig-123",
+        mto="alice@example.com", mbody="hello", mtype="chat",
+    )
+    reply_el = msg.xml.find(f"{{{REPLY_NS}}}reply")
+    assert reply_el is not None
+    assert reply_el.get("to") == "alice@example.com/home"
+    assert reply_el.get("id") == "orig-123"
+    assert msg.get("body") == "hello"
+    # No XEP-0428 fallback element and no quoted text prepended to the body.
+    assert msg.xml.find(f"{{{FALLBACK_NS}}}fallback") is None
+    assert "orig-123" not in (msg.get("body") or "")
+
+
+def test_connect_registers_xep_0461_when_available(adapter_factory, monkeypatch):
+    """connect() registers xep_0461 alongside the other plugins when the
+    slixmpp provides it."""
+    inst = adapter_factory()
+    fake = _FakeConnectClient()
+    ok = _drive_connect(inst, monkeypatch, fake)
+    assert ok is True
+    assert "xep_0461" in fake.registered
+
+
+def test_connect_continues_when_xep_0461_missing(adapter_factory, monkeypatch, caplog):
+    """Registration fallback: when register_plugin("xep_0461") raises (old
+    slixmpp), connect() CONTINUES (same try/except pattern as
+    xep_0424/xep_0444) and logs a warning — the whole connect must not fail
+    over an optional capability."""
+    inst = adapter_factory()
+    fake = _FakeConnectClient(fail_plugins={"xep_0461"})
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        ok = _drive_connect(inst, monkeypatch, fake)
+    assert ok is True, "connect must continue without the optional xep_0461 plugin"
+    assert "xep_0461" not in fake.registered
+    # The neighbouring optional plugins still registered around the failure.
+    assert "xep_0424" in fake.registered
+    assert "xep_0444" in fake.registered
+    assert any("xep_0461 unavailable" in r.getMessage() for r in caplog.records)
+
+
+# ----------------------------------------------------------------------
+# Inbound reply context extraction
+# ----------------------------------------------------------------------
+
+
+def test_inbound_reply_with_fallback_markers(adapter_factory, monkeypatch):
+    """A stanza with <reply/> AND XEP-0428 fallback markers puts the
+    replied-to message id and the fallback-stripped text
+    (strip_fallback_content()) on the event."""
+    inst = adapter_factory()
+    quoted = "> Bob:\n> original question\n"
+    body_text = quoted + "my answer"
+    msg = _make_inbound(_reply_inner_xml(body_text, "orig-123", DM_FULL, quoted=quoted))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-123"
+    assert ev.reply_to_text == "my answer"
+
+
+def test_inbound_reply_without_fallback_markers_raw_body(adapter_factory, monkeypatch):
+    """A stanza with <reply/> but NO XEP-0428 fallback markers falls back to
+    the raw body for reply_to_text."""
+    inst = adapter_factory()
+    msg = _make_inbound(_reply_inner_xml("plain reply no markers", "orig-456", DM_FULL))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-456"
+    assert ev.reply_to_text == "plain reply no markers"
+
+
+def test_inbound_reply_aesgcm_guard_nulls_text(adapter_factory, monkeypatch):
+    """XEP-0454 guard: an aesgcm:// URL anywhere in the body carries its
+    AES-256-GCM key in the fragment, so reply_to_text is nulled — key-bearing
+    text must never reach the LLM through the reply context. The replied-to
+    id is still extracted. (The aesgcm fragment here is deliberately invalid
+    so the media download path returns before any network I/O.)"""
+    inst = adapter_factory()
+    quoted = "> Bob:\n> see aesgcm://example.com/f#abc\n"
+    body_text = quoted + "my answer"
+    msg = _make_inbound(_reply_inner_xml(body_text, "orig-789", DM_FULL, quoted=quoted))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-789"
+    assert ev.reply_to_text is None
+
+
+def test_inbound_no_reply_element_both_none(adapter_factory, monkeypatch):
+    """No <reply/> element on the wire -> both fields None. Pins the
+    auto-vivification trap: slixmpp's msg.get("reply") returns an empty
+    auto-vivified element even when nothing is on the wire, so presence must
+    be checked on the raw XML."""
+    inst = adapter_factory()
+    msg = _make_inbound(f"<body>{_xml_escape('hello there')}</body>")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id is None
+    assert ev.reply_to_text is None
+
+
+# ----------------------------------------------------------------------
+# Outbound reply threading
+# ----------------------------------------------------------------------
+
+
+def test_outbound_first_chunk_threads_later_chunks_plain(adapter_factory):
+    """Only the FIRST chunk threads: chunk 0 is built with make_reply (reply
+    to = the resolved recipient, reply id = reply_to, mto/mbody/mtype passed
+    through), later chunks stay plain make_message stanzas."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
+    chunk2 = "y" * 500
+    result = _run(inst.send(DM_BARE, chunk1 + chunk2, reply_to="orig-123"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    assert len(threads.calls) == 1, "exactly one chunk may thread"
+    call = threads.calls[0]
+    assert call["reply_to"] == DM_BARE
+    assert call["reply_id"] == "orig-123"
+    assert call["kwargs"]["mto"] == DM_BARE
+    assert call["kwargs"]["mbody"] == chunk1
+    assert call["kwargs"]["mtype"] == "chat"
+
+    assert len(inst.client.sent) == 2
+    first, second = inst.client.sent
+    assert first.fields.get("reply") == {"to": DM_BARE, "id": "orig-123"}
+    assert first.fields.get("body") == chunk1
+    assert "reply" not in second.fields
+    assert second.fields.get("body") == chunk2
+    assert inst.client.make_calls == 1  # only chunk 2 went through make_message
+
+    # PR #9: each chunk's id is recorded only after its own send(); the last
+    # enqueued chunk wins.
+    assert inst._last_sent_id[DM_BARE] == second.fields["id"]
+    assert result.message_id == second.fields["id"]
+
+
+def test_outbound_reply_to_none_all_plain(adapter_factory):
+    """reply_to=None -> every chunk is a plain make_message stanza; make_reply
+    is never called."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True
+    assert threads.calls == []
+    assert inst.client.make_calls == 1
+    assert len(inst.client.sent) == 1
+    assert "reply" not in inst.client.sent[0].fields
+
+
+def test_outbound_plugin_unavailable_sends_plain(adapter_factory, caplog):
+    """Plugin unavailable -> plain send with a debug log (documented
+    degradation; connect() already warned at registration time)."""
+    inst, threads = _make_sending_adapter(adapter_factory, with_threads=False)
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
+    assert result.success is True
+    assert threads.calls == []
+    assert inst.client.make_calls == 1
+    assert len(inst.client.sent) == 1
+    assert "reply" not in inst.client.sent[0].fields
+    assert any("xep_0461 unavailable" in r.getMessage() for r in caplog.records)
+
+
+def test_outbound_forced_omemo_dm_sent_unthreaded(adapter_factory, caplog):
+    """Forced-OMEMO DM (fail-closed) with reply_to: the message is STILL sent
+    — encrypted on the OMEMO path — but never threaded: make_reply is not
+    called and the stanza that fed encrypt_message was built plain
+    (documented choice: encrypt_message() clears the stanza payload, and
+    fastfinge's _send_encrypted does not thread either)."""
+    omemo = _FakeOmemo()
+    inst, threads = _make_sending_adapter(
+        adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
+    )
+    inst._omemo_chats.add(DM_BARE)  # forced-OMEMO DM
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    assert len(omemo.encrypt_calls) == 1
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert sent.fields.get("body") == OMEMO_FALLBACK_BODY
+
+    assert threads.calls == [], "the OMEMO path must never call make_reply"
+    assert "reply" not in omemo.encrypt_calls[0]["msg"].fields
+    assert "reply" not in sent.fields
+    assert any("OMEMO-encrypted" in r.getMessage() for r in caplog.records)
+
+    # PR #9: the encrypted stanza's id is the recorded last-sent id.
+    assert inst._last_sent_id[DM_BARE] == sent.fields["id"]
+    assert result.message_id == sent.fields["id"]
+
+
+def test_outbound_omemo_attempt_failed_fallback_threads(adapter_factory):
+    """Non-forced DM whose opportunistic OMEMO attempt FAILS: the chunk falls
+    back to the plaintext emission, where it IS threaded (reply threading is
+    plaintext-path only — this pins the documented fallback behavior; the
+    plain stanza that fed the attempt was never sent)."""
+    omemo = _FakeOmemoFail()
+    inst, threads = _make_sending_adapter(
+        adapter_factory, secrets={"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo
+    )
+    # NOT in _omemo_chats: non-forced DM, encryption failure falls back to
+    # plaintext (decision-1 fail-closed applies to forced chats only).
+    result = _run(inst.send(DM_BARE, "hello", reply_to="orig-123"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    assert len(omemo.encrypt_calls) == 1
+    assert "reply" not in omemo.encrypt_calls[0]["msg"].fields  # attempt fed a plain stanza
+    assert len(threads.calls) == 1, "the plaintext fallback emission threads chunk 0"
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert sent.fields.get("reply") == {"to": DM_BARE, "id": "orig-123"}
+    assert sent.fields.get("body") == "hello"
+    assert inst._last_sent_id[DM_BARE] == sent.fields["id"]
+    assert result.message_id == sent.fields["id"]
+
+
+# ----------------------------------------------------------------------
+# PR #9 enqueued-id semantics for reply stanzas
+# ----------------------------------------------------------------------
+
+
+def test_enqueued_id_recorded_only_after_successful_send(adapter_factory):
+    """PR #9 round 5 preserved for reply stanzas: the id is recorded (last-sent
+    id + TASK-23 retractable window) ONLY after the stanza's send() succeeded.
+    A reply stanza whose send() raises is built but never recorded — the
+    previous valid last-sent id is preserved."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+
+    ok = _run(inst.send(DM_BARE, "first"))
+    assert ok.success is True
+    first_id = inst._last_sent_id[DM_BARE]
+
+    inst.client.fail_send = True
+    failed = _run(inst.send(DM_BARE, "second", reply_to="orig-123"))
+    assert failed.success is False
+    assert inst._last_sent_id[DM_BARE] == first_id, "previous valid id must be preserved"
+    # The reply stanza was built (make_reply called) but never enqueued.
+    assert len(threads.calls) == 1
+    assert len(inst.client.sent) == 1  # only the first send is on the wire
+    assert list(inst._retractable_ids[DM_BARE]) == [first_id]
+
+    inst.client.fail_send = False
+    ok2 = _run(inst.send(DM_BARE, "third", reply_to="orig-456"))
+    assert ok2.success is True
+    reply_id = inst.client.sent[-1].fields["id"]
+    assert reply_id != first_id
+    assert inst._last_sent_id[DM_BARE] == reply_id
+    assert ok2.message_id == reply_id
+    # TASK-23 interop: the enqueued reply stanza is retractable like any send.
+    assert reply_id in inst._retractable_ids[DM_BARE]
+    assert first_id in inst._retractable_ids[DM_BARE]
