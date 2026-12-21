@@ -9,6 +9,18 @@
 </ul>
 <!-- BACKLOG.MD GUIDELINES END -->
 
+## Gestion de projet avec Git
+
+- **Forge canonique (Gitea)** : l'administration de projet et les opérations de maintenance de ce dépôt — gestion des tickets (issues), traitement et intégration des pull requests, `git push` et fusions (`merge`) — se font exclusivement sur le dépôt Gitea canonique `git.antoineve.me/AntoineVe/hermes-xmpp-plugin` (remote `gitea`), conformément à la [décision decision-2](<backlog/decisions/decision-2 - Repository-and-hosting-strategy-for-hermes-xmpp-plugin-Gitea-canonical-GitHub-mirror-fastfinge-targeted-PRs.md>).
+- **Miroir GitHub en lecture seule et exceptions** : le dépôt GitHub (remote `origin`) est un miroir en lecture seule alimenté par push-mirror depuis Gitea : aucune écriture directe ni fusion par les mainteneurs sur GitHub.
+  - Les contributeurs externes peuvent ouvrir une PR entrante sur le miroir GitHub ; son traitement, son intégration et sa fusion se font uniquement sur le Gitea canonique (jamais sur GitHub).
+  - Les PR ciblées vers le dépôt tiers `fastfinge/hermes-xmpp-plugin` relèvent d'une exception distincte et strictement bornée (`decision-2`), soumise à l'approbation explicite du propriétaire avant publication.
+- **Suppression automatique de branche après fusion** : la suppression automatique des branches sources/de travail jetables situées dans le dépôt Gitea canonique est autorisée **uniquement après** une fusion de PR autorisée indépendamment et réussie sur Gitea. En cas de doute sur le dépôt source, ne pas supprimer.
+  - Sont toujours exclues : les branches cibles, protégées ou persistantes/longue durée — notamment `main` et la branche miroir en lecture seule `fastfinge` ([decision-4](<backlog/decisions/decision-4 - Strategie-de-branches-pour-integrer-le-travail-du-fork-externe-fastfinge-miroir-read-only-branche-fastfinge-ports-via-PR-port-topic.md>)).
+  - Toute demande explicite de conservation d'une branche prévaut.
+  - Cette autorisation ne permet ni de fusionner une PR, ni d'utiliser `--force`/`--force-with-lease`, ni de supprimer une branche manuellement, et ne fait pas partie des mandats de revue ciblée ci-dessous (`decision-9`, `decision-10`, `doc-3`).
+- **Articulation avec la revue de PR** : les règles ci-dessus complètent sans les affaiblir les exclusions et mandats permanents de la section « Revue de pull requests ».
+
 ## Revue de pull requests
 
 Avant de relire ou re-relire une pull request, consulter le guide [Revue ciblée des pull requests](<backlog/docs/guides/revue-ciblee-pull-requests/doc-3 - Revue-ciblée-des-pull-requests.md>). Point d'entrée OpenCode : skill globale `revue-pr` (`~/.config/opencode/skills/revue-pr/SKILL.md`), disponible dans tous les dépôts.
