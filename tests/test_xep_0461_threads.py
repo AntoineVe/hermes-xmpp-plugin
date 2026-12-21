@@ -20,10 +20,14 @@ Pinned contract:
   connect() CONTINUES and logs a warning;
 * inbound: a stanza carrying a <reply/> element puts the replied-to message
   id (reply_to_message_id, the <reply/> id) and the QUOTED text of the
-  replied-to message (reply_to_text — the XEP-0428 fallback body via
-  get_fallback_body()) on the MessageEvent; reply_to_text is None when the
-  sender sent no XEP-0428 fallback (the raw body is the reply's own text and
-  is deliberately not used); presence is checked on the raw XML because
+  replied-to message (reply_to_text — the XEP-0428 fallback region
+  body[start:end] sliced from the validated fallback span, the same bounds
+  the aesgcm overlap guard scans — OpenCode PR #15 comments 1701/1703) on
+  the MessageEvent; reply_to_text is None when the sender sent no XEP-0428
+  fallback or the span bounds are invalid (negative start, start > end, end
+  beyond the body, non-integer attributes — omitted on doubt, where
+  slixmpp's get_fallback_body() would silently wrap/clamp/coerce) (the raw
+  body is the reply's own text and is deliberately not used); presence is checked on the raw XML because
   slixmpp auto-vivifies msg["reply"] even when no <reply/> element is on the
   wire; the quote source is a genuinely plaintext wire stanza (no OMEMO
   payload) ONLY — slixmpp_omemo's decrypt_message() returns copy(wire
@@ -1562,3 +1566,214 @@ def test_inbound_aesgcm_ipv6_plain_body_fully_masked(adapter_factory, monkeypatc
     assert "aesgcm" not in ev.text.lower()
     assert "https://example.com/page" in ev.text, "plain https links are untouched"
     assert ev.media_urls == []
+
+
+# ----------------------------------------------------------------------
+# OpenCode PR #15 comments 1701/1703 (W1): ONE validated fallback span
+# serves BOTH the quote extraction and the aesgcm overlap check — the
+# quote is sliced from the same bounds that were validated against the
+# source body (0 <= start <= end <= len(body)) and is omitted on any
+# doubt, instead of slixmpp's get_fallback_body() whose unchecked
+# body[start:end] slice silently wraps on a negative start, clamps an
+# oversized end, and coerces non-integer attributes to 0.
+# ----------------------------------------------------------------------
+
+
+def _span_reply_inner_xml(body_text: str, reply_id: str, start_attr: str, end_attr: str) -> str:
+    """Inner XML of an inbound reply stanza with CUSTOM XEP-0428 fallback
+    span attributes (W1 tests: invalid bounds must omit the quote)."""
+    return (
+        f"<body>{_xml_escape(body_text)}</body>"
+        f'<reply xmlns="{REPLY_NS}" to="{DM_FULL}" id="{_xml_escape(reply_id)}"/>'
+        f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+        f'<body start="{start_attr}" end="{end_attr}"/></fallback>'
+    )
+
+
+def test_inbound_reply_fallback_span_negative_start_omitted(adapter_factory, monkeypatch):
+    """W1 (comments 1701/1703): a NEGATIVE fallback start would make
+    slixmpp's get_fallback_body() slice body[-2:4] — a silent wraparound
+    that yields a wrong non-empty quote ("d" here) — the validated span
+    rejects it (0 <= start fails) and the quote is omitted on doubt; the
+    replied-to id is kept (an id is not content)."""
+    inst = adapter_factory()
+    msg = _make_inbound(_span_reply_inner_xml("abcde", "orig-neg1", "-2", "4"))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-neg1"
+    assert ev.reply_to_text is None, "a negative start must omit the quote"
+
+
+def test_inbound_reply_fallback_span_start_after_end_omitted(adapter_factory, monkeypatch):
+    """W1: start > end is an invalid span — the quote is omitted on doubt
+    (get_fallback_body() returns "" here, but the raw span must not be
+    trusted for the overlap guard either); the replied-to id is kept."""
+    inst = adapter_factory()
+    msg = _make_inbound(_span_reply_inner_xml("abcdefgh", "orig-sw1", "10", "3"))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-sw1"
+    assert ev.reply_to_text is None
+
+
+def test_inbound_reply_fallback_span_end_beyond_body_omitted(adapter_factory, monkeypatch):
+    """W1: an end beyond the body length would make get_fallback_body()
+    clamp the slice and return the WHOLE body — i.e. the reply's OWN text
+    presented as the quote of the replied-to message. The validated span
+    rejects it (end <= len(body) fails) and the quote is omitted."""
+    inst = adapter_factory()
+    msg = _make_inbound(_span_reply_inner_xml("hi there", "orig-end1", "0", "99"))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-end1"
+    assert ev.reply_to_text is None, "an oversized end must omit the quote"
+
+
+def test_inbound_reply_fallback_span_non_integer_attrs_omitted(adapter_factory, monkeypatch):
+    """W1: non-integer span attributes must not be coerced — slixmpp's
+    _int_or_zero would turn start="abc" into 0 and slice body[0:5],
+    producing a quote from unvalidated bounds. The validated span rejects
+    the non-integer attribute and the quote is omitted on doubt."""
+    inst = adapter_factory()
+    msg = _make_inbound(_span_reply_inner_xml("abcdefgh", "orig-ni1", "abc", "5"))
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-ni1"
+    assert ev.reply_to_text is None, "non-integer attrs must omit the quote"
+
+
+def test_inbound_reply_valid_span_quote_equals_body_slice(adapter_factory, monkeypatch):
+    """W1 positive: a VALID span extracts exactly body[start:end] — here a
+    MID-BODY span (non-zero start) pins that the quote comes from the same
+    validated bounds the aesgcm overlap guard scans (comments 1701/1703:
+    same bounds for extraction and overlap check)."""
+    inst = adapter_factory()
+    body_text = "HEADER quoted text TRAILER own answer"
+    start = body_text.index("quoted")
+    end = start + len("quoted text")
+    msg = _make_inbound(
+        _span_reply_inner_xml(body_text, "orig-ok1", str(start), str(end))
+    )
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-ok1"
+    assert ev.reply_to_text == body_text[start:end] == "quoted text"
+
+
+# ----------------------------------------------------------------------
+# OpenCode PR #15 comments 1702/1703 (W3): never emit a cleartext <reply/>
+# pointing at an OMEMO-payload message — the thread is BROKEN rather than
+# mixed. Inbound OMEMO-payload stanza ids are tracked in
+# _omemo_inbound_ids (event message id + room-assigned stanza-id for
+# groupchat); on the plaintext emission paths _send_text sends chunk 1
+# UNTHREADED and logs a WARNING when reply_to hits one of those ids.
+# ----------------------------------------------------------------------
+
+
+def _make_send_capable(inst):
+    """Install the fake client + recording xep_0461 plugin on an EXISTING
+    adapter (W3 tests combine inbound reception and outbound send on the
+    same instance). Returns the recording threads plugin."""
+    client = _FakeClient()
+    threads = _FakeXep0461(client)
+    client.plugin["xep_0461"] = threads
+    inst.client = client
+    return threads
+
+
+def test_outbound_reply_to_inbound_omemo_message_sent_unthreaded(
+    adapter_factory, monkeypatch, caplog
+):
+    """W3 (comments 1702/1703): an inbound OMEMO-payload message (id X) is
+    recorded in _omemo_inbound_ids; an outbound reply with reply_to=X on a
+    PLAINTEXT chat (OMEMO disabled, chat not in _omemo_chats) must NOT
+    thread — chunk 1 goes out as an ordinary unthreaded message, make_reply
+    is never called, and a WARNING is logged ("thread broken")."""
+    inst = adapter_factory()  # OMEMO disabled: no decryption, plaintext chat
+    threads = _make_send_capable(inst)
+    wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="omemo-in-1")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    assert "omemo-in-1" in inst._omemo_inbound_ids.get(DM_BARE, ())
+    assert DM_BARE not in inst._omemo_chats, "the chat stays plaintext"
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "answer", reply_to="omemo-in-1"))
+
+    assert result.success is True, f"send failed: {result.error}"
+    assert threads.calls == [], "no make_reply call: the thread is broken"
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert "reply" not in sent.fields, "no cleartext <reply/> to an OMEMO message"
+    assert sent.fields.get("body") == "answer"
+    assert any("thread broken" in r.getMessage() for r in caplog.records), (
+        "the thread break must be logged as a WARNING"
+    )
+
+
+def test_outbound_reply_to_plaintext_inbound_message_threads_normally(
+    adapter_factory, monkeypatch
+):
+    """W3 positive counterpart: a reply to a genuinely PLAINTEXT inbound
+    message (id Y, not recorded in _omemo_inbound_ids) threads normally —
+    the break must not over-block genuine cleartext threads (decision-1 /
+    decision-7)."""
+    inst = adapter_factory()
+    threads = _make_send_capable(inst)
+    plain = _make_inbound("<body>plain question</body>", stanza_id="plain-in-1")
+    events = _feed(inst, monkeypatch, plain)
+    assert len(events) == 1
+    assert "plain-in-1" not in inst._omemo_inbound_ids.get(DM_BARE, ())
+
+    result = _run(inst.send(DM_BARE, "answer", reply_to="plain-in-1"))
+
+    assert result.success is True, f"send failed: {result.error}"
+    assert len(threads.calls) == 1, "a plaintext target threads normally"
+    assert threads.calls[0]["reply_id"] == "plain-in-1"
+    sent = inst.client.sent[0]
+    assert sent.fields["reply"]["id"] == "plain-in-1"
+    assert sent.fields.get("body") == "answer"
+
+
+def test_outbound_room_reply_to_inbound_omemo_stanza_id_unthreaded(
+    adapter_factory, monkeypatch, caplog
+):
+    """W3 groupchat anchor case: an inbound OMEMO-payload room message
+    records BOTH the event message id and the room-assigned XEP-0359
+    stanza-id (the anchor a reply actually uses); an outbound room reply
+    with reply_to = that stanza-id on the plaintext room path goes out
+    UNTHREADED (no <reply/> element) with a WARNING logged."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
+    threads = _make_send_capable(inst)
+    inner = (
+        _OMEMO_WIRE_INNER
+        + f'<stanza-id xmlns="urn:xmpp:sid:0" by="{ROOM}" id="room-sid-9"/>'
+    )
+    wire = _make_inbound(
+        inner, stanza_id="g-omemo-1", msg_type="groupchat", sender=f"{ROOM}/alice"
+    )
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_anchor_override == "room-sid-9"
+    window = inst._omemo_inbound_ids.get(ROOM, ())
+    assert "g-omemo-1" in window, "the event message id is recorded"
+    assert "room-sid-9" in window, "the room-assigned stanza-id anchor is recorded"
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(ROOM, "room answer", reply_to="room-sid-9"))
+
+    assert result.success is True, f"send failed: {result.error}"
+    assert threads.calls == [], "no make_reply call: the thread is broken"
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert sent.mtype == "groupchat"
+    assert "reply" not in sent.fields, "no cleartext <reply/> to an OMEMO message"
+    assert sent.fields.get("body") == "room answer"
+    assert any("thread broken" in r.getMessage() for r in caplog.records)

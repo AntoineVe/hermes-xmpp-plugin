@@ -1182,3 +1182,60 @@ def test_double_eviction_stress_window_stays_capped(adapter_factory):
         "the window must hold exactly the last CAP ids, in send order"
     )
     assert all(tracked_id not in window for tracked_id in ids[:cap])
+
+
+def test_retraction_refused_when_chain_correction_was_encrypted(
+    adapter_factory, monkeypatch, caplog
+):
+    """W2 REGRESSION (OpenCode PR #15 comments 1701/1703: "le contrôle doit
+    porter sur le message ciblé, y compris après correction"): a PLAINTEXT
+    send (root R) followed by an ENCRYPTED correction (fresh F, recorded in
+    _omemo_sent_ids with _correction_root_of[F]=R) protects the WHOLE
+    chain — delete_message(R) and delete_message(F) are BOTH refused
+    (False), NOTHING is emitted on the wire, and both ids stay retractable
+    (no local modification, retry allowed). The chat is NOT in
+    _omemo_chats, so only the chain-scoped per-message gate can refuse.
+    Before W2 the root retraction went out plaintext (only F itself was
+    checked)."""
+    # OMEMO enabled but NO plugin: the first send goes out PLAINTEXT.
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    root_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._omemo_sent_ids, "the plaintext send records no protection"
+
+    # The OMEMO plugin becomes available: the correction encrypts
+    # opportunistically (DM, chat NOT in _omemo_chats).
+    omemo = _FakeOmemo()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    corrected = _run(inst.edit_message(DM_BARE, root_id, "edited"))
+    assert corrected.success is True, f"correction failed: {corrected.error}"
+    fresh_id = corrected.message_id
+    assert fresh_id and fresh_id != root_id
+    assert fresh_id in inst._omemo_sent_ids[DM_BARE], (
+        "the encrypted correction must record its fresh id as OMEMO-protected"
+    )
+    assert inst._correction_root_of[fresh_id] == root_id
+    assert DM_BARE not in inst._omemo_chats, "the chat-level gate does not apply"
+
+    sent_before = len(inst.client.sent)
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst.delete_message(DM_BARE, root_id)) is False, (
+            "retracting the plaintext root of a chain with an encrypted"
+            " correction must be refused"
+        )
+        assert _run(inst.delete_message(DM_BARE, fresh_id)) is False, (
+            "retracting the encrypted correction fresh id must be refused"
+        )
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    window = inst._retractable_ids[DM_BARE]
+    assert root_id in window and fresh_id in window, (
+        "both ids stay retractable — no local modification on refusal"
+    )
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
+    )

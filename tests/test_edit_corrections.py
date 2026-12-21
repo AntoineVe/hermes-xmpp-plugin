@@ -1499,3 +1499,175 @@ def test_send_failure_before_enqueue_preserves_last_id(adapter_factory, monkeypa
         f"got {correction.error!r}"
     )
     assert len(inst.client.sent) == 2
+
+
+# ----------------------------------------------------------------------
+# OpenCode PR #15 comments 1701/1703 (W2): the edit control bears on the
+# TARGETED message, including after a correction — when the target itself
+# or any member of its correction chain went out OMEMO-encrypted
+# (_omemo_sent_ids), the correction is OMEMO-required even in a chat that
+# is NOT in _omemo_chats: encrypted when possible, REFUSED fail-closed
+# (no plaintext correction of an OMEMO-protected message) when encryption
+# is unavailable or fails.
+# ----------------------------------------------------------------------
+
+
+def test_edit_of_omemo_sent_message_in_plaintext_chat_is_encrypted(adapter_factory):
+    """W2 positive: a message that went out OMEMO-encrypted (opportunistic
+    DM send, recorded in _omemo_sent_ids) in a chat NOT in _omemo_chats
+    requires an ENCRYPTED correction — the target-message protection
+    extends the OMEMO requirement beyond the chat-level policy."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    assert DM_BARE not in inst._omemo_chats, "chat-level policy would allow plaintext"
+
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._omemo_sent_ids[DM_BARE], (
+        "the opportunistic DM send must record its id as OMEMO-protected"
+    )
+    encrypt_calls_before = len(omemo.encrypt_calls)
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is True, f"edit_message failed: {result.error}"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before + 1, (
+        "the correction of an OMEMO-protected target must be encrypted"
+    )
+    stanza = inst.client.sent[-1]
+    _assert_encrypted_correction(
+        stanza, target_id, "secret done", label="target-protected correction"
+    )
+
+
+def test_edit_of_omemo_sent_message_fails_closed_without_plugin(
+    adapter_factory, monkeypatch
+):
+    """W2 fail-closed: the OMEMO plugin becomes UNAVAILABLE after the
+    target was sent encrypted — the correction of that OMEMO-protected
+    message is REFUSED (SendResult(success=False)) and NOTHING is emitted
+    in cleartext, even though the chat is not in _omemo_chats. Before W2
+    the correction went out plaintext (force_omemo was chat-scoped only)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._omemo_sent_ids[DM_BARE]
+    assert DM_BARE not in inst._omemo_chats
+
+    # The OMEMO plugin becomes unavailable (uninstalled / failed to load).
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: None)
+    sent_before = len(inst.client.sent)
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is False, (
+        "a correction of an OMEMO-protected target must fail closed when"
+        f" encryption is unavailable, got success=True (error={result.error!r})"
+    )
+    assert result.error
+    assert len(inst.client.sent) == sent_before, (
+        "fail-closed violation: a plaintext correction of an OMEMO-protected"
+        " message was emitted"
+    )
+
+
+def test_edit_of_omemo_sent_message_fails_closed_on_encryption_error(
+    adapter_factory, monkeypatch
+):
+    """W2 fail-closed: encryption FAILS for the correction of an
+    OMEMO-protected target in a chat not in _omemo_chats — refused, nothing
+    in cleartext (before W2 the failed opportunistic attempt fell back to
+    a plaintext correction)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._omemo_sent_ids[DM_BARE]
+    assert DM_BARE not in inst._omemo_chats
+
+    # Encryption now fails (no devices / broken session).
+    monkeypatch.setattr(
+        inst, "_omemo_plugin", lambda: _FakeOmemo(encrypt_result="raise")
+    )
+    sent_before = len(inst.client.sent)
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is False, (
+        "a correction of an OMEMO-protected target must fail closed when"
+        f" encryption fails, got success=True (error={result.error!r})"
+    )
+    assert result.error
+    assert len(inst.client.sent) == sent_before, (
+        "fail-closed violation: a plaintext correction of an OMEMO-protected"
+        " message was emitted after the encryption failure"
+    )
+
+
+def test_edit_after_encrypted_correction_fails_closed_without_plugin(
+    adapter_factory, monkeypatch
+):
+    """W2 "including after a correction": a PLAINTEXT root R corrected by
+    an ENCRYPTED correction (fresh F) makes the whole chain OMEMO-protected
+    — a further edit of R is OMEMO-required and REFUSED fail-closed when
+    the plugin is unavailable, even though R itself went out plaintext."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    root_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._omemo_sent_ids, "the plaintext send records no protection"
+
+    # The plugin becomes available: the first correction encrypts.
+    omemo = _FakeOmemo()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    corrected = _run(inst.edit_message(DM_BARE, root_id, "edited"))
+    assert corrected.success is True, f"correction failed: {corrected.error}"
+    fresh_id = corrected.message_id
+    assert fresh_id in inst._omemo_sent_ids[DM_BARE]
+    assert inst._correction_root_of[fresh_id] == root_id
+
+    # The plugin becomes unavailable again: a further edit of the chain
+    # must be refused — the chain protection comes from F, not from R.
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: None)
+    sent_before = len(inst.client.sent)
+
+    result = _run(inst.edit_message(DM_BARE, root_id, "edited again"))
+
+    assert result.success is False, (
+        "an edit of a chain with an encrypted correction must fail closed"
+        f" when encryption is unavailable, got success=True (error={result.error!r})"
+    )
+    assert len(inst.client.sent) == sent_before, (
+        "fail-closed violation: a plaintext correction was emitted for a"
+        " chain with an OMEMO-encrypted correction"
+    )
+
+
+def test_edit_of_plaintext_sent_message_in_plaintext_chat_still_works(adapter_factory):
+    """W2 positive counterpart: a genuinely PLAINTEXT-sent message in a
+    plaintext chat (no OMEMO protection recorded) still corrects plaintext
+    — the target-message protection must not over-refuse genuine
+    cleartext (decision-1 / decision-7)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._omemo_sent_ids
+    assert DM_BARE not in inst._omemo_chats
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "edited"))
+
+    assert result.success is True, f"edit_message failed: {result.error}"
+    stanza = inst.client.sent[-1]
+    replaces = stanza.xml.findall(CORRECT_REPLACE)
+    assert len(replaces) == 1 and replaces[0].get("id") == target_id
+    assert stanza.fields.get("body") == "edited"

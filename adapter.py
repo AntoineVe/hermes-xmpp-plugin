@@ -330,18 +330,28 @@ def _redact_aesgcm_urls(text: str) -> str:
 
 
 def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
-    """The XEP-0428 ``<fallback for="urn:xmpp:reply:0">`` body start/end span
-    of ``stanza``, or None when absent or malformed.
+    """The VALIDATED XEP-0428 ``<fallback for="urn:xmpp:reply:0">`` body
+    start/end span of ``stanza``, or None when absent, malformed, or
+    out of bounds.
 
     Read from the raw XML (direct children of the message only) so the check
     does not depend on the optional xep_0428 stanza plugin being registered.
-    The span indexes the stanza's RAW body — the same string
-    ``Reply.get_fallback_body()`` slices — and is used by _on_message() to
-    detect a quoted region that overlaps an aesgcm:// URL (OpenCode PR #15
-    comment 1690, finding 2: a fallback region that cut mid-URL can carry
-    only the key-bearing URL tail, with no scheme left for the scheme
-    guard to see).
+    The span indexes the stanza's RAW body and is used by _on_message() both
+    to slice the quoted text AND to detect a quoted region that overlaps an
+    aesgcm:// URL (OpenCode PR #15 comment 1690, finding 2: a fallback region
+    that cut mid-URL can carry only the key-bearing URL tail, with no scheme
+    left for the scheme guard to see).
+
+    OpenCode PR #15 comments 1701/1703: the bounds are VALIDATED against the
+    stanza body — ``(start, end)`` is returned only when
+    ``0 <= start <= end <= len(body)``, else None. slixmpp's
+    ``Reply.get_fallback_body()`` slices ``body[start:end]`` with only
+    ``start <= end`` checked, so a negative start silently wraps around and
+    an oversized end mis-slices; non-integer attributes must not be coerced
+    either. One validated span now serves BOTH the quote extraction and the
+    overlap check, and the quote is omitted on any doubt.
     """
+    body = stanza.get("body") or ""
     for fallback in stanza.xml.findall("{urn:xmpp:fallback:0}fallback"):
         if (fallback.get("for") or "") != "urn:xmpp:reply:0":
             continue
@@ -349,9 +359,15 @@ def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
         if body_el is None:
             return None
         try:
-            return int(body_el.get("start") or 0), int(body_el.get("end") or 0)
+            start = int(body_el.get("start") or 0)
+            end = int(body_el.get("end") or 0)
         except (TypeError, ValueError):
             return None
+        if not (0 <= start <= end <= len(body)):
+            # Invalid bounds (negative start, start > end, end beyond the
+            # body): omit the quote on doubt (comments 1701/1703).
+            return None
+        return start, end
     return None
 
 
@@ -641,6 +657,22 @@ class XMPPAdapter(BasePlatformAdapter):
         # window (``_record_retractable_id`` eviction) or are retracted
         # (``delete_message`` doomed-ids invalidation).
         self._omemo_sent_ids: Dict[str, set[str]] = {}
+        # OpenCode PR #15 comments 1702/1703 (W3): per bare JID, the ids of
+        # INBOUND stanzas that carried an OMEMO payload — the messages a
+        # cleartext <reply/> must never point at. _send_text() breaks the
+        # thread (sends chunk 1 unthreaded, WARNING logged) when reply_to
+        # hits one of these ids on a plaintext emission path, rather than
+        # mixing a cleartext reply into an OMEMO exchange. Bounded with the
+        # SAME window pattern as ``_retractable_ids``: a per-chat
+        # ``deque(maxlen=_RETRACTABLE_IDS_CAP)`` whose oldest id is evicted
+        # automatically on insert (see ``_record_omemo_inbound_id``), so the
+        # mapping cannot grow without bound in a long-lived chat. Filled only
+        # by _on_message() when the inbound stanza carries an OMEMO payload
+        # (has_encrypted), with the event message id and — for groupchat —
+        # the room-assigned XEP-0359 stanza-id (the anchor a reply would
+        # use). NOTE: the window is a bounded deque (FIFO eviction) rather
+        # than a plain set, to mirror ``_retractable_ids`` exactly.
+        self._omemo_inbound_ids: Dict[str, deque] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -1310,6 +1342,27 @@ class XMPPAdapter(BasePlatformAdapter):
         """
         self._omemo_sent_ids.setdefault(recipient_bare, set()).add(stanza_id)
 
+    def _record_omemo_inbound_id(self, recipient_bare: str, stanza_id: str) -> None:
+        """Record an INBOUND OMEMO-payload stanza id for ``recipient_bare`` (W3).
+
+        OpenCode PR #15 comments 1702/1703: ``_send_text`` never emits a
+        cleartext ``<reply/>`` pointing at one of these ids — the thread is
+        broken instead of mixing cleartext into an OMEMO exchange. Single
+        fill point with the SAME bounded-window pattern as
+        ``_record_retractable_id``: the per-chat window is a
+        ``deque(maxlen=_RETRACTABLE_IDS_CAP)``, so the oldest id is evicted
+        automatically once the window is full (the cleanup mirrors
+        ``_retractable_ids`` — ids that leave the window are simply
+        forgotten, exactly like evicted retractable ids).
+        """
+        ids = self._omemo_inbound_ids.get(recipient_bare)
+        if not isinstance(ids, deque):
+            # Defensive: replace any non-deque entry (e.g. a plain set
+            # injected directly by a test fake) with a capped window.
+            ids = deque(maxlen=_RETRACTABLE_IDS_CAP)
+            self._omemo_inbound_ids[recipient_bare] = ids
+        ids.append(stanza_id)
+
     def _record_enqueued_id(self, recipient_bare: str, stanza: Any, omemo: bool = False) -> None:
         """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
 
@@ -1371,6 +1424,14 @@ class XMPPAdapter(BasePlatformAdapter):
         never threaded (see the loop below). The stanza id is recorded only
         after each chunk's ``send()`` succeeded (PR #9 enqueue-time semantics),
         reply stanzas included.
+
+        OpenCode PR #15 comments 1702/1703 (W3): a cleartext ``<reply/>``
+        never points at an OMEMO-payload message. When ``reply_to`` is the
+        id of an INBOUND stanza that carried an OMEMO payload (tracked in
+        ``_omemo_inbound_ids``), the thread is BROKEN rather than mixed:
+        chunk 1 goes out as an ordinary unthreaded message on the plaintext
+        emission paths and a WARNING is logged. The encrypted paths already
+        go out unthreaded — unchanged.
         """
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
@@ -1390,6 +1451,17 @@ class XMPPAdapter(BasePlatformAdapter):
             force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
         # TASK-7: replies to a tracked MUC room go out as groupchat stanzas.
         mtype = "groupchat" if is_room else "chat"
+
+        # W3 (OpenCode PR #15 comments 1702/1703): never emit a cleartext
+        # <reply/> pointing at an OMEMO-payload message. When the reply
+        # target is an inbound stanza that carried an OMEMO payload, the
+        # thread is BROKEN rather than mixed — chunk 1 is sent as an
+        # ordinary unthreaded message on the plaintext emission paths below
+        # (with a WARNING), instead of a cleartext <reply/> to an OMEMO
+        # message. The encrypted paths already go out unthreaded.
+        thread_broken = bool(reply_to) and reply_to in self._omemo_inbound_ids.get(
+            recipient_bare, ()
+        )
 
         last_msg_id: Optional[str] = None
         try:
@@ -1422,7 +1494,19 @@ class XMPPAdapter(BasePlatformAdapter):
                             "XMPP: reply_to set but xep_0461 unavailable; chunk 1 sent unthreaded"
                         )
                 if thread_plugin is not None and not omemo_attempt:
-                    msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
+                    if thread_broken:
+                        # W3 (OpenCode PR #15 comments 1702/1703): break the
+                        # thread rather than mix a cleartext <reply/> into an
+                        # OMEMO exchange — chunk 1 goes out unthreaded.
+                        logger.warning(
+                            "XMPP: thread broken: target message was OMEMO-protected;"
+                            " no cleartext <reply/> to an OMEMO message — chunk 1"
+                            " sent unthreaded (OpenCode PR #15 comments 1702/1703)"
+                        )
+                        msg = self.client.make_message(mto=recipient, mtype=mtype)
+                        msg["body"] = chunk
+                    else:
+                        msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
                 else:
                     msg = self.client.make_message(mto=recipient, mtype=mtype)
                     msg["body"] = chunk
@@ -1515,11 +1599,21 @@ class XMPPAdapter(BasePlatformAdapter):
                     # here. The plain stanza built at the top of the loop fed
                     # the attempt and was never sent; the fresh id below is
                     # recorded only after send() succeeds (PR #9 semantics).
-                    reply_msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
-                    if reply_msg is not None:
-                        msg = reply_msg
-                        msg["id"] = self.client.new_id()
-                        last_msg_id = msg["id"]
+                    if thread_broken:
+                        # W3 (OpenCode PR #15 comments 1702/1703): same break
+                        # on the plaintext fallback emission — no cleartext
+                        # <reply/> to an OMEMO-payload message.
+                        logger.warning(
+                            "XMPP: thread broken: target message was OMEMO-protected;"
+                            " no cleartext <reply/> to an OMEMO message — chunk 1"
+                            " sent unthreaded (OpenCode PR #15 comments 1702/1703)"
+                        )
+                    else:
+                        reply_msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
+                        if reply_msg is not None:
+                            msg = reply_msg
+                            msg["id"] = self.client.new_id()
+                            last_msg_id = msg["id"]
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
                 # Record the id only now: the chunk was successfully ENQUEUED.
@@ -2038,6 +2132,36 @@ class XMPPAdapter(BasePlatformAdapter):
             return _parse_bool(_get_scoped_secret("XMPP_ROOM_OMEMO"), False)
         return recipient_bare in self._omemo_chats
 
+    def _target_omemo_protected(self, recipient_bare: str, target_id: str) -> bool:
+        """True when the TARGET message — or any member of its correction
+        chain — went out OMEMO-encrypted (W2, OpenCode PR #15 comments
+        1701/1703: "le contrôle doit porter sur le message ciblé, y compris
+        après correction").
+
+        The chain is the resolved target id plus every id tracked in the
+        bounded ``_retractable_ids`` window that resolves to the same root
+        via ``_resolve_retraction_target`` (the per-id ``_correction_root_of``
+        mapping, which survives newer sends). Membership in
+        ``_omemo_sent_ids`` marks the ids of stanzas this adapter sent
+        OMEMO-ENCRYPTED — outbound DMs encrypt opportunistically,
+        independently of ``_omemo_chats``, so chat-level membership cannot
+        tell whether the targeted message itself is OMEMO-protected.
+        """
+        omemo_sent = self._omemo_sent_ids.get(recipient_bare, ())
+        if not omemo_sent:
+            return False
+        if target_id in omemo_sent:
+            return True
+        for tracked_id in self._retractable_ids.get(recipient_bare, ()):
+            if tracked_id == target_id:
+                continue
+            if (
+                self._resolve_retraction_target(recipient_bare, tracked_id) == target_id
+                and tracked_id in omemo_sent
+            ):
+                return True
+        return False
+
     def _resolve_correction_target(self, recipient_bare: str, message_id: str) -> Optional[str]:
         """Resolve the XEP-0308 ``<replace/>`` target for ``message_id``.
 
@@ -2114,6 +2238,16 @@ class XMPPAdapter(BasePlatformAdapter):
         chat that becomes OMEMO-required while the encryption await is parked
         never receives a plaintext correction — the fallback is refused
         fail-closed.
+
+        W2 target-message protection (OpenCode PR #15 comments 1701/1703;
+        decision-19): the control bears on the TARGETED message, including
+        after a correction — when the target itself or any member of its
+        correction chain went out OMEMO-encrypted (``_omemo_sent_ids``, see
+        ``_target_omemo_protected``), the correction is OMEMO-required even
+        in a chat that is not OMEMO-active: encrypted when possible, and
+        REFUSED fail-closed (SendResult(success=False), nothing emitted in
+        cleartext) when encryption is unavailable or fails. No plaintext
+        correction of an OMEMO-protected message, ever.
         """
         if self.client is None:
             return SendResult(success=False, error="not connected")
@@ -2151,7 +2285,17 @@ class XMPPAdapter(BasePlatformAdapter):
         # the chat may become OMEMO-required while the encryption await below
         # is parked, and a stale "not required" must never license a
         # plaintext correction.
-        force_omemo = self._omemo_required(recipient_bare, is_room)
+        # W2 (OpenCode PR #15 comments 1701/1703): the control bears on the
+        # TARGETED message, including after a correction — when the target
+        # itself or any member of its correction chain went out
+        # OMEMO-encrypted, the correction is OMEMO-required (encrypted when
+        # possible, REFUSED fail-closed when encryption is unavailable or
+        # fails) even in a chat that is not OMEMO-active. No plaintext
+        # correction of an OMEMO-protected message, ever.
+        target_omemo_protected = self._target_omemo_protected(recipient_bare, target_id)
+        force_omemo = (
+            self._omemo_required(recipient_bare, is_room) or target_omemo_protected
+        )
         try:
             # TASK-7/11: corrections to a tracked MUC room go out as groupchat
             # (same switch as _send_text).
@@ -2439,7 +2583,12 @@ class XMPPAdapter(BasePlatformAdapter):
           (``_omemo_chats``) AND the per-message check (``_omemo_sent_ids``
           — the RESOLVED target message itself went out OMEMO-encrypted,
           e.g. a bot-first DM encrypted opportunistically before any
-          inbound encrypted stanza marked the chat);
+          inbound encrypted stanza marked the chat). W2 (OpenCode PR #15
+          comments 1701/1703): the per-message check bears on the whole
+          correction CHAIN of the targeted message — the resolved target
+          plus every tracked id resolving to the same root — so a plaintext
+          root later corrected by an ENCRYPTED correction is protected as a
+          whole, and retracting any chain id is refused;
         * xep_0424 plugin unavailable;
         * session not ready (PR #12 comment 1649, B3): client presence is
           not session readiness — while a (re)connect is in flight slixmpp
@@ -2464,14 +2613,15 @@ class XMPPAdapter(BasePlatformAdapter):
         CANNOT be OMEMO-protected and is REFUSED fail-closed (no stanza, no
         local modification, explicit warning; the id stays in
         ``_retractable_ids`` so a retry can succeed if the target ever
-        leaves OMEMO scope). The scope is TARGET-scoped (reviewer r11 F1):
-        an OMEMO-active chat (``_omemo_chats``) OR a target message that
-        itself went out OMEMO-encrypted (``_omemo_sent_ids``) — outbound
-        DMs encrypt opportunistically, independently of ``_omemo_chats``.
-        No cleartext action is ever mixed into an OMEMO exchange.
-        Retractions in genuinely plaintext chats (decision-1 / decision-7)
-        are unaffected: the stanza is built directly and never routed
-        through the OMEMO encryption path.
+        leaves OMEMO scope). The scope is TARGET-scoped (reviewer r11 F1,
+        extended to the whole correction chain by W2 — OpenCode PR #15
+        comments 1701/1703): an OMEMO-active chat (``_omemo_chats``) OR any
+        message of the target's correction chain that went out OMEMO-encrypted
+        (``_omemo_sent_ids``) — outbound DMs encrypt opportunistically,
+        independently of ``_omemo_chats``. No cleartext action is ever mixed
+        into an OMEMO exchange. Retractions in genuinely plaintext chats
+        (decision-1 / decision-7) are unaffected: the stanza is built
+        directly and never routed through the OMEMO encryption path.
 
         On success (PR #12 comment 1649, B2) ALL ids associated with the
         retracted message are invalidated — the original AND every
@@ -2562,12 +2712,28 @@ class XMPPAdapter(BasePlatformAdapter):
         # target message itself went out OMEMO-encrypted: no stanza, no local
         # modification (the id stays retractable), explicit decision-19
         # warning.
-        if retract_target in self._omemo_sent_ids.get(recipient_bare, ()):
+        #
+        # W2 (OpenCode PR #15 comments 1701/1703): the control bears on the
+        # TARGETED message, INCLUDING AFTER A CORRECTION — compute the whole
+        # chain (the resolved target plus every tracked id that resolves to
+        # the same root) and refuse when ANY chain id went out
+        # OMEMO-encrypted. A plaintext root later corrected by an ENCRYPTED
+        # correction is therefore protected as a whole: retracting either
+        # the root or the correction fresh id is refused.
+        omemo_sent = self._omemo_sent_ids.get(recipient_bare, ())
+        chain_ids = {retract_target}
+        for tracked_id in self._retractable_ids.get(recipient_bare, ()):
+            if tracked_id == retract_target or (
+                self._resolve_retraction_target(recipient_bare, tracked_id)
+                == retract_target
+            ):
+                chain_ids.add(tracked_id)
+        if any(chain_id in omemo_sent for chain_id in chain_ids):
             logger.warning(
-                "XMPP: refusing retraction of id %s in %s (target message was"
-                " sent OMEMO-encrypted; decision-19 fail-closed: no plaintext"
-                " retraction on an OMEMO target — body-less stanzas cannot be"
-                " OMEMO-encrypted)",
+                "XMPP: refusing retraction of id %s in %s (target message or a"
+                " correction in its chain was sent OMEMO-encrypted; decision-19"
+                " fail-closed: no plaintext retraction on an OMEMO target —"
+                " body-less stanzas cannot be OMEMO-encrypted)",
                 message_id,
                 recipient_bare,
             )
@@ -3406,6 +3572,21 @@ class XMPPAdapter(BasePlatformAdapter):
                     if origin_el is not None and origin_el.get("id"):
                         event_message_id = f"origin:{origin_el.get('id')}"
                         break
+            # W3 (OpenCode PR #15 comments 1702/1703): record the ids of
+            # INBOUND stanzas carrying an OMEMO payload so _send_text never
+            # emits a cleartext <reply/> pointing at one — the thread is
+            # broken rather than mixed. Record the event message id and, for
+            # groupchat, ALSO the room-assigned XEP-0359 stanza-id (the
+            # anchor a reply would actually use). Keyed by chat_id (the DM
+            # bare JID, or the room bare JID for groupchat) — the same bare
+            # JID _send_text resolves outbound replies to.
+            if has_encrypted:
+                if event_message_id:
+                    self._record_omemo_inbound_id(chat_id, event_message_id)
+                if is_groupchat:
+                    room_stanza_id = self._room_assigned_stanza_id(msg, room_bare)
+                    if room_stanza_id:
+                        self._record_omemo_inbound_id(chat_id, room_stanza_id)
             # XEP-0461: extract the reply context (replied-to message id +
             # quoted text) from the stanza onto the event for gateway context
             # injection. Best-effort, wrapped in try/except pass: the xep_0461
@@ -3428,8 +3609,9 @@ class XMPPAdapter(BasePlatformAdapter):
             # unverified wire body of an OMEMO stanza.
             # The <reply/> element carries no body of its own
             # per XEP-0461 (Reply.interfaces == {"id", "to"}); the text is the
-            # QUOTED portion of the stanza body — the XEP-0428 fallback body
-            # (get_fallback_body()), i.e. the text of the REPLIED-TO message,
+            # QUOTED portion of the stanza body — the XEP-0428 fallback region
+            # body[start:end] sliced from the validated span (W1, comments
+            # 1701/1703), i.e. the text of the REPLIED-TO message,
             # which is what the hermes contract documents reply_to_text as
             # (gateway/platforms/event.py) and what the gateway renders as a
             # 'Replying to:' pointer (gateway/run_inbound.py). When the sender
@@ -3439,13 +3621,26 @@ class XMPPAdapter(BasePlatformAdapter):
             # reply's own text.
             reply_to_message_id: Optional[str] = None
             reply_to_text: Optional[str] = None
+            # W1 (OpenCode PR #15 comments 1701/1703): ONE validated span
+            # serves BOTH the quote extraction and the aesgcm overlap check
+            # below — the quote is sliced from the same bounds that
+            # _reply_fallback_span validated against the source body, and is
+            # omitted on any doubt (invalid/absent span -> no quote), instead
+            # of relying on slixmpp's get_fallback_body() whose unchecked
+            # body[start:end] slice silently wraps on a negative start and
+            # mis-slices on an oversized end.
+            reply_span: Optional[tuple[int, int]] = None
             try:
                 if reply_source.xml.find("{urn:xmpp:reply:0}reply") is not None:
                     reply_elem = reply_source.get("reply")
                     if reply_elem is not None:
                         reply_to_message_id = reply_elem.get("id")
-                        quoted = reply_elem.get_fallback_body()
-                        reply_to_text = quoted if quoted else None
+                        reply_span = _reply_fallback_span(reply_source)
+                        if reply_span is not None:
+                            quote_start, quote_end = reply_span
+                            source_body = reply_source.get("body", "") or ""
+                            quoted = source_body[quote_start:quote_end]
+                            reply_to_text = quoted if quoted else None
             except Exception:
                 pass
             # Origin gate (OpenCode PR #15 comment 1690, finding 1;
@@ -3476,19 +3671,22 @@ class XMPPAdapter(BasePlatformAdapter):
             #     the source body — a fallback region that cut mid-URL can
             #     carry only the key-bearing URL TAIL (e.g. "]/img.png#KEY"
             #     or "#KEY", no scheme left), which guard (1) cannot see.
+            #     W1 (comments 1701/1703): guards (1) and (2) now share ONE
+            #     validated span — the quote is sliced from the same bounds
+            #     the overlap check scans, and omitted on any doubt.
             if reply_to_text and "aesgcm://" in reply_to_text.lower():
                 reply_to_text = None
-            elif reply_to_text:
-                span = _reply_fallback_span(reply_source)
-                if span is not None:
-                    quote_start, quote_end = span
-                    source_body = reply_source.get("body", "") or ""
-                    for match in re.finditer(
-                        _AESGCM_URL_PATTERN, source_body, flags=re.IGNORECASE
-                    ):
-                        if quote_start < match.end() and match.start() < quote_end:
-                            reply_to_text = None
-                            break
+            elif reply_to_text and reply_span is not None:
+                # W1 (comments 1701/1703): the overlap check uses the SAME
+                # validated (start, end) the quote was sliced from.
+                quote_start, quote_end = reply_span
+                source_body = reply_source.get("body", "") or ""
+                for match in re.finditer(
+                    _AESGCM_URL_PATTERN, source_body, flags=re.IGNORECASE
+                ):
+                    if quote_start < match.end() and match.start() < quote_end:
+                        reply_to_text = None
+                        break
             # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
             # room-assigned stanza-id, never on the stanza id attribute;
             # without one the message cannot be replied to, so the override is
