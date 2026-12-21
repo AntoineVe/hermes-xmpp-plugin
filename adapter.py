@@ -6,11 +6,13 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import uuid
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -60,6 +62,69 @@ _WIRE_CHUNK_SIZE = 2000
 # rejected: ids sent before a reconnect are still on the wire and remain
 # valid retraction targets, so only the per-chat window is bounded.
 _RETRACTABLE_IDS_CAP = 50
+
+# OpenCode PR #15 comments 1702/1703 (W3 / defensive reply-target tracking):
+# separate bounded per-chat caps for plaintext authorizations vs protected
+# tombstones. Plaintext eviction only yields ``unknown``; protected eviction
+# latches anchor-only saturation for that chat (no new clear authorizations
+# may be added afterwards; already-known disjoint clear entries remain until
+# expiration or protected purge).
+_PLAINTEXT_REPLY_TARGETS_CAP = 500
+_PROTECTED_REPLY_TARGETS_CAP = 2048
+# Separate bounded windows for outbound target/chain protection bookkeeping
+# (PR #15 / decision-19): kept independent from ``_retractable_ids`` so
+# retractability eviction or cleanup never drops protected evidence or lets an
+# unknown/evicted id appear known-clear.
+_OUTBOUND_PLAINTEXT_TARGETS_CAP = 500
+_OUTBOUND_PROTECTED_TARGETS_CAP = 2048
+_OUTBOUND_CORRECTION_LINKS_CAP = 2048
+_OUTBOUND_AMBIGUOUS_TARGETS_CAP = 2048
+_OUTBOUND_INDEPENDENT_TARGETS_CAP = 2048
+
+# Disjoint identifier namespaces for inbound reply targets:
+# - DM uses ``dm`` (raw/origin id)
+# - MUC separates ``room_canonical`` (room-assigned XEP-0359 stanza-id) from
+#   ``raw`` (message id / origin-id fallback). Only ``room_canonical`` or
+#   ``dm`` may carry a cleartext XEP-0461 <reply/> link.
+_REPLY_TARGET_NS_DM = "dm"
+_REPLY_TARGET_NS_ROOM_CANONICAL = "room_canonical"
+_REPLY_TARGET_NS_RAW = "raw"
+
+# Explicit per-(chat, namespace, message_id) classification states for inbound
+# reply targets. Absence/eviction is always treated as ``unknown`` (fail-closed:
+# never permission for plaintext emission or a cleartext <reply/> link).
+_REPLY_TARGET_PLAINTEXT = "known_plaintext"
+_REPLY_TARGET_PROTECTED = "known_protected"
+_REPLY_TARGET_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class _OutboundTargetResolution:
+    """Resolved outbound target provenance and protection state for one chat."""
+
+    root_id: Optional[str]
+    chain_ids: frozenset[str]
+    protection: str
+    reason: str
+
+# Single definitions of the WARNING logs emitted by _send_text when a reply
+# target is not known_plaintext (never include user content, keys or secrets):
+# - thread broken when an encrypted body is emitted without a cleartext <reply/>;
+# - refusal when no encrypted stanza can be emitted for a protected/unknown target.
+_THREAD_BROKEN_OMEMO_WARNING = (
+    "XMPP: thread broken: reply target state=%s; no cleartext <reply/>"
+    " attached — sending encrypted body unthreaded"
+    " (OpenCode PR #15 comments 1702/1703)"
+)
+_REPLY_PLAINTEXT_REFUSED_WARNING = (
+    "XMPP: reply send refused: target state=%s; refusing plaintext emission"
+    " without OMEMO encryption (OpenCode PR #15 comments 1702/1703)"
+)
+# Fixed content-free warning for an outbound text stanza whose actual wire id
+# does not satisfy the instance-issued expected-id authority check.
+_OUTBOUND_TARGET_ID_CLEAR_REFUSED_WARNING = (
+    "XMPP: outbound text target id authority mismatch; refusing known-clear provenance"
+)
 
 
 def _omemo_available() -> bool:
@@ -293,6 +358,103 @@ def _log_safe_url(url: str) -> str:
     return url
 
 
+# Redaction-only aesgcm:// URL pattern (OpenCode PR #15 comment 1690,
+# finding 2): matches the ENTIRE URL token, including IPv6 bracket hosts —
+# the previous pattern stopped at "]" and left the key-bearing tail
+# ("]/img.png#KEY") in the text. Deliberately NOT the _extract_url pattern:
+# the case-sensitive download path is unchanged (decision-18).
+_AESGCM_URL_PATTERN = r"aesgcm://\S+"
+
+
+def _redact_aesgcm_urls(text: str) -> str:
+    """Replace every ``aesgcm://`` URL in ``text`` with a neutral placeholder.
+
+    An ``aesgcm://`` URL carries its AES-256-GCM key in the URL fragment
+    (XEP-0454), and that key is the only secret protecting the uploaded
+    ciphertext: it must never reach the model-facing text, in ANY case —
+    including when the media download fails and the raw body would otherwise
+    be delivered unchanged. The scheme match is CASE-INSENSITIVE (RFC 3986
+    schemes are case-insensitive): an "AESGCM://" variant bypasses the
+    case-sensitive download path (``url.startswith("aesgcm://")`` /
+    :meth:`XMPPAdapter._extract_url`, pre-existing) but must still be redacted
+    here. The match covers the ENTIRE URL token (OpenCode PR #15 comment
+    1690, finding 2) — including IPv6 bracket hosts, which the old pattern
+    truncated at "]", leaving the key-bearing tail in the text. Trailing
+    sentence punctuation (.,;:!?) is stripped from the match
+    (the same convention as :meth:`XMPPAdapter._extract_url`) and kept after
+    the placeholder.
+    """
+    if not text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        url = match.group(0).rstrip(".,;:!?")
+        return "[media chiffre]" + match.group(0)[len(url):]
+
+    return re.sub(_AESGCM_URL_PATTERN, _replace, text, flags=re.IGNORECASE)
+
+
+def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
+    """The VALIDATED XEP-0428 ``<fallback for="urn:xmpp:reply:0">`` body
+    start/end span of ``stanza``, or None when absent, malformed, or
+    out of bounds.
+
+    Read from the raw XML (direct children of the message only) so the check
+    does not depend on the optional xep_0428 stanza plugin being registered.
+    The span indexes the stanza's RAW body and is used by _on_message() both
+    to slice the quoted text AND to detect a quoted region that overlaps an
+    aesgcm:// URL (OpenCode PR #15 comment 1690, finding 2: a fallback region
+    that cut mid-URL can carry only the key-bearing URL tail, with no scheme
+    left for the scheme guard to see).
+
+    OpenCode PR #15 comments 1701/1703: the bounds are VALIDATED against the
+    stanza body — ``(start, end)`` is returned only when there is exactly one
+    direct ``<fallback for="urn:xmpp:reply:0">`` with exactly one direct
+    ``{urn:xmpp:fallback:0}body`` selector, explicit nonempty unsigned ASCII
+    integer ``start``/``end`` attributes, and ``0 <= start < end <= len(body)``,
+    else None. Unrelated ``<fallback for="...">`` declarations are ignored.
+    slixmpp's ``Reply.get_fallback_body()`` slices ``body[start:end]`` with
+    only ``start <= end`` checked, so a negative start silently wraps around
+    and an oversized end mis-slices; non-integer, empty, or ambiguous
+    duplicate declarations must not be coerced or accepted either. One
+    validated span now serves BOTH the quote extraction and the overlap check,
+    and the quote is omitted on any doubt.
+    """
+    body = stanza.get("body") or ""
+    fallbacks = [
+        fallback
+        for fallback in stanza.xml.findall("{urn:xmpp:fallback:0}fallback")
+        if (fallback.get("for") or "") == "urn:xmpp:reply:0"
+    ]
+    if len(fallbacks) != 1:
+        return None
+    body_els = fallbacks[0].findall("{urn:xmpp:fallback:0}body")
+    if len(body_els) != 1:
+        return None
+    body_el = body_els[0]
+    raw_start = body_el.get("start")
+    raw_end = body_el.get("end")
+    if not raw_start or not raw_end:
+        return None
+    if not (
+        raw_start.isascii()
+        and raw_start.isdigit()
+        and raw_end.isascii()
+        and raw_end.isdigit()
+    ):
+        return None
+    try:
+        start = int(raw_start)
+        end = int(raw_end)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start < end <= len(body)):
+        # Invalid bounds (negative start, empty range, start > end, end beyond
+        # the body): omit the quote on doubt (comments 1701/1703).
+        return None
+    return start, end
+
+
 def _is_blocked_ssrf_url(url: str) -> bool:
     """Return True when a URL resolves to a loopback/private/link-local/reserved address.
 
@@ -522,6 +684,14 @@ class XMPPAdapter(BasePlatformAdapter):
         # whose target is not the last message, leaving the stale bubble on
         # screen).
         self._last_sent_id: Dict[str, str] = {}
+        # Instance-local opaque target-id authority (TASK-22 follow-up):
+        # ``hx-<token_hex(8)>-<monotonic counter>``. The random prefix is
+        # fixed for this adapter instance and the counter never resets, so an
+        # outbound text/media/correction id is never reused even after bounded
+        # tracking entries are evicted. Wired first into _send_text only;
+        # media/edit keep their existing path until the next unit.
+        self._outbound_target_prefix = f"hx-{secrets.token_hex(8)}"
+        self._outbound_target_counter = 0
         # XEP-0308 correction-chain state (PR #9 review round 2, comment 1622):
         # while the last stanza sent in a chat is one of OUR corrections,
         # ``_correction_root`` holds the ORIGINAL message id that every
@@ -536,18 +706,6 @@ class XMPPAdapter(BasePlatformAdapter):
         # _resolve_correction_target.
         self._correction_root: Dict[str, str] = {}
         self._correction_fresh_id: Dict[str, str] = {}
-        # TASK-23 (PR #12 review comment 1649, B1/B2): per-id mapping of each
-        # correction stanza's FRESH id to its chain's ORIGINAL id. Unlike the
-        # singleton ``_correction_root`` / ``_correction_fresh_id`` above —
-        # which a fresh send pops at the post-enqueue recording point — this
-        # mapping SURVIVES newer sends, so a retraction can still resolve a
-        # correction fresh id to the original id XEP-0424 §5 requires and
-        # invalidate the whole chain on success. Written only by
-        # ``edit_message`` at its post-enqueue recording point; pruned when
-        # the id leaves the bounded ``_retractable_ids`` window (see
-        # ``_record_retractable_id``) or is retracted, so it stays bounded by
-        # the window.
-        self._correction_root_of: Dict[str, str] = {}
         # XEP-0424 retraction state (TASK-23): per bare JID, the ids of the
         # stanzas THIS adapter sent that may still be retracted. Filled only
         # at the post-enqueue recording points (_record_enqueued_id for
@@ -563,6 +721,26 @@ class XMPPAdapter(BasePlatformAdapter):
         # in a long-lived chat; ids that fall out of the window are refused
         # like any unknown id.
         self._retractable_ids: Dict[str, deque] = {}
+        # OpenCode PR #15 comments 1702/1703: separate bounded per-chat windows
+        # for plaintext reply-target authorizations and protected tombstones,
+        # keyed by ``(namespace, message_id)`` where DM uses ``dm`` and MUC
+        # uses disjoint ``room_canonical`` / ``raw`` namespaces. Protected
+        # evidence dominates identical id strings across all namespaces and
+        # purges matching plaintext authorizations. On first protected eviction
+        # the chat is latched in ``_reply_targets_saturated`` so no new clear
+        # authorizations are added for that chat.
+        self._plaintext_reply_targets: Dict[str, OrderedDict[tuple[str, str], bool]] = {}
+        self._protected_reply_targets: Dict[str, OrderedDict[tuple[str, str], bool]] = {}
+        self._reply_targets_saturated: set[str] = set()
+        # Separate bounded per-chat records for OUTBOUND message/chain
+        # protection (PR #15 / decision-19). Kept independent from
+        # ``_retractable_ids`` so eviction or retraction never drops a
+        # protected tombstone or turns absence into known-clear permission.
+        self._outbound_plaintext_ids: Dict[str, OrderedDict[str, bool]] = {}
+        self._outbound_protected_ids: Dict[str, OrderedDict[str, bool]] = {}
+        self._outbound_ambiguous_ids: Dict[str, OrderedDict[str, bool]] = {}
+        self._outbound_independent_ids: Dict[str, OrderedDict[str, bool]] = {}
+        self._outbound_chain_root_of: Dict[str, OrderedDict[str, str]] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -690,6 +868,16 @@ class XMPPAdapter(BasePlatformAdapter):
                 self.client.register_plugin("xep_0444")  # Message Reactions (TASK-21)
             except Exception as exc:
                 logger.warning("XMPP: xep_0444 unavailable, reactions disabled: %s", exc)
+            # TASK-22: XEP-0461 Message Replies (threaded replies).
+            # Optional capability: if this slixmpp lacks the plugin (its
+            # xep_0030 / xep_0428 deps are registered above / auto-loaded by
+            # register_plugin), keep connecting without reply threading
+            # rather than failing the whole connect (same pattern as
+            # xep_0424 / xep_0444 above).
+            try:
+                self.client.register_plugin("xep_0461")  # Message Replies (TASK-22)
+            except Exception as exc:
+                logger.warning("XMPP: xep_0461 unavailable, reply threading disabled: %s", exc)
 
             if self.omemo_enabled:
                 from hermes_constants import get_hermes_home
@@ -1047,9 +1235,11 @@ class XMPPAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        # reply_to is accepted for base-class compatibility but unused: XMPP has
-        # no reply-threading primitive wired into this adapter's delivery path.
-        logger.debug("XMPP: send() called chat_id=%s content=%r", chat_id, content[:80])
+        # reply_to is the stanza id of the inbound message this send answers
+        # (base-class contract). TASK-22 / XEP-0461: it is wired through to
+        # _send_text(), which threads the FIRST chunk as a reply on the
+        # plaintext path when the xep_0461 plugin is available.
+        logger.debug("XMPP: send() called chat_id=%s len=%d", chat_id, len(content))
         if self.client is None:
             logger.error("XMPP: cannot send, client not connected")
             return SendResult(success=False, error="not connected")
@@ -1069,12 +1259,12 @@ class XMPPAdapter(BasePlatformAdapter):
         # fires only after the agent turn has settled.
         if recipient_bare in self._voice_reply_chats:
             if is_tool_progress:
-                return await self._send_text(recipient, text)
+                return await self._send_text(recipient, text, reply_to=reply_to)
             self._voice_reply_chats[recipient_bare]["text"] = text
             self._schedule_voice_reply(recipient_bare, recipient)
-            return await self._send_text(recipient, text)
+            return await self._send_text(recipient, text, reply_to=reply_to)
 
-        return await self._send_text(recipient, text)
+        return await self._send_text(recipient, text, reply_to=reply_to)
 
     @staticmethod
     def _is_tool_progress_message(
@@ -1171,6 +1361,68 @@ class XMPPAdapter(BasePlatformAdapter):
         logger.warning("XMPP: TTS audio generation failed or empty; skipping voice reply")
         return SendResult(success=False, error="TTS audio generation failed")
 
+    def _next_outbound_target_id(self) -> str:
+        """Return the next opaque, XML-safe, instance-local outbound target id.
+
+        Format: ``hx-<secrets.token_hex(8)>-<monotonic instance counter>``.
+        The per-instance random prefix isolates this adapter and the counter
+        never resets, so an ordinary targetable id is never reused even after
+        bounded tracking entries are evicted.
+        """
+        self._outbound_target_counter += 1
+        return f"{self._outbound_target_prefix}-{self._outbound_target_counter}"
+
+    def _is_instance_outbound_target_id(self, stanza_id: Optional[str]) -> bool:
+        """Return True when ``stanza_id`` carries this instance's target-id prefix."""
+        if not isinstance(stanza_id, str) or not stanza_id:
+            return False
+        prefix = f"{self._outbound_target_prefix}-"
+        if not stanza_id.startswith(prefix):
+            return False
+        suffix = stanza_id[len(prefix):]
+        return suffix.isdigit() and int(suffix) > 0
+
+    @staticmethod
+    def _safe_stanza_id(stanza: Any) -> Optional[str]:
+        """Return a non-empty string stanza id, or None without raising."""
+        try:
+            value = stanza["id"]
+        except Exception:
+            return None
+        return value if isinstance(value, str) and value else None
+
+    def _outbound_target_id_observed(self, recipient_bare: str, stanza_id: str) -> bool:
+        """Return True if ``stanza_id`` is already present in this chat's outbound tracking."""
+        if not recipient_bare or not stanza_id:
+            return False
+        if self._last_sent_id.get(recipient_bare) == stanza_id:
+            return True
+        retractable = self._retractable_ids.get(recipient_bare)
+        if retractable is not None:
+            try:
+                if stanza_id in retractable:
+                    return True
+            except TypeError:
+                pass
+        for table_name in (
+            "_outbound_plaintext_ids",
+            "_outbound_protected_ids",
+            "_outbound_ambiguous_ids",
+            "_outbound_independent_ids",
+        ):
+            table = getattr(self, table_name, None)
+            if not isinstance(table, dict):
+                continue
+            chat_table = table.get(recipient_bare)
+            if isinstance(chat_table, dict) and stanza_id in chat_table:
+                return True
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        if isinstance(links, dict) and (
+            stanza_id in links or stanza_id in links.values()
+        ):
+            return True
+        return stanza_id in self._active_outbound_ids(recipient_bare)
+
     def _record_retractable_id(self, recipient_bare: str, stanza_id: str) -> None:
         """Record ``stanza_id`` as retractable for ``recipient_bare`` (TASK-23).
 
@@ -1187,16 +1439,623 @@ class XMPPAdapter(BasePlatformAdapter):
             # injected directly by a test fake) with a capped window.
             ids = deque(maxlen=_RETRACTABLE_IDS_CAP)
             self._retractable_ids[recipient_bare] = ids
-        # TASK-23 (PR #12 comment 1649, B1): when the window is full, the
-        # append below evicts the OLDEST id — drop its correction-root
-        # mapping at the same point so ``_correction_root_of`` stays bounded
-        # by the window (a no-op when the evicted id is not a correction
-        # fresh id).
-        if ids.maxlen is not None and len(ids) >= ids.maxlen:
-            self._correction_root_of.pop(ids[0], None)
         ids.append(stanza_id)
 
-    def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
+    def _record_omemo_sent_id(self, recipient_bare: str, stanza_id: str) -> None:
+        """Record ``stanza_id`` as OMEMO-protected on the wire for ``recipient_bare``.
+
+        decision-19 TARGET-scoped fail-closed (reviewer r11 F1, BLOCKING):
+        ``_omemo_chats`` is mutated only by INBOUND stanzas, while outbound
+        DMs encrypt OPPORTUNISTICALLY whenever the plugin is enabled — so
+        chat-level membership cannot tell whether a given SENT stanza went
+        out encrypted. Single-store wrapper around the bounded chat-scoped
+        ``_outbound_protected_ids`` tombstone so retractability eviction or
+        retraction cleanup can never drop protected provenance.
+        """
+        self._record_outbound_target_state(
+            recipient_bare, stanza_id, _REPLY_TARGET_PROTECTED
+        )
+
+    def _active_outbound_ids(self, recipient_bare: str) -> set[str]:
+        """Return currently active outbound root/fresh/last-sent ids for ``recipient_bare``."""
+        active: set[str] = set()
+        for value in (
+            self._last_sent_id.get(recipient_bare),
+            self._correction_root.get(recipient_bare),
+            self._correction_fresh_id.get(recipient_bare),
+        ):
+            if value:
+                active.add(value)
+        return active
+
+    def _select_outbound_lru_key(
+        self,
+        recipient_bare: str,
+        table: OrderedDict[str, Any],
+        *,
+        is_link: bool = False,
+    ) -> str:
+        """Select the oldest inactive LRU key from ``table`` without removing it."""
+        active = self._active_outbound_ids(recipient_bare)
+        for key, value in table.items():
+            if key in active:
+                continue
+            if is_link and value in active:
+                continue
+            return key
+        return next(iter(table))
+
+    def _evict_outbound_lru_entry(
+        self,
+        recipient_bare: str,
+        table: OrderedDict[str, Any],
+        *,
+        is_link: bool = False,
+    ) -> str:
+        """Evict the oldest inactive LRU entry from ``table`` (oldest overall if all active)."""
+        evicted_key = self._select_outbound_lru_key(
+            recipient_bare, table, is_link=is_link
+        )
+        table.pop(evicted_key, None)
+        return evicted_key
+
+    def _is_outbound_id_contaminated(self, recipient_bare: str, stanza_id: str) -> bool:
+        """Return True if ``stanza_id`` directly carries protected or ambiguous evidence."""
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        if isinstance(protected, OrderedDict) and stanza_id in protected:
+            return True
+        ambiguous = self._outbound_ambiguous_ids.get(recipient_bare)
+        return isinstance(ambiguous, OrderedDict) and stanza_id in ambiguous
+
+    def _outbound_chain_contaminated(self, recipient_bare: str, message_id: str) -> bool:
+        """Return True if any currently resolvable chain/member is protected or ambiguous."""
+        _, chain_ids, _ = self._outbound_chain_members(recipient_bare, message_id)
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        ambiguous = self._outbound_ambiguous_ids.get(recipient_bare)
+        for cid in chain_ids:
+            if isinstance(protected, OrderedDict) and cid in protected:
+                return True
+            if isinstance(ambiguous, OrderedDict) and cid in ambiguous:
+                return True
+        return False
+
+    def _contaminate_outbound_chain(self, recipient_bare: str, message_id: str) -> None:
+        """Apply non-clear state to every currently resolvable chain member.
+
+        Purges all clear authorizations of the resolved root, message id and
+        every reachable alias/cycle member BEFORE any link is dropped, then
+        marks each non-protected member ambiguous (protected dominates
+        ambiguous). Markers are trimmed separately after the plaintext purge
+        so storage stays bounded without recursive eviction cascades.
+        """
+        if not recipient_bare or not message_id:
+            return
+        _, chain_ids, _ = self._outbound_chain_members(recipient_bare, message_id)
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        if isinstance(plaintext, OrderedDict):
+            for cid in chain_ids:
+                plaintext.pop(cid, None)
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        ambiguous = self._outbound_ambiguous_ids.get(recipient_bare)
+        if not isinstance(ambiguous, OrderedDict):
+            ambiguous = OrderedDict()
+            self._outbound_ambiguous_ids[recipient_bare] = ambiguous
+        for cid in chain_ids:
+            if isinstance(protected, OrderedDict) and cid in protected:
+                continue
+            if cid in ambiguous:
+                ambiguous.move_to_end(cid)
+            else:
+                ambiguous[cid] = True
+        while len(ambiguous) > _OUTBOUND_AMBIGUOUS_TARGETS_CAP:
+            ambiguous.popitem(last=False)
+
+    def _deauthorize_evicted_outbound_id(
+        self,
+        recipient_bare: str,
+        evicted_id: str,
+        *,
+        contaminated: Optional[bool] = None,
+    ) -> None:
+        """Deauthorize ``evicted_id`` and any dependent aliases so no orphan stays plain.
+
+        When the evicted id carried protected/ambiguous evidence (explicitly
+        passed by callers that already popped the marker, or detected here),
+        all currently resolvable chain members are first made non-clear while
+        links are still tracked, so dropping the link can never downgrade a
+        root to clear.
+        """
+        if contaminated is None:
+            contaminated = self._is_outbound_id_contaminated(
+                recipient_bare, evicted_id
+            )
+        if contaminated:
+            self._contaminate_outbound_chain(recipient_bare, evicted_id)
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        to_drop: set[str] = {evicted_id}
+        if isinstance(links, OrderedDict):
+            changed = True
+            while changed:
+                changed = False
+                for alias_id, mapped_root in list(links.items()):
+                    if alias_id in to_drop or mapped_root in to_drop:
+                        links.pop(alias_id, None)
+                        if alias_id not in to_drop:
+                            to_drop.add(alias_id)
+                            changed = True
+        if isinstance(plaintext, OrderedDict):
+            for stale_id in to_drop:
+                plaintext.pop(stale_id, None)
+
+    def _mark_outbound_ambiguous(self, recipient_bare: str, stanza_id: str) -> None:
+        """Mark ``stanza_id`` and its resolvable chain ambiguous, purging clear state."""
+        if not recipient_bare or not stanza_id:
+            return
+        self._contaminate_outbound_chain(recipient_bare, stanza_id)
+
+    def _record_outbound_independent_id(
+        self, recipient_bare: str, stanza_id: str
+    ) -> None:
+        """Record an independent enqueued outbound message id; flag reuse of an alias."""
+        if not recipient_bare or not stanza_id:
+            return
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        if isinstance(links, OrderedDict) and stanza_id in links:
+            self._mark_outbound_ambiguous(recipient_bare, stanza_id)
+            return
+        independent = self._outbound_independent_ids.get(recipient_bare)
+        if not isinstance(independent, OrderedDict):
+            independent = OrderedDict()
+            self._outbound_independent_ids[recipient_bare] = independent
+        if stanza_id in independent:
+            independent.move_to_end(stanza_id)
+            return
+        while len(independent) >= _OUTBOUND_INDEPENDENT_TARGETS_CAP:
+            evicted_id = self._evict_outbound_lru_entry(recipient_bare, independent)
+            if evicted_id == stanza_id:
+                continue
+        independent[stanza_id] = True
+
+    def _record_outbound_target_state(
+        self, recipient_bare: str, stanza_id: str, state: str
+    ) -> None:
+        """Record an outbound stanza's actual send protection state.
+
+        Reuses the inbound reply target state tokens (``known_plaintext`` /
+        ``known_protected``). Protected tombstones always dominate and purge
+        all clear authorizations of every currently resolvable chain member
+        (protected dominates ambiguous) before any link can be dropped, so an
+        evicted or ambiguous alias can never downgrade its root to clear.
+        Any clear observation inside an already contaminated chain is refused
+        with a fixed content-free local warning. Bounded per-chat LRU
+        eviction deauthorizes only the evicted id (and any dependent orphan
+        aliases) without saturating the whole chat.
+        """
+        if not recipient_bare or not stanza_id:
+            return
+        if state not in (_REPLY_TARGET_PLAINTEXT, _REPLY_TARGET_PROTECTED):
+            return
+        if state == _REPLY_TARGET_PROTECTED:
+            plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+            if isinstance(plaintext, OrderedDict):
+                plaintext.pop(stanza_id, None)
+            protected = self._outbound_protected_ids.get(recipient_bare)
+            if not isinstance(protected, OrderedDict):
+                protected = OrderedDict()
+                self._outbound_protected_ids[recipient_bare] = protected
+            if stanza_id in protected:
+                protected.move_to_end(stanza_id)
+                self._contaminate_outbound_chain(recipient_bare, stanza_id)
+                return
+            while len(protected) >= _OUTBOUND_PROTECTED_TARGETS_CAP:
+                evicted_id = self._select_outbound_lru_key(recipient_bare, protected)
+                protected.pop(evicted_id, None)
+                self._deauthorize_evicted_outbound_id(
+                    recipient_bare, evicted_id, contaminated=True
+                )
+            protected[stanza_id] = True
+            self._contaminate_outbound_chain(recipient_bare, stanza_id)
+            return
+
+        # state == _REPLY_TARGET_PLAINTEXT
+        # Any clear observation within a currently contaminated chain is
+        # refused fail-closed, purging nothing and logging only.
+        if self._outbound_chain_contaminated(recipient_bare, stanza_id):
+            logger.warning(
+                "XMPP: refusing clear outbound target observation (decision-19 "
+                "fail-closed: correction chain is protected or ambiguous)"
+            )
+            return
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        if not isinstance(plaintext, OrderedDict):
+            plaintext = OrderedDict()
+            self._outbound_plaintext_ids[recipient_bare] = plaintext
+        if stanza_id in plaintext:
+            plaintext.move_to_end(stanza_id)
+            return
+        while len(plaintext) >= _OUTBOUND_PLAINTEXT_TARGETS_CAP:
+            evicted_id = self._evict_outbound_lru_entry(recipient_bare, plaintext)
+            self._deauthorize_evicted_outbound_id(recipient_bare, evicted_id)
+        plaintext[stanza_id] = True
+
+    def _record_outbound_chain_link(
+        self, recipient_bare: str, fresh_id: str, root_id: str
+    ) -> None:
+        """Record an outbound correction alias ``fresh_id -> root_id``.
+
+        Kept in a separate bounded per-chat ``OrderedDict`` independent of
+        ``_retractable_ids``. Never overwrites a
+        previously assigned alias root: reusing an alias for a different root
+        or reusing an independent enqueued id marks it ambiguous and purges
+        its plaintext entry. Eviction uses bounded LRU preferring inactive
+        links, deauthorizes the evicted alias (and any orphan dependents),
+        and never latches the chat into saturation.
+        """
+        if not recipient_bare or not fresh_id or not root_id:
+            return
+        if fresh_id == root_id:
+            self._mark_outbound_ambiguous(recipient_bare, fresh_id)
+            return
+        independent = self._outbound_independent_ids.get(recipient_bare)
+        if isinstance(independent, OrderedDict) and fresh_id in independent:
+            self._mark_outbound_ambiguous(recipient_bare, fresh_id)
+            return
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        if not isinstance(links, OrderedDict):
+            links = OrderedDict()
+            self._outbound_chain_root_of[recipient_bare] = links
+        if fresh_id in links:
+            if links[fresh_id] == root_id:
+                links.move_to_end(fresh_id)
+                self._refresh_outbound_record(recipient_bare, root_id)
+                return
+            # Never overwrite an existing alias root; mark ambiguous instead.
+            self._mark_outbound_ambiguous(recipient_bare, fresh_id)
+            return
+
+        # Reject cycle-forming links without inserting them.
+        cursor = root_id
+        seen: set[str] = {fresh_id}
+        while cursor:
+            if cursor in seen:
+                self._mark_outbound_ambiguous(recipient_bare, fresh_id)
+                return
+            seen.add(cursor)
+            next_root = links.get(cursor)
+            if not next_root:
+                break
+            cursor = next_root
+
+        while len(links) >= _OUTBOUND_CORRECTION_LINKS_CAP:
+            evicted_alias = self._select_outbound_lru_key(
+                recipient_bare, links, is_link=True
+            )
+            # Contaminate the chain BEFORE dropping the link so a
+            # protected/ambiguous alias disappearing can never clear its root.
+            self._deauthorize_evicted_outbound_id(
+                recipient_bare,
+                evicted_alias,
+                contaminated=self._is_outbound_id_contaminated(
+                    recipient_bare, evicted_alias
+                ),
+            )
+            links.pop(evicted_alias, None)
+        links[fresh_id] = root_id
+        self._refresh_outbound_record(recipient_bare, root_id)
+
+    def _refresh_outbound_record(self, recipient_bare: str, stanza_id: str) -> None:
+        """Keep an active/referenced outbound id hot in its LRU table(s)."""
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        if isinstance(plaintext, OrderedDict) and stanza_id in plaintext:
+            plaintext.move_to_end(stanza_id)
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        if isinstance(protected, OrderedDict) and stanza_id in protected:
+            protected.move_to_end(stanza_id)
+
+    def _outbound_chain_members(
+        self, recipient_bare: str, message_id: str
+    ) -> tuple[str, set[str], bool]:
+        """Return ``(root_id, chain_ids, has_cycle)`` from chat-scoped chain links.
+
+        Single chat-scoped source of truth: reads only
+        ``_outbound_chain_root_of`` for ``recipient_bare``.
+        """
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        root_id = message_id
+        seen: set[str] = {root_id}
+        has_cycle = False
+        while True:
+            next_root = None
+            if isinstance(links, OrderedDict):
+                next_root = links.get(root_id)
+            if not next_root:
+                break
+            if next_root in seen:
+                has_cycle = True
+                break
+            seen.add(next_root)
+            root_id = next_root
+
+        chain_ids: set[str] = {root_id, message_id}
+        chain_ids.update(seen)
+        if isinstance(links, OrderedDict):
+            changed = True
+            while changed:
+                changed = False
+                for alias_id, mapped_root in links.items():
+                    if alias_id not in chain_ids and (
+                        mapped_root == root_id or mapped_root in chain_ids
+                    ):
+                        chain_ids.add(alias_id)
+                        changed = True
+        return root_id, chain_ids, has_cycle
+
+    def _resolve_outbound_target(
+        self, recipient_bare: str, message_id: str
+    ) -> _OutboundTargetResolution:
+        """Resolve root, live chain members, protection state, and reason for ``(recipient_bare, message_id)``.
+
+        Protected evidence (``_outbound_protected_ids``) always dominates.
+        Cycles and ambiguous/reused aliases fail closed as ``unknown``.
+        ``known_plaintext`` is returned only when ``message_id``, its resolved
+        ``root_id``, and every live chain member are positively recorded as
+        plaintext.
+        """
+        if not recipient_bare or not message_id:
+            return _OutboundTargetResolution(
+                None, frozenset(), _REPLY_TARGET_UNKNOWN, "invalid_target"
+            )
+        root_id, chain_ids, has_cycle = self._outbound_chain_members(
+            recipient_bare, message_id
+        )
+        frozen_chain = frozenset(chain_ids)
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        for cid in frozen_chain:
+            if isinstance(protected, OrderedDict) and cid in protected:
+                return _OutboundTargetResolution(
+                    root_id, frozen_chain, _REPLY_TARGET_PROTECTED, "protected_member"
+                )
+        if has_cycle:
+            return _OutboundTargetResolution(
+                root_id, frozen_chain, _REPLY_TARGET_UNKNOWN, "cycle"
+            )
+        ambiguous = self._outbound_ambiguous_ids.get(recipient_bare)
+        if isinstance(ambiguous, OrderedDict) and any(
+            cid in ambiguous for cid in frozen_chain
+        ):
+            return _OutboundTargetResolution(
+                root_id, frozen_chain, _REPLY_TARGET_UNKNOWN, "ambiguous_alias"
+            )
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        if (
+            isinstance(plaintext, OrderedDict)
+            and message_id in plaintext
+            and root_id in plaintext
+            and all(cid in plaintext for cid in frozen_chain)
+        ):
+            return _OutboundTargetResolution(
+                root_id, frozen_chain, _REPLY_TARGET_PLAINTEXT, "known_plaintext"
+            )
+        return _OutboundTargetResolution(
+            root_id, frozen_chain, _REPLY_TARGET_UNKNOWN, "unrecorded"
+        )
+
+    def _resolve_outbound_target_state(
+        self, recipient_bare: str, message_id: str
+    ) -> str:
+        """Compatibility seam returning only the protection state token."""
+        return self._resolve_outbound_target(recipient_bare, message_id).protection
+
+    def _has_protected_reply_target_id(self, chat_id: str, stanza_id: str) -> bool:
+        """Return True if ``stanza_id`` is protected in ANY namespace for ``chat_id``."""
+        protected = self._protected_reply_targets.get(chat_id)
+        if not isinstance(protected, OrderedDict):
+            return False
+        return any(
+            (ns, stanza_id) in protected
+            for ns in (
+                _REPLY_TARGET_NS_DM,
+                _REPLY_TARGET_NS_ROOM_CANONICAL,
+                _REPLY_TARGET_NS_RAW,
+            )
+        )
+
+    def _purge_plaintext_reply_target_id(self, chat_id: str, stanza_id: str) -> None:
+        """Remove any plaintext authorization matching ``stanza_id`` across all namespaces."""
+        plaintext = self._plaintext_reply_targets.get(chat_id)
+        if not isinstance(plaintext, OrderedDict):
+            return
+        for ns in (
+            _REPLY_TARGET_NS_DM,
+            _REPLY_TARGET_NS_ROOM_CANONICAL,
+            _REPLY_TARGET_NS_RAW,
+        ):
+            plaintext.pop((ns, stanza_id), None)
+
+    def _record_inbound_reply_target(
+        self,
+        chat_id: str,
+        stanza_id: str,
+        state: str,
+        namespace: str = _REPLY_TARGET_NS_DM,
+    ) -> None:
+        """Record an inbound reply target classification for ``(chat_id, namespace, stanza_id)``.
+
+        Protected tombstones and plaintext authorizations live in separate
+        bounded per-chat ``OrderedDict``s (``_PROTECTED_REPLY_TARGETS_CAP`` /
+        ``_PLAINTEXT_REPLY_TARGETS_CAP``). Protected evidence always dominates
+        identical id strings across namespaces and purges matching plaintext
+        authorizations. On first protected eviction, ``chat_id`` is latched in
+        ``_reply_targets_saturated`` so no new plaintext authorizations are
+        added thereafter. Plaintext eviction yields ``unknown`` and never
+        affects protected records.
+        """
+        if not chat_id or not stanza_id:
+            return
+        if state not in (_REPLY_TARGET_PLAINTEXT, _REPLY_TARGET_PROTECTED):
+            return
+        key = (namespace, stanza_id)
+        if state == _REPLY_TARGET_PROTECTED:
+            self._purge_plaintext_reply_target_id(chat_id, stanza_id)
+            protected = self._protected_reply_targets.get(chat_id)
+            if not isinstance(protected, OrderedDict):
+                protected = OrderedDict()
+                self._protected_reply_targets[chat_id] = protected
+            if key in protected:
+                protected.move_to_end(key)
+                return
+            while len(protected) >= _PROTECTED_REPLY_TARGETS_CAP:
+                protected.popitem(last=False)
+                self._reply_targets_saturated.add(chat_id)
+            protected[key] = True
+            return
+
+        # state == _REPLY_TARGET_PLAINTEXT
+        if chat_id in self._reply_targets_saturated:
+            return
+        if self._has_protected_reply_target_id(chat_id, stanza_id):
+            return
+        plaintext = self._plaintext_reply_targets.get(chat_id)
+        if not isinstance(plaintext, OrderedDict):
+            plaintext = OrderedDict()
+            self._plaintext_reply_targets[chat_id] = plaintext
+        if key in plaintext:
+            plaintext.move_to_end(key)
+            return
+        while len(plaintext) >= _PLAINTEXT_REPLY_TARGETS_CAP:
+            plaintext.popitem(last=False)
+        plaintext[key] = True
+
+    def _resolve_inbound_reply_target(
+        self, chat_id: str, stanza_id: str, is_room: bool
+    ) -> tuple[str, bool]:
+        """Resolve ``(state, can_link)`` for ``(chat_id, stanza_id)``.
+
+        Protected evidence in ANY namespace dominates and returns
+        ``(known_protected, False)``. In a room, only ``room_canonical`` may
+        link (``True``); a known ``raw`` clear room id returns
+        ``(known_plaintext, False)`` so ordinary clear text may be emitted
+        without an XEP-0461 ``<reply/>`` link.
+        """
+        if not chat_id or not stanza_id:
+            return _REPLY_TARGET_UNKNOWN, False
+        if self._has_protected_reply_target_id(chat_id, stanza_id):
+            return _REPLY_TARGET_PROTECTED, False
+        plaintext = self._plaintext_reply_targets.get(chat_id)
+        if not isinstance(plaintext, OrderedDict):
+            return _REPLY_TARGET_UNKNOWN, False
+        if is_room:
+            if (_REPLY_TARGET_NS_ROOM_CANONICAL, stanza_id) in plaintext:
+                return _REPLY_TARGET_PLAINTEXT, True
+            if (_REPLY_TARGET_NS_RAW, stanza_id) in plaintext:
+                return _REPLY_TARGET_PLAINTEXT, False
+            return _REPLY_TARGET_UNKNOWN, False
+        if (_REPLY_TARGET_NS_DM, stanza_id) in plaintext:
+            return _REPLY_TARGET_PLAINTEXT, True
+        return _REPLY_TARGET_UNKNOWN, False
+
+    def _get_inbound_reply_target_state(
+        self, chat_id: str, stanza_id: str, is_room: Optional[bool] = None
+    ) -> str:
+        """Return ``known_plaintext``, ``known_protected``, or ``unknown``."""
+        if not chat_id or not stanza_id:
+            return _REPLY_TARGET_UNKNOWN
+        if is_room is None:
+            is_room = self._is_room(chat_id)
+        return self._resolve_inbound_reply_target(chat_id, stanza_id, is_room)[0]
+
+    @staticmethod
+    def _extract_inbound_message_id(msg: Message) -> Optional[str]:
+        """Return the stanza id or direct-child XEP-0359 ``origin:<id>``."""
+        event_message_id = msg.get("id") or None
+        if not event_message_id:
+            for ns in ("{urn:xmpp:sid:0}origin-id", "{urn:xmpp:origin-id:0}origin-id"):
+                origin_el = msg.xml.find(ns)
+                if origin_el is not None and origin_el.get("id"):
+                    event_message_id = f"origin:{origin_el.get('id')}"
+                    break
+        return event_message_id
+
+    def _record_inbound_reply_target_aliases(
+        self,
+        chat_id: str,
+        msg: Message,
+        is_groupchat: bool,
+        room_bare: str,
+        state: str,
+        event_message_id: Optional[str] = None,
+    ) -> None:
+        """Record inbound message id aliases in their disjoint namespace(s).
+
+        In addition to the stanza/message id (or its ``origin:<id>`` fallback),
+        a direct-child XEP-0359 origin-id is recorded under its prefixed
+        ``origin:<id>`` provenance key even when a plain message id also
+        exists. The alias lands in the actual inbound namespace: ``raw`` for
+        groupchat stanzas, ``dm`` for DMs and MUC private messages.
+        """
+        if event_message_id is None:
+            event_message_id = self._extract_inbound_message_id(msg)
+        origin_id: Optional[str] = None
+        for ns in ("{urn:xmpp:sid:0}origin-id", "{urn:xmpp:origin-id:0}origin-id"):
+            origin_el = msg.xml.find(ns)
+            if origin_el is not None and origin_el.get("id"):
+                origin_id = origin_el.get("id")
+                break
+        if is_groupchat:
+            if event_message_id:
+                self._record_inbound_reply_target(
+                    chat_id,
+                    event_message_id,
+                    state,
+                    namespace=_REPLY_TARGET_NS_RAW,
+                )
+            if origin_id:
+                self._record_inbound_reply_target(
+                    chat_id,
+                    f"origin:{origin_id}",
+                    state,
+                    namespace=_REPLY_TARGET_NS_RAW,
+                )
+            room_stanza_id = self._room_assigned_stanza_id(msg, room_bare)
+            if room_stanza_id:
+                self._record_inbound_reply_target(
+                    chat_id,
+                    room_stanza_id,
+                    state,
+                    namespace=_REPLY_TARGET_NS_ROOM_CANONICAL,
+                )
+        else:
+            if event_message_id:
+                self._record_inbound_reply_target(
+                    chat_id,
+                    event_message_id,
+                    state,
+                    namespace=_REPLY_TARGET_NS_DM,
+                )
+            if origin_id:
+                self._record_inbound_reply_target(
+                    chat_id,
+                    f"origin:{origin_id}",
+                    state,
+                    namespace=_REPLY_TARGET_NS_DM,
+                )
+
+    def _compute_force_omemo(self, recipient_bare: str, is_room: bool) -> bool:
+        """Return True when chat/room policy forbids plaintext emission."""
+        if is_room:
+            return self.omemo_enabled and _parse_bool(
+                _get_scoped_secret("XMPP_ROOM_OMEMO"), False
+            )
+        return self.omemo_enabled and recipient_bare in self._omemo_chats
+
+    def _record_enqueued_id(
+        self,
+        recipient_bare: str,
+        stanza: Any,
+        omemo: bool = False,
+        expected_id: Optional[str] = None,
+    ) -> Optional[str]:
         """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
 
         PR #9 last blocking finding (review round 5): the id is written ONLY
@@ -1215,53 +2074,187 @@ class XMPPAdapter(BasePlatformAdapter):
         TASK-23: also records the id in ``_retractable_ids`` (via
         ``_record_retractable_id``, which bounds the per-chat window) so
         the stanza becomes retractable via XEP-0424 (``delete_message``).
+
+        ``omemo=True`` (decision-19 target scope, reviewer r11 F1): the
+        enqueued stanza went out OMEMO-ENCRYPTED, so its id is also recorded
+        in ``_outbound_protected_ids`` — ``delete_message`` then refuses a
+        PLAINTEXT retraction of it even when the chat is not in
+        ``_omemo_chats`` (opportunistic DM encryption).
+
+        ``expected_id`` is the narrow optional authority check used by
+        ``_send_text`` and ``_send_media_stanza`` (``edit_message`` keeps its
+        explicit correction-chain registration). Legacy direct callers that
+        omit it keep the compatibility clear-provenance path below. For clear
+        text/media, known-clear provenance is granted
+        only when the actual wire id equals ``expected_id``, matches this
+        instance prefix, and was not already observed in this chat's outbound
+        tracking; otherwise a fixed content-free warning is logged and the id
+        is marked non-clear. For OMEMO, an expected id different from the
+        actual wire id is protected as a non-wire alias without overwriting
+        ``_last_sent_id``. Returns the actual wire id recorded (or None).
         """
-        try:
-            stanza_id = stanza["id"]
-        except Exception:
-            stanza_id = None
+        stanza_id = self._safe_stanza_id(stanza)
         if not stanza_id:
-            # Reviewer r7 F2: an enqueued stanza without id was a silent
-            # no-op; log it so it stays observable. Behavior unchanged.
-            logger.debug(
-                "XMPP: enqueued stanza for %s carries no id; last-sent id left unchanged",
-                recipient_bare,
-            )
-            return
+            if expected_id is not None:
+                logger.warning(_OUTBOUND_TARGET_ID_CLEAR_REFUSED_WARNING)
+            else:
+                # Reviewer r7 F2: an enqueued stanza without id was a silent
+                # no-op; log it so it stays observable. Behavior unchanged.
+                logger.debug(
+                    "XMPP: enqueued stanza for %s carries no id; last-sent id left unchanged",
+                    recipient_bare,
+                )
+            return None
+        observed_collision = self._outbound_target_id_observed(
+            recipient_bare, stanza_id
+        )
         self._last_sent_id[recipient_bare] = stanza_id
         # TASK-23: the enqueued stanza is now retractable via XEP-0424
         # (delete_message refuses any id not recorded here).
         self._record_retractable_id(recipient_bare, stanza_id)
+        self._record_outbound_independent_id(recipient_bare, stanza_id)
+        if omemo:
+            if expected_id and expected_id != stanza_id:
+                # Library substituted a different wire id: protect the
+                # non-wire expected alias too, but never let it overwrite the
+                # actual wire stanza id as last-sent authority.
+                self._record_omemo_sent_id(recipient_bare, expected_id)
+            # decision-19 target scope (reviewer r11 F1): an ENCRYPTED stanza
+            # id is recorded as OMEMO-protected on the wire (and tombstoned
+            # in _outbound_protected_ids via _record_omemo_sent_id).
+            self._record_omemo_sent_id(recipient_bare, stanza_id)
+        elif expected_id is None:
+            # Compatibility for media/edit call sites until the next unit.
+            # Record exact accepted plaintext send provenance separately from
+            # _retractable_ids so known-clear edit/retract checks do not rely
+            # on absence of protection records.
+            self._record_outbound_target_state(
+                recipient_bare, stanza_id, _REPLY_TARGET_PLAINTEXT
+            )
+        else:
+            clear_authoritative = (
+                stanza_id == expected_id
+                and self._is_instance_outbound_target_id(expected_id)
+                and self._is_instance_outbound_target_id(stanza_id)
+                and not observed_collision
+            )
+            if clear_authoritative:
+                self._record_outbound_target_state(
+                    recipient_bare, stanza_id, _REPLY_TARGET_PLAINTEXT
+                )
+            else:
+                logger.warning(_OUTBOUND_TARGET_ID_CLEAR_REFUSED_WARNING)
+                self._mark_outbound_ambiguous(recipient_bare, stanza_id)
         self._correction_root.pop(recipient_bare, None)
         self._correction_fresh_id.pop(recipient_bare, None)
+        return stanza_id
 
-    async def _send_text(self, recipient: JID, text: str) -> SendResult:
+    async def _send_text(self, recipient: JID, text: str, reply_to: Optional[str] = None) -> SendResult:
+        """Send ``text`` to ``recipient``, split into wire-sized chunks.
+
+        ``reply_to`` is the stanza id of the inbound message this send answers
+        (TASK-22 / XEP-0461, ported from fastfinge@7e627d9 and re-expressed on
+        our lineage): the FIRST chunk threads as a reply via the xep_0461
+        plugin's ``make_reply()`` when the chunk is emitted on the PLAINTEXT
+        path and the plugin is available; later chunks are always plain
+        follow-up messages. A chunk emitted via the OMEMO-encrypted path is
+        never threaded (see the loop below). The stanza id is recorded only
+        after each chunk's ``send()`` succeeded (PR #9 enqueue-time semantics),
+        reply stanzas included.
+
+        OpenCode PR #15 comments 1702/1703 (W3 / defensive reply-target policy):
+        a targeted reply (truthy ``reply_to``) is gated on the target's
+        explicit classification in ``_inbound_reply_targets``:
+        ``known_plaintext``, ``known_protected``, or ``unknown`` (unobserved
+        or evicted). For ``known_protected`` and ``unknown`` targets, the
+        body is NEVER emitted in plaintext (even if OMEMO is disabled or
+        unavailable): if encryption succeeds the encrypted body goes out
+        unthreaded (no cleartext ``<reply/>``), otherwise the send is dropped
+        with a WARNING log and no network notice or placeholder. Before any
+        clear emission (including fallback branches and subsequent chunks
+        after ``await``), chat/room policy and target classification are
+        revalidated with no intervening ``await``.
+        """
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
 
         recipient_bare = str(recipient.bare)
         is_room = self._is_room(recipient_bare)
-        # TASK-9 / decision-1: MUC rooms are PLAINTEXT by default — no OMEMO
-        # encrypt attempt unless XMPP_ROOM_OMEMO=true opts the room in, and the
-        # opt-in path FAILS CLOSED on encryption error (never a silent
-        # plaintext fallback). DM behavior is unchanged: force_omemo for
-        # _omemo_chats DMs, fail-closed.
-        if is_room:
-            force_omemo = self.omemo_enabled and _parse_bool(
-                _get_scoped_secret("XMPP_ROOM_OMEMO"), False
-            )
-        else:
-            force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
         # TASK-7: replies to a tracked MUC room go out as groupchat stanzas.
         mtype = "groupchat" if is_room else "chat"
 
         last_msg_id: Optional[str] = None
         try:
             for i, chunk in enumerate(chunks):
-                msg = self.client.make_message(mto=recipient, mtype=mtype)
-                msg["body"] = chunk
-                msg["id"] = self.client.new_id()
-                last_msg_id = msg["id"]
+                # One instance-local expected id per chunk, assigned BEFORE
+                # any library encryption call (TASK-22 follow-up).
+                expected_id = self._next_outbound_target_id()
+                omemo = self._omemo_plugin()
+                # TASK-9 / decision-1: MUC rooms are PLAINTEXT by default — no
+                # OMEMO encrypt attempt unless XMPP_ROOM_OMEMO=true opts the
+                # room in, and the opt-in path FAILS CLOSED on encryption
+                # error. DM behavior is unchanged: force_omemo for
+                # _omemo_chats DMs, fail-closed.
+                force_omemo = self._compute_force_omemo(recipient_bare, is_room)
+                # Rooms never attempt OMEMO unless opted in (decision-1); DMs
+                # keep the existing opportunistic encrypt-when-possible path.
+                omemo_attempt = (
+                    omemo is not None and self.omemo_enabled and (not is_room or force_omemo)
+                )
+                reply_target_state, reply_can_link = (
+                    self._resolve_inbound_reply_target(
+                        recipient_bare, reply_to, is_room
+                    )
+                    if reply_to
+                    else (_REPLY_TARGET_UNKNOWN, False)
+                )
+                reply_requires_omemo = bool(reply_to) and (
+                    reply_target_state != _REPLY_TARGET_PLAINTEXT
+                )
+                # Refuse early when a protected/unknown reply target cannot be
+                # encrypted: never emit the potentially derived body in clear.
+                if reply_requires_omemo and not omemo_attempt:
+                    logger.warning(
+                        _REPLY_PLAINTEXT_REFUSED_WARNING, reply_target_state
+                    )
+                    return SendResult(
+                        success=False,
+                        error=f"refusing plaintext reply for target state={reply_target_state}",
+                    )
+                # TASK-22 / XEP-0461 reply threading. ONLY the first chunk can
+                # thread, and ONLY when it is emitted on the PLAINTEXT path
+                # for a ``known_plaintext`` target in a linkable namespace
+                # (DM or MUC room_canonical):
+                # * a chunk that goes out via the OMEMO-encrypted path is never
+                #   threaded — encrypt_message() clears the stanza payload (it
+                #   would wipe <reply/> exactly like it wipes <replace/> in
+                #   edit_message), and fastfinge's _send_encrypted does not
+                #   thread replies either;
+                # * when an OMEMO attempt FAILS on a non-forced chat and the
+                #   chunk falls back to the plaintext emission, the stanza is
+                #   built as a reply stanza at that emission point below ONLY
+                #   after revalidating that the target is still known_plaintext
+                #   and linkable.
+                # The reply stanza itself is built by _make_reply_stanza()
+                # (no fallback argument — see its docstring for the rationale).
+                thread_plugin = None
+                if i == 0 and reply_to:
+                    thread_plugin = self._xep_0461_plugin()
+                    if thread_plugin is None:
+                        logger.debug(
+                            "XMPP: reply_to set but xep_0461 unavailable; chunk 1 sent unthreaded"
+                        )
+                if (
+                    thread_plugin is not None
+                    and not omemo_attempt
+                    and not reply_requires_omemo
+                    and reply_can_link
+                ):
+                    msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
+                else:
+                    msg = self.client.make_message(mto=recipient, mtype=mtype)
+                    msg["body"] = chunk
+                msg["id"] = expected_id
                 # PR #9 last blocking finding (round 5): the chunk id is NOT
                 # recorded here at creation — _record_enqueued_id() records it
                 # only AFTER this chunk's send() has successfully enqueued it
@@ -1273,10 +2266,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 # "composing" indicator, that is a known gap (see the follow-up
                 # comment at the end of this method).
 
-                omemo = self._omemo_plugin()
-                # Rooms never attempt OMEMO unless opted in (decision-1); DMs
-                # keep the existing opportunistic encrypt-when-possible path.
-                if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
+                if omemo_attempt:
                     try:
                         # Match slixmpp-omemo echo client: set explicit to/from on the stanza
                         msg.set_to(recipient)
@@ -1286,7 +2276,11 @@ class XMPPAdapter(BasePlatformAdapter):
                             recipient_jids={recipient},
                             identifier=str(recipient.bare),
                         )
-                        logger.debug("XMPP: encrypt_message returned encrypted=%s errors=%s", encrypted is not None, _errors)
+                        logger.debug(
+                            "XMPP: encrypt_message returned encrypted=%s has_errors=%s",
+                            encrypted is not None,
+                            bool(_errors),
+                        )
                         if encrypted is not None:
                             # `encrypted` is the original Message stanza with its payload
                             # replaced by the OMEMO <encrypted/> element. Try to tag it
@@ -1301,29 +2295,100 @@ class XMPPAdapter(BasePlatformAdapter):
                                 else:
                                     encrypted["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
                                     encrypted["eme"]["name"] = "OMEMO"
-                            except Exception as eme_exc:
-                                logger.debug("XMPP: failed to set EME namespace: %s", eme_exc)
+                            except Exception:
+                                logger.debug("XMPP: failed to set EME namespace")
+                            # A library that drops the stanza id must not leave
+                            # an id-less wire stanza: fill the missing id with
+                            # the expected one before send(). A substituted id
+                            # is left untouched and handled as a fail-closed
+                            # alias below.
+                            if self._safe_stanza_id(encrypted) is None:
+                                try:
+                                    encrypted["id"] = expected_id
+                                except Exception:
+                                    logger.debug(
+                                        "XMPP: could not assign expected id to encrypted stanza"
+                                    )
                             encrypted.send()
                             # Record the id only now: the chunk was successfully
                             # ENQUEUED (PR #9 round 5, enqueue-time semantics).
-                            self._record_enqueued_id(recipient_bare, encrypted)
+                            # omemo=True (decision-19 target scope, reviewer
+                            # r11 F1): the chunk went out OMEMO-encrypted, so
+                            # its id is recorded as OMEMO-protected.
+                            wire_id = self._record_enqueued_id(
+                                recipient_bare,
+                                encrypted,
+                                omemo=True,
+                                expected_id=expected_id,
+                            )
+                            if wire_id is not None:
+                                last_msg_id = wire_id
+                            if i == 0 and reply_to:
+                                if reply_requires_omemo:
+                                    logger.warning(
+                                        _THREAD_BROKEN_OMEMO_WARNING,
+                                        reply_target_state,
+                                    )
+                                elif thread_plugin is not None:
+                                    # TASK-22: threading is plaintext-path only —
+                                    # this chunk went out OMEMO-encrypted, so it is
+                                    # sent unthreaded.
+                                    logger.debug(
+                                        "XMPP: reply_to set but chunk 1 goes out OMEMO-encrypted; sent unthreaded"
+                                    )
                             logger.debug("XMPP: OMEMO message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                             if i < len(chunks) - 1:
                                 await asyncio.sleep(0.2)
                             continue
-                        elif force_omemo:
+                        elif force_omemo or reply_requires_omemo:
+                            if reply_requires_omemo and not force_omemo:
+                                logger.warning(
+                                    _REPLY_PLAINTEXT_REFUSED_WARNING,
+                                    reply_target_state,
+                                )
+                                return SendResult(
+                                    success=False,
+                                    error=f"refusing plaintext reply for target state={reply_target_state}",
+                                )
                             logger.error("XMPP: OMEMO encryption required for %s but failed; not falling back to plaintext", recipient)
                             return SendResult(success=False, error="OMEMO encryption required but failed")
-                    except Exception as exc:
+                    except Exception:
                         if force_omemo:
-                            logger.error("XMPP: OMEMO encryption required for %s but failed: %s", recipient, exc)
-                            return SendResult(success=False, error=f"OMEMO encryption required but failed: {exc}")
-                        logger.warning("XMPP: OMEMO send failed (%s); falling back to plaintext", exc)
+                            logger.error("XMPP: OMEMO encryption required for %s but failed", recipient)
+                            return SendResult(success=False, error="OMEMO encryption required but failed")
+                        if reply_requires_omemo:
+                            logger.warning(
+                                _REPLY_PLAINTEXT_REFUSED_WARNING,
+                                reply_target_state,
+                            )
+                            return SendResult(
+                                success=False,
+                                error=f"refusing plaintext reply for target state={reply_target_state}",
+                            )
+                        logger.warning("XMPP: OMEMO send failed; falling back to plaintext")
 
-                if force_omemo:
-                    # Should have been handled inside the omemo block above.
+                # Revalidate chat/room policy and reply-target classification
+                # immediately before ANY clear emission with NO intervening
+                # await (covers direct plaintext, failed-OMEMO fallback, and
+                # subsequent chunks after asyncio.sleep).
+                if self._compute_force_omemo(recipient_bare, is_room):
                     logger.error("XMPP: OMEMO encryption required for %s but no encrypted stanza produced", recipient)
                     return SendResult(success=False, error="OMEMO encryption required but no encrypted stanza produced")
+                current_reply_can_link = False
+                if reply_to:
+                    current_reply_state, current_reply_can_link = (
+                        self._resolve_inbound_reply_target(
+                            recipient_bare, reply_to, is_room
+                        )
+                    )
+                    if current_reply_state != _REPLY_TARGET_PLAINTEXT:
+                        logger.warning(
+                            _REPLY_PLAINTEXT_REFUSED_WARNING, current_reply_state
+                        )
+                        return SendResult(
+                            success=False,
+                            error=f"refusing plaintext reply for target state={current_reply_state}",
+                        )
 
                 if is_room and recipient_bare not in self._room_plaintext_warned:
                     # decision-1: rooms are plaintext by default; warn once per room.
@@ -1333,10 +2398,32 @@ class XMPPAdapter(BasePlatformAdapter):
                         "opt-in via XMPP_ROOM_OMEMO=true)",
                         recipient_bare,
                     )
+                if (
+                    i == 0
+                    and reply_to
+                    and omemo_attempt
+                    and thread_plugin is not None
+                    and current_reply_can_link
+                ):
+                    # TASK-22: an OMEMO encryption was attempted for this chunk
+                    # and failed (non-forced chat, target revalidated as
+                    # known_plaintext and linkable immediately above), so it
+                    # falls back to the plaintext emission — build the reply
+                    # stanza here.
+                    reply_msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
+                    if reply_msg is not None:
+                        msg = reply_msg
+                        msg["id"] = expected_id
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
                 # Record the id only now: the chunk was successfully ENQUEUED.
-                self._record_enqueued_id(recipient_bare, msg)
+                wire_id = self._record_enqueued_id(
+                    recipient_bare,
+                    msg,
+                    expected_id=expected_id,
+                )
+                if wire_id is not None:
+                    last_msg_id = wire_id
                 logger.debug("XMPP: plaintext message chunk %d/%d sent to %s", i+1, len(chunks), recipient)
                 if i < len(chunks) - 1:
                     await asyncio.sleep(0.2)
@@ -1352,9 +2439,44 @@ class XMPPAdapter(BasePlatformAdapter):
             # (see the loop above), so no post-loop write is needed here — and
             # a mid-loop failure leaves the id of the last enqueued chunk.
             return SendResult(success=True, message_id=last_msg_id)
-        except Exception as exc:
-            logger.exception("XMPP: failed to send message to %s: %s", recipient.bare, exc)
-            return SendResult(success=False, error=str(exc))
+        except Exception:
+            logger.error("XMPP: failed to send message to %s", recipient.bare)
+            return SendResult(success=False, error="send failed")
+
+    def _make_reply_stanza(self, recipient: JID, reply_to: str, chunk: str, mtype: str):
+        """Build one XEP-0461 reply stanza for ``chunk`` (TASK-22), or None
+        when the xep_0461 plugin is unavailable.
+
+        Wraps the plugin's make_reply(): reply id = ``reply_to``,
+        mto/mbody/mtype passed through, and NO fallback argument — no quoted
+        fallback is prepended to the body, matching the fastfinge reference
+        (which also passes no fallback), so the body stays clean for every
+        client while XEP-0461-capable clients render the thread from the
+        <reply/> element. The optional <reply/> "to" author hint (slixmpp:
+        "Full JID of the quoted author") is kept for DMs — the chat partner
+        IS the quoted author, so it is the conversation JID — and OMITTED for
+        groupchat: there the conversation JID is the room, not the quoted
+        author (an occupant full JID we do not track for outbound sends), so
+        per XEP-0461 the optional hint is dropped and clients resolve the
+        replied-to message by id (orchestrator ruling, review r2 F2).
+        Callers gate on _xep_0461_plugin() first; with no await in between,
+        this lookup returns the same plugin. The caller sets the stanza id
+        and records it only after send() succeeded (PR #9 enqueue-time
+        semantics).
+        """
+        plugin = self._xep_0461_plugin()
+        if plugin is None:
+            return None
+        stanza = plugin.make_reply(
+            str(recipient), reply_to,
+            mto=str(recipient), mbody=chunk, mtype=mtype,
+        )
+        if mtype == "groupchat":
+            # Omit the optional "to" author hint (see docstring). Setting the
+            # interface to "" removes the attribute — slixmpp _set_attr
+            # semantics, probed against the .venv slixmpp 1.18.
+            stanza["reply"]["to"] = ""
+        return stanza
 
     async def send_voice(
         self,
@@ -1394,7 +2516,7 @@ class XMPPAdapter(BasePlatformAdapter):
         mtype = "groupchat" if self._is_room(str(recipient.bare)) else "chat"
         msg = self.client.make_message(mto=recipient, mtype=mtype)
         msg["body"] = caption if caption else url
-        msg["id"] = self.client.new_id()
+        msg["id"] = self._next_outbound_target_id()
 
         self._attach_oob_url(msg, url)
         self._attach_file_sharing(
@@ -1440,7 +2562,7 @@ class XMPPAdapter(BasePlatformAdapter):
         mtype = "groupchat" if self._is_room(str(recipient.bare)) else "chat"
         msg = self.client.make_message(mto=recipient, mtype=mtype)
         msg["body"] = caption if caption else url
-        msg["id"] = self.client.new_id()
+        msg["id"] = self._next_outbound_target_id()
 
         self._attach_oob_url(msg, url)
         self._attach_file_sharing(
@@ -1515,13 +2637,18 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.debug("XMPP: could not attach file-sharing block: %s", exc)
 
     async def _send_media_stanza(self, msg, recipient: JID, kind_label: str) -> SendResult:
-        """Send a media stanza, encrypting for OMEMO-active chats and refusing a plaintext downgrade.
+        """Send a media stanza, encrypting for OMEMO-required chats and refusing a plaintext downgrade.
 
-        For a chat that is OMEMO-active the ``aesgcm://`` key must not travel in a
-        plaintext body, so an encryption failure is a hard error (matching
-        ``_send_text``) rather than a silent plaintext fallback. Non-OMEMO chats
-        fall back to plaintext, which is the normal XEP-0454 transport for peers
-        that do not use OMEMO.
+        Uses the shared ``_omemo_required`` policy (DMs in ``_omemo_chats``,
+        rooms opted in via ``XMPP_ROOM_OMEMO``) so opted-in rooms and scope
+        changes during the encryption await are covered. A stanza carrying an
+        encrypted-media scheme (``aesgcm://``, case-insensitive, in the body or
+        in an attached out-of-band/file-sharing URL) is NEVER emitted in
+        plaintext, even if encryption fails or the policy scope changes. The
+        requirement and the scheme presence are rechecked immediately before
+        any plaintext ``send()``. Non-OMEMO, non-scheme media falls back to
+        plaintext (normal XEP-0454 transport for peers that do not use OMEMO),
+        while ordinary MUC rooms stay plaintext by default.
 
         The stanza id is recorded in ``_last_sent_id`` (and any open
         correction chain invalidated) only AFTER the stanza is successfully
@@ -1532,14 +2659,53 @@ class XMPPAdapter(BasePlatformAdapter):
         concurrent sends leave the id of the stanza enqueued last.
         """
         recipient_bare = str(recipient.bare)
-        force_omemo = self.omemo_enabled and recipient_bare in self._omemo_chats
+        is_room = self._is_room(recipient_bare)
+        force_omemo = self._omemo_required(recipient_bare, is_room)
+        # Instance-local expected id assigned by the media entry point
+        # (TASK-22 follow-up): carried into both accepted paths so expected
+        # and actual wire ownership are tracked without claiming unverified
+        # clear provenance.
+        expected_id = self._safe_stanza_id(msg)
+
+        def _has_encrypted_media_scheme() -> bool:
+            """Detect an ``aesgcm://`` scheme (case-insensitive) in the body or
+            any attached out-of-band/file-sharing URL as actually constructed."""
+            values = []
+            try:
+                body = msg["body"]
+                if isinstance(body, str):
+                    values.append(body)
+            except Exception:
+                pass
+            xml = getattr(msg, "xml", None)
+            if xml is not None:
+                try:
+                    for element in xml.iter():
+                        tag = element.tag if isinstance(element.tag, str) else ""
+                        if tag.endswith("}url") or tag == "url":
+                            if element.text:
+                                values.append(element.text)
+                        target = element.get("target")
+                        if target:
+                            values.append(target)
+                except Exception:
+                    pass
+            return any("aesgcm://" in value.lower() for value in values)
+
+        scheme_present = _has_encrypted_media_scheme()
 
         # PR #9 round 5: the stanza id is NOT recorded here at creation —
         # _record_enqueued_id() records it only AFTER this stanza's send() has
         # successfully enqueued it (see the two send points below), so a media
         # send that fails mid-flow preserves the previous last-sent id.
         omemo = self._omemo_plugin()
-        if omemo is not None and self.omemo_enabled:
+        # decision-1: rooms never attempt OMEMO unless opted in (force_omemo).
+        omemo_attempt = (
+            omemo is not None
+            and self.omemo_enabled
+            and (not is_room or force_omemo)
+        )
+        if omemo_attempt:
             try:
                 encrypted, _errors = await omemo.encrypt_message(
                     msg,
@@ -1547,20 +2713,51 @@ class XMPPAdapter(BasePlatformAdapter):
                     identifier=recipient_bare,
                 )
                 if encrypted:
+                    # A library that drops the stanza id must not leave an
+                    # id-less wire stanza: restore the expected id before
+                    # send(). A substituted id is left untouched and handled
+                    # fail-closed by _record_enqueued_id (both actual and
+                    # expected protected).
+                    if self._safe_stanza_id(encrypted) is None:
+                        try:
+                            encrypted["id"] = expected_id
+                        except Exception:
+                            logger.debug(
+                                "XMPP: could not assign expected id to encrypted media stanza"
+                            )
                     encrypted.send()
                     # Record the id only now: the stanza was successfully
                     # ENQUEUED (PR #9 round 5, enqueue-time semantics).
-                    self._record_enqueued_id(recipient_bare, encrypted)
+                    # omemo=True (decision-19 target scope, reviewer r11 F1):
+                    # the stanza went out OMEMO-encrypted, so its id is
+                    # recorded as OMEMO-protected.
+                    wire_id = self._record_enqueued_id(
+                        recipient_bare,
+                        encrypted,
+                        omemo=True,
+                        expected_id=expected_id,
+                    )
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
-                    # Reviewer r7 F3: return the SAME id that was just recorded
+                    # Reviewer r7 F3: report the ACTUAL id just recorded
                     # (record/return symmetry with the plaintext branch below).
-                    return SendResult(success=True, message_id=encrypted["id"])
-            except Exception as exc:
-                logger.warning("XMPP: OMEMO %s send failed (%s)", kind_label, exc)
+                    return SendResult(success=True, message_id=wire_id)
+            except Exception:
+                # Fixed warning: never log the exception, key, URL or content.
+                logger.warning("XMPP: OMEMO %s send failed", kind_label)
 
-        if force_omemo:
+        # Recheck policy/scope and scheme presence immediately before any
+        # plaintext emission (no intervening await): a policy change during
+        # the encryption await or a failed encryption must never let an
+        # aesgcm:// key or an OMEMO-required media URL leave in the clear.
+        is_room_now = self._is_room(recipient_bare)
+        if (
+            self._omemo_required(recipient_bare, is_room_now)
+            or force_omemo
+            or scheme_present
+            or _has_encrypted_media_scheme()
+        ):
             logger.error(
-                "XMPP: refusing to send %s to OMEMO chat %s in plaintext",
+                "XMPP: refusing to send %s to %s in plaintext: OMEMO protection required",
                 kind_label,
                 recipient_bare,
             )
@@ -1568,31 +2765,33 @@ class XMPPAdapter(BasePlatformAdapter):
 
         msg.send()
         # Record the id only now: the stanza was successfully ENQUEUED.
-        self._record_enqueued_id(recipient_bare, msg)
+        wire_id = self._record_enqueued_id(
+            recipient_bare,
+            msg,
+            expected_id=expected_id,
+        )
         logger.info("XMPP: %s sent to %s", kind_label, recipient.bare)
-        return SendResult(success=True, message_id=msg["id"])
+        return SendResult(success=True, message_id=wire_id)
 
     async def _upload_media_for_chat(
         self, recipient: JID, data: bytes, filename: str, content_type: str
     ) -> Optional[str]:
-        """Upload outbound media, encrypting only for OMEMO-active chats.
+        """Upload outbound media, encrypting when OMEMO is required for the chat.
 
-        An ``aesgcm://`` URL carries its AES-256-GCM key in the URL fragment, so
-        it is only meaningful when the carrying stanza is itself OMEMO-encrypted
-        (the encryption protects the key). Shipping that key in a plaintext body
-        to a non-OMEMO chat yields no confidentiality (the whole chat is already
-        plaintext) while still placing the key alongside its ciphertext, so
-        non-OMEMO chats upload plain and send a normal ``http(s)://`` URL.
+        Uses the shared ``_omemo_required`` policy (DMs in ``_omemo_chats``,
+        rooms opted in via ``XMPP_ROOM_OMEMO``). When protection is required the
+        ``aesgcm://`` URL (whose fragment carries the AES-256-GCM key) is the
+        only acceptable upload: if the encrypted upload fails this returns
+        ``None`` with NO plain-upload fallback, so a raw URL can never be
+        produced for a chat that later sends it in clear. Non-OMEMO chats
+        upload plain and send a normal ``http(s)://`` URL.
         """
         recipient_bare = str(recipient.bare)
-        if self.omemo_enabled and recipient_bare in self._omemo_chats:
-            url = await self._upload_encrypted_media(data, filename, content_type)
-            if url:
-                return url
-            # aesgcm encryption/upload failed; fall back to a plain upload. The
-            # plain http(s) URL still travels inside an OMEMO-encrypted stanza,
-            # so the media location is protected even though the blob is not
-            # independently encrypted at rest.
+        is_room = self._is_room(recipient_bare)
+        if self._omemo_required(recipient_bare, is_room):
+            # Fail closed: no raw/plain upload fallback while protection is
+            # required.
+            return await self._upload_encrypted_media(data, filename, content_type)
         return await self._upload_file(data, filename, content_type)
 
     async def _upload_encrypted_media(self, plaintext: bytes, filename: str, content_type: str) -> Optional[str]:
@@ -1813,6 +3012,16 @@ class XMPPAdapter(BasePlatformAdapter):
             return _parse_bool(_get_scoped_secret("XMPP_ROOM_OMEMO"), False)
         return recipient_bare in self._omemo_chats
 
+    def _target_omemo_protected(self, recipient_bare: str, target_id: str) -> bool:
+        """True when the TARGET message — or any member of its correction
+        chain — is known OMEMO-protected (W2, OpenCode PR #15 comments
+        1701/1703; decision-19).
+        """
+        return (
+            self._resolve_outbound_target_state(recipient_bare, target_id)
+            == _REPLY_TARGET_PROTECTED
+        )
+
     def _resolve_correction_target(self, recipient_bare: str, message_id: str) -> Optional[str]:
         """Resolve the XEP-0308 ``<replace/>`` target for ``message_id``.
 
@@ -1843,6 +3052,39 @@ class XMPPAdapter(BasePlatformAdapter):
             return last_id
         return None
 
+    def _is_outbound_id_in_chat_use(self, recipient_bare: str, stanza_id: str) -> bool:
+        """Return True when ``stanza_id`` is already tracked for ``recipient_bare``.
+
+        Chat-scoped collision check for freshly generated stanza ids: checks
+        every per-chat outbound tracker and pointer (including chain roots)
+        without consulting global legacy mappings. Never mutates state.
+        """
+        if not recipient_bare or not stanza_id:
+            return False
+        if stanza_id in self._retractable_ids.get(recipient_bare, ()):
+            return True
+        for table in (
+            self._outbound_plaintext_ids,
+            self._outbound_protected_ids,
+            self._outbound_ambiguous_ids,
+            self._outbound_independent_ids,
+        ):
+            entries = table.get(recipient_bare)
+            if isinstance(entries, OrderedDict) and stanza_id in entries:
+                return True
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        if isinstance(links, OrderedDict) and (
+            stanza_id in links or stanza_id in links.values()
+        ):
+            return True
+        if self._last_sent_id.get(recipient_bare) == stanza_id:
+            return True
+        if self._correction_root.get(recipient_bare) == stanza_id:
+            return True
+        if self._correction_fresh_id.get(recipient_bare) == stanza_id:
+            return True
+        return False
+
     async def edit_message(
         self,
         chat_id: str,
@@ -1853,42 +3095,26 @@ class XMPPAdapter(BasePlatformAdapter):
     ) -> SendResult:
         """Edit a sent message via XEP-0308 Last Message Correction.
 
-        XEP-0308 can only replace the *immediately previous* message, so this is
-        correct for the gateway's long-running "still working" heartbeat bubble
-        (which is the last thing sent until the next update), but not for
-        arbitrary-message edits.
-
-        Successive corrections of the same message ALL target the ORIGINAL
+        XEP-0308 can only replace the *immediately previous* message, and
+        successive corrections of the same message ALL target the ORIGINAL
         message id in ``<replace id=...>`` (XEP-0308 §4 rules; PR #9 review
-        comment 1622): ``message_id`` may be the original id — what the
-        hermes-agent gateway keeps across edits — or the fresh id of the
-        previous correction (``SendResult.message_id`` chaining); both resolve
-        to the original id as long as the corrected message is still the
-        chat's last-sent stanza. Each correction stanza carries a FRESH id,
-        returned in ``SendResult.message_id`` (tracked by the gateway's
-        end-of-turn cleanup).
+        comment 1622). Each correction stanza carries a FRESH id, returned in
+        ``SendResult.message_id``.
 
-        Race safety (PR #9 review comment 1622, blocking 2): the last-message
-        check is RE-VALIDATED after the OMEMO encryption await and before any
-        stanza emission or state update — review option (b) rather than a
-        per-chat lock, which would also have to wrap ``_send_text`` and
-        ``_send_media_stanza``. No await happens between the re-validation and
-        the state update, so an interleaved send in the same chat either
-        completes before the re-validation (the correction is refused with
-        "not the last message" and nothing obsolete is emitted) or only after
-        the whole critical section (the correction was still valid when
-        emitted).
-
-        OMEMO policy (decision-1) mirrors ``_send_text``: a correction in an
-        OMEMO-active DM is encrypted through the same outgoing path as a normal
-        message, fail-closed (never a silent plaintext fallback); a correction
-        in a MUC room goes out plaintext unless the room opted in via
-        ``XMPP_ROOM_OMEMO=true``, in which case it is encrypted and fails closed
-        on any encryption error. The OMEMO requirement is RE-EVALUATED
-        immediately before emission (PR #9 review comment 1625, blocking 2): a
-        chat that becomes OMEMO-required while the encryption await is parked
-        never receives a plaintext correction — the fallback is refused
-        fail-closed.
+        OMEMO confidentiality policy (PR #15 / decision-19): the installed
+        slixmpp-omemo (oldmemo) protects only the ``<body/>`` and cannot
+        protect the semantic action/target (``<replace id=...>``). Therefore
+        ``edit_message`` NEVER encrypts or re-attaches ``<replace/>`` onto an
+        OMEMO stanza. It permits only a known-clear correction targeting an
+        explicitly recorded plaintext message/chain in a chat that does not
+        require OMEMO. Protected targets, unknown targets/chains, and
+        OMEMO-required chats are refused fail-closed with a fixed non-content
+        WARNING log, no stanza emitted, and no local correction/retention
+        state mutation. Session readiness, current scope, and exact resolved
+        target/chain state are rechecked synchronously immediately before
+        plaintext emission (no intervening ``await``), together with a
+        fail-closed fresh-id collision guard: an empty or already-known
+        chat/chain stanza id is refused without sending or mutating state.
         """
         if self.client is None:
             return SendResult(success=False, error="not connected")
@@ -1898,212 +3124,143 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception as exc:
             return SendResult(success=False, error=f"invalid recipient jid: {exc}")
 
-        # XEP-0308 only corrects the immediately previous message. If the target
-        # is no longer our last-sent id (e.g. an OMEMO re-key stanza or a media
-        # message landed in between), refuse so the gateway falls back to a fresh
-        # send rather than emitting a correction every client will silently drop.
-        # Successive corrections keep targeting the ORIGINAL id (see
-        # _resolve_correction_target).
+        if not self._session_ready():
+            logger.warning(
+                "XMPP: refusing XEP-0308 correction (session not ready; decision-19 fail-closed)"
+            )
+            return SendResult(success=False, error="session not ready")
+
+        # XEP-0308 only corrects the immediately previous message.
         target_id = self._resolve_correction_target(recipient_bare, message_id)
         if target_id is None:
-            logger.debug(
-                "XMPP: refusing XEP-0308 correction for %s (target %s is not the "
-                "last-sent id %s)",
-                recipient_bare,
-                message_id,
-                self._last_sent_id.get(recipient_bare),
+            logger.warning(
+                "XMPP: refusing XEP-0308 correction (target unresolved or not the last-sent message; decision-19 fail-closed)"
             )
             return SendResult(success=False, error="not the last message")
 
-        # decision-1 / TASK-9: the correction follows the SAME OMEMO policy as
-        # _send_text — a MUC room is plaintext by default and only encrypts when
-        # opted in via XMPP_ROOM_OMEMO=true (fail-closed on any encryption
-        # error); a DM in _omemo_chats is fail-closed OMEMO. An OMEMO-active
-        # session must never receive its correction in plaintext.
         is_room = self._is_room(recipient_bare)
-        # OMEMO requirement at ENTRY (decision-1). It is RE-EVALUATED
-        # immediately before emission (PR #9 review comment 1625, blocking 2):
-        # the chat may become OMEMO-required while the encryption await below
-        # is parked, and a stale "not required" must never license a
-        # plaintext correction.
-        force_omemo = self._omemo_required(recipient_bare, is_room)
+        target_state = self._resolve_outbound_target_state(recipient_bare, target_id)
+        alias_state = (
+            self._resolve_outbound_target_state(recipient_bare, message_id)
+            if message_id != target_id
+            else target_state
+        )
+        if (
+            self._omemo_required(recipient_bare, is_room)
+            or target_state != _REPLY_TARGET_PLAINTEXT
+            or alias_state != _REPLY_TARGET_PLAINTEXT
+        ):
+            logger.warning(
+                "XMPP: refusing XEP-0308 correction (decision-19 fail-closed: full "
+                "action/target protection unavailable for protected, unknown, or "
+                "OMEMO-required target)"
+            )
+            return SendResult(
+                success=False,
+                error="OMEMO action protection unavailable for target",
+            )
+
         try:
-            # TASK-7/11: corrections to a tracked MUC room go out as groupchat
-            # (same switch as _send_text).
             mtype = "groupchat" if is_room else "chat"
             msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["body"] = content
-            msg["id"] = self.client.new_id()
-            # Attach the correction element targeting the ORIGINAL stanza id
-            # (XEP-0308 §4: every successive correction keeps pointing at the
-            # original message, never at the previous correction's fresh id).
-            # XEP-0308 exposes it as the "replace" plugin on the Message stanza.
+            expected_id = self._next_outbound_target_id()
+            msg["id"] = expected_id
             msg["replace"]["id"] = target_id
 
-            # ``sent_encrypted`` tracks whether the OMEMO branch actually sent
-            # an encrypted stanza, regardless of returned object identity (the
-            # installed slixmpp-omemo encrypt_message() returns a copy, while
-            # other implementations may mutate and return ``msg``).
-            sent = msg
-            sent_encrypted = False
-            omemo = self._omemo_plugin()
-            # Same encrypt-when-possible structure as _send_text: DMs attempt
-            # OMEMO whenever the plugin is present and enabled; rooms only when
-            # opted in (decision-1).
-            if omemo is not None and self.omemo_enabled and (not is_room or force_omemo):
-                try:
-                    # Match slixmpp-omemo echo client: set explicit to/from on
-                    # the stanza (same as _send_text).
-                    msg.set_to(recipient)
-                    msg.set_from(self.client.boundjid)
-                    encrypted, _errors = await omemo.encrypt_message(
-                        msg,
-                        recipient_jids={recipient},
-                        identifier=str(recipient.bare),
-                    )
-                    if encrypted is not None:
-                        # RE-VALIDATE the last-message state after the encryption
-                        # await and before any emission or state update (PR #9
-                        # review comment 1622, blocking 2): a send interleaved in
-                        # this chat while we were encrypting may have made this
-                        # correction obsolete.
-                        if self._resolve_correction_target(recipient_bare, message_id) != target_id:
-                            logger.debug(
-                                "XMPP: refusing XEP-0308 correction for %s (target %s "
-                                "is no longer the last-sent id after encryption)",
-                                recipient_bare,
-                                message_id,
-                            )
-                            return SendResult(success=False, error="not the last message")
-                        # encrypt_message() calls .clear() on the copy, wiping
-                        # the <replace/> element; re-attach it after encryption
-                        # plus the XEP-0380 EME hint (same pattern as _send_text;
-                        # fastfinge@314dde3 does the same for corrections). The
-                        # target stays the ORIGINAL id (XEP-0308 §4).
-                        if hasattr(encrypted, "xml"):
-                            replace_el = ET.Element("{urn:xmpp:message-correct:0}replace")
-                            replace_el.set("id", target_id)
-                            encrypted.xml.append(replace_el)
-                            try:
-                                eme_el = ET.Element("{urn:xmpp:eme:0}encryption")
-                                eme_el.set("namespace", "eu.siacs.conversations.axolotl")
-                                eme_el.set("name", "OMEMO")
-                                encrypted.xml.append(eme_el)
-                            except Exception as eme_exc:
-                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
-                        else:
-                            encrypted["replace"]["id"] = target_id
-                            try:
-                                encrypted["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
-                                encrypted["eme"]["name"] = "OMEMO"
-                            except Exception as eme_exc:
-                                logger.debug("XMPP: failed to set EME hint on correction: %s", eme_exc)
-                        encrypted.send()
-                        sent = encrypted
-                        sent_encrypted = True
-                    elif force_omemo:
-                        logger.error(
-                            "XMPP: OMEMO correction required for %s but failed; "
-                            "not falling back to plaintext",
-                            recipient,
-                        )
-                        return SendResult(success=False, error="OMEMO encryption required but failed")
-                except Exception as exc:
-                    if force_omemo:
-                        logger.error(
-                            "XMPP: OMEMO correction required for %s but failed: %s",
-                            recipient,
-                            exc,
-                        )
-                        return SendResult(
-                            success=False, error=f"OMEMO encryption required but failed: {exc}"
-                        )
-                    logger.warning("XMPP: OMEMO correction failed (%s); falling back to plaintext", exc)
+            # Synchronously recheck session readiness, target chain, current
+            # chat scope, and exact resolved target/chain protection state
+            # immediately before plaintext send (no intervening await).
+            is_room_now = self._is_room(recipient_bare)
+            target_resolution_now = self._resolve_outbound_target(
+                recipient_bare, target_id
+            )
+            alias_resolution_now = (
+                self._resolve_outbound_target(recipient_bare, message_id)
+                if message_id != target_id
+                else target_resolution_now
+            )
+            chain_ids_now = (
+                target_resolution_now.chain_ids | alias_resolution_now.chain_ids
+            )
+            if (
+                not self._session_ready()
+                or self._resolve_correction_target(recipient_bare, message_id) != target_id
+                or self._omemo_required(recipient_bare, is_room_now)
+                or target_resolution_now.protection != _REPLY_TARGET_PLAINTEXT
+                or alias_resolution_now.protection != _REPLY_TARGET_PLAINTEXT
+            ):
+                logger.warning(
+                    "XMPP: refusing XEP-0308 correction immediately before send "
+                    "(decision-19 fail-closed)"
+                )
+                return SendResult(
+                    success=False,
+                    error="OMEMO action protection unavailable for target",
+                )
 
-            if not sent_encrypted:
-                if force_omemo:
-                    # OMEMO required but no encrypted stanza was produced
-                    # (plugin unavailable or encryption not attempted): fail
-                    # closed, never a silent plaintext correction.
-                    logger.error(
-                        "XMPP: OMEMO correction required for %s but no encrypted stanza produced",
-                        recipient,
-                    )
-                    return SendResult(
-                        success=False, error="OMEMO encryption required but no encrypted stanza produced"
-                    )
-                # RE-VALIDATE before the plaintext emission too (PR #9 review
-                # comment 1622, blocking 2): the OMEMO attempt above may have
-                # awaited (e.g. a failed encryption falling back to plaintext),
-                # during which an interleaved send can make this correction
-                # obsolete.
-                if self._resolve_correction_target(recipient_bare, message_id) != target_id:
-                    logger.debug(
-                        "XMPP: refusing XEP-0308 correction for %s (target %s "
-                        "is no longer the last-sent id before plaintext emission)",
-                        recipient_bare,
-                        message_id,
-                    )
-                    return SendResult(success=False, error="not the last message")
-                # RE-VALIDATE the OMEMO requirement immediately before
-                # emission (PR #9 review comment 1625, blocking 2): the
-                # requirement computed at entry may be STALE — the chat may
-                # have become OMEMO-required while the encryption await was
-                # parked (e.g. _omemo_chats gained the bare JID, or
-                # XMPP_ROOM_OMEMO flipped). decision-1 is fail-closed:
-                # refuse the plaintext fallback if OMEMO was required at
-                # entry OR is required now. No silent plaintext ever.
-                # PR #9 reviewer r5 (N2): recompute is_room at the
-                # revalidation point alongside _omemo_required — defensive
-                # (room tracking does not mutate mid-await today), but the
-                # revalidation must not reuse a stale entry-time value.
-                is_room_now = self._is_room(recipient_bare)
-                # The entry-time force_omemo guard above already returned if
-                # True; re-check the current requirement immediately before
-                # emitting plaintext.
-                if self._omemo_required(recipient_bare, is_room_now):
-                    logger.error(
-                        "XMPP: OMEMO correction required for %s but no encrypted "
-                        "stanza was produced; refusing the plaintext fallback",
-                        recipient,
-                    )
-                    return SendResult(
-                        success=False,
-                        error="OMEMO encryption required but no encrypted stanza produced",
-                    )
-                if is_room and recipient_bare not in self._room_plaintext_warned:
-                    # decision-1: rooms are plaintext by default; warn once per room.
-                    self._room_plaintext_warned.add(recipient_bare)
-                    logger.warning(
-                        "XMPP: room %s is plaintext by default (OMEMO for rooms is "
-                        "opt-in via XMPP_ROOM_OMEMO=true)",
-                        recipient_bare,
-                    )
-                msg.send()
+            # Fail-closed fresh-id collision guard: never emit a correction
+            # carrying an empty id, a non-instance-form id, or one already
+            # known in this chat's outbound state or target/alias chain. No
+            # state is mutated.
+            fresh_id = msg["id"]
+            if (
+                not fresh_id
+                or not self._is_instance_outbound_target_id(fresh_id)
+                or fresh_id in chain_ids_now
+                or self._is_outbound_id_in_chat_use(recipient_bare, fresh_id)
+            ):
+                logger.warning(
+                    "XMPP: refusing XEP-0308 correction (fresh stanza id empty "
+                    "or collides with known chat outbound/chain id; decision-19 "
+                    "fail-closed)"
+                )
+                return SendResult(
+                    success=False,
+                    error="fresh stanza id collides with known message id",
+                )
 
-            # The correction itself is now the last message on the wire. It
-            # carries a FRESH stanza id: return it in SendResult.message_id
-            # (tracked by the gateway's end-of-turn cleanup), while every
-            # <replace/> keeps targeting the ORIGINAL id (XEP-0308 §4).
-            try:
-                new_id = sent["id"] or msg["id"]
-            except Exception:
-                new_id = msg["id"]
+            if is_room_now and recipient_bare not in self._room_plaintext_warned:
+                # decision-1: rooms are plaintext by default; warn once per room.
+                self._room_plaintext_warned.add(recipient_bare)
+                logger.warning(
+                    "XMPP: room %s is plaintext by default (OMEMO for rooms is "
+                    "opt-in via XMPP_ROOM_OMEMO=true)",
+                    recipient_bare,
+                )
+            msg.send()
+
+            # Ensure the ACTUAL wire id before registering any state (the
+            # stanza must carry a non-empty instance-form id).
+            new_id = self._safe_stanza_id(msg)
+            if not new_id:
+                logger.warning(_OUTBOUND_TARGET_ID_CLEAR_REFUSED_WARNING)
+                return SendResult(
+                    success=False,
+                    error="correction stanza has no stanza id",
+                )
+            observed_collision = self._is_outbound_id_in_chat_use(
+                recipient_bare, new_id
+            ) or new_id in chain_ids_now
             self._last_sent_id[recipient_bare] = new_id
-            # TASK-23: the correction stanza is itself a message we sent —
-            # record its fresh id as retractable (the gateway may hold it
-            # via SendResult.message_id chaining).
             self._record_retractable_id(recipient_bare, new_id)
-            # Record the correction chain: the next correction of this message
-            # must keep targeting target_id (the original), whether the caller
-            # passes the original id or this correction's fresh id.
+            clear_authoritative = (
+                new_id == expected_id
+                and self._is_instance_outbound_target_id(new_id)
+                and not observed_collision
+            )
+            if clear_authoritative:
+                self._record_outbound_target_state(
+                    recipient_bare, new_id, _REPLY_TARGET_PLAINTEXT
+                )
+            else:
+                logger.warning(_OUTBOUND_TARGET_ID_CLEAR_REFUSED_WARNING)
+                self._mark_outbound_ambiguous(recipient_bare, new_id)
             self._correction_root[recipient_bare] = target_id
             self._correction_fresh_id[recipient_bare] = new_id
-            # TASK-23 (PR #12 comment 1649, B1/B2): per-id root mapping — a
-            # retraction of this correction's fresh id must emit the ORIGINAL
-            # id (XEP-0424 §5) and invalidate the whole chain, even after a
-            # newer send popped the singleton chain state above.
-            self._correction_root_of[new_id] = target_id
+            # Explicit correction-chain link; never force the new alias into
+            # independent-ID registration.
+            self._record_outbound_chain_link(recipient_bare, new_id, target_id)
             return SendResult(success=True, message_id=new_id)
         except Exception as exc:
             logger.warning("XMPP: edit_message failed for %s: %s", recipient_bare, exc)
@@ -2142,29 +3299,6 @@ class XMPPAdapter(BasePlatformAdapter):
             return False
         return bool(getattr(client, "_session_started", True))
 
-    def _resolve_retraction_target(self, recipient_bare: str, message_id: str) -> str:
-        """Resolve the id a retraction must emit (XEP-0424 §5: the ORIGINAL id).
-
-        PR #12 review comment 1649 (blocking B1): a correction stanza carries
-        a FRESH id while every ``<replace/>`` keeps targeting the original,
-        so retracting a correction's fresh id must emit the ORIGINAL message
-        id. Resolution uses the per-id ``_correction_root_of`` mapping
-        (written by ``edit_message`` at its post-enqueue recording point) so
-        it still works after a more recent send popped the singleton
-        ``_correction_root`` / ``_correction_fresh_id`` chain state; the
-        singleton mapping serves as a fallback for chain state recorded
-        before the per-id mapping existed. Ids that are not correction fresh
-        ids resolve to themselves.
-        """
-        root = self._correction_root_of.get(message_id)
-        if root is not None:
-            return root
-        if message_id == self._correction_fresh_id.get(recipient_bare):
-            root = self._correction_root.get(recipient_bare)
-            if root is not None:
-                return root
-        return message_id
-
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a previously sent message via XEP-0424 Message Retraction.
 
@@ -2181,7 +3315,9 @@ class XMPPAdapter(BasePlatformAdapter):
           filled by ``_record_enqueued_id`` and ``edit_message`` at their
           post-enqueue recording points via ``_record_retractable_id``);
           any other id is refused so we never emit a retraction for a
-          message we do not own. Reviewer task23 F5: the per-chat window
+          message we do not own. Checked BEFORE the OMEMO gates (reviewer
+          r11 F3) so foreign ids keep this accurate diagnostic. Reviewer
+          task23 F5: the per-chat window
           is bounded to the last ``_RETRACTABLE_IDS_CAP`` ids, so an id
           older than the window is refused like any unknown id;
         * MUC rooms: a room retraction must reference the room-assigned
@@ -2192,6 +3328,24 @@ class XMPPAdapter(BasePlatformAdapter):
           until that mapping exists (fastfinge@c04530e guard kept —
           ``_last_sent_id`` / ``_retractable_ids`` track client-generated
           ids only, which is NOT sufficient for XEP-0424 in MUC);
+        * OMEMO target (decision-19, accepted — OpenCode PR #15 comment
+          1690; partially replaces decision-17 §1; TARGET-scoped since
+          reviewer r11 F1): slixmpp-omemo cannot
+          encrypt body-less stanzas, so a retraction on an OMEMO target is
+          refused fail-closed with an explicit warning (distinct from the
+          decision-7 room-plaintext warning); the id stays in
+          ``_retractable_ids`` (no local modification, retry allowed).
+          The OMEMO scope is checked at TWO levels: the chat-level check
+          (``_omemo_chats``) AND the per-message check
+          (``_outbound_protected_ids`` — the RESOLVED target message itself
+          went out OMEMO-encrypted,
+          e.g. a bot-first DM encrypted opportunistically before any
+          inbound encrypted stanza marked the chat). W2 (OpenCode PR #15
+          comments 1701/1703): the per-message check bears on the whole
+          correction CHAIN of the targeted message — the resolved target
+          plus every tracked id resolving to the same root — so a plaintext
+          root later corrected by an ENCRYPTED correction is protected as a
+          whole, and retracting any chain id is refused;
         * xep_0424 plugin unavailable;
         * session not ready (PR #12 comment 1649, B3): client presence is
           not session readiness — while a (re)connect is in flight slixmpp
@@ -2201,38 +3355,48 @@ class XMPPAdapter(BasePlatformAdapter):
           ``_retractable_ids`` so the caller's retry can succeed once the
           session is back (see ``_session_ready``).
 
-        Target id (PR #12 comment 1649, B1): XEP-0424 §5 requires the
-        ORIGINAL message id. A correction stanza carries a fresh id, so the
-        given id is resolved through ``_resolve_retraction_target`` — a
-        correction fresh id retracts its chain root, even after a more
-        recent send; any other id is emitted as given.
+        Target id (PR #12 comment 1649, B1; PR #15 decision-19): XEP-0424 §5
+        requires the ORIGINAL message id. A correction stanza carries a fresh
+        id, so the given id is resolved ONLY through the chat-scoped
+        ``_resolve_outbound_target`` — its ``root_id`` is the wire id and its
+        ``chain_ids`` is the retraction chain, re-resolved and revalidated
+        (same root, known-plaintext protection, retained retraction
+        membership) immediately before emission.
 
-        OMEMO policy (decision-17, accepted — addendum to decision-6 /
-        decision-1): the retraction stanza is BODY-LESS (no ``<body/>``, no
-        fallback text), so it is sent PLAINTEXT even on OMEMO-active DMs —
-        there is nothing to encrypt and slixmpp-omemo cannot encrypt
-        body-less stanzas (``encrypt_message()`` returns None for them).
-        decision-17 settles explicitly what decision-6's item 2 states
-        generally: decision-1's fail-closed gate covers message BODIES
-        only; body-less signaling stanzas are outside its perimeter. The
-        stanza is built directly and never routed through the OMEMO
-        encryption path.
+        OMEMO policy (decision-19, accepted — OpenCode PR #15 comment 1690;
+        partially replaces decision-17 §1 / decision-6 item 2): the
+        retraction stanza is BODY-LESS (no ``<body/>``, no fallback text),
+        and slixmpp-omemo cannot encrypt body-less stanzas
+        (``encrypt_message()`` returns None for them; twomemo SCE is
+        unimplemented) — so a retraction whose target is OMEMO-scoped
+        CANNOT be OMEMO-protected and is REFUSED fail-closed (no stanza, no
+        local modification, explicit warning; the id stays in
+        ``_retractable_ids`` so a retry can succeed if the target ever
+        leaves OMEMO scope). The scope is TARGET-scoped (reviewer r11 F1,
+        extended to the whole correction chain by W2 — OpenCode PR #15
+        comments 1701/1703): an OMEMO-active chat (``_omemo_chats``) OR any
+        message of the target's correction chain that went out OMEMO-encrypted
+        (``_outbound_protected_ids``) — outbound DMs encrypt opportunistically,
+        independently of ``_omemo_chats``. No cleartext action is ever mixed
+        into an OMEMO exchange. Retractions in genuinely plaintext chats
+        (decision-1 / decision-7) are unaffected: the stanza is built
+        directly and never routed through the OMEMO encryption path.
 
-        On success (PR #12 comment 1649, B2) ALL ids associated with the
-        retracted message are invalidated — the original AND every
-        correction fresh id that resolves to it (a duplicate call on any of
-        them is then refused — double-emission guard) — and only that
-        message's chain is closed: when the chat's last-sent id or the
-        active XEP-0308 correction chain belongs to the retracted message,
-        ``_last_sent_id`` / ``_correction_root`` / ``_correction_fresh_id``
-        are cleared so a following ``edit_message`` of the retracted message
-        is refused (the gateway falls back to a fresh send) instead of
-        correcting a message that no longer exists; other messages' chains
-        stay intact. On FAILURE (the retraction stanza's ``send()`` raising)
-        the state is preserved — every id stays retractable (retry allowed).
-        The retraction stanza itself NEVER becomes the last-sent id: it is
-        not a correctable message, and pointing ``_last_sent_id`` at it would
-        break the edit chain of the message that follows it.
+        On success (PR #12 comment 1649, B2; PR #15 decision-19) the SAME
+        chat-scoped resolved chain is pruned from this conversation's
+        eligible outbound clear/chain/retractable tracking and pointers:
+        ``_outbound_plaintext_ids``, ``_outbound_chain_root_of``,
+        ``_retractable_ids``, and — when they belong
+        to the chain — ``_last_sent_id`` / ``_correction_root`` /
+        ``_correction_fresh_id`` are cleared so duplicate retractions and
+        following edits of the retracted message are refused; other
+        messages' chains stay intact. Retained protected evidence
+        (``_outbound_protected_ids``) is NEVER removed
+        by retraction cleanup. On FAILURE (the retraction stanza's ``send()``
+        raising) the state is preserved — every id stays retractable (retry
+        allowed). The retraction stanza itself NEVER becomes the last-sent
+        id: it is not a correctable message, and pointing ``_last_sent_id``
+        at it would break the edit chain of the message that follows it.
         """
         if not self._session_ready():
             # B3: refuse WITHOUT consuming the id — it stays in
@@ -2261,12 +3425,54 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return False
 
-        # Refuse unknown / foreign ids: only retract stanzas we sent.
+        # Refuse unknown / foreign ids: only retract stanzas we sent. This
+        # ownership check runs BEFORE the decision-19 OMEMO gates (reviewer
+        # r11 F3) so foreign ids keep the accurate "not sent by this
+        # adapter" diagnostic instead of an OMEMO refusal.
         if message_id not in self._retractable_ids.get(recipient_bare, ()):
-            logger.debug(
-                "XMPP: refusing retraction of id %s in %s (not sent by this adapter)",
-                message_id,
-                recipient_bare,
+            logger.warning(
+                "XMPP: refusing retraction (target unknown or not tracked by this adapter; decision-19 fail-closed)"
+            )
+            return False
+
+        # B1 / PR #15: emit the ORIGINAL id (XEP-0424 §5) derived ONLY from
+        # the chat-scoped outbound resolver (never the legacy global mapping).
+        # Resolved here, before the decision-19 gates, so the target-scoped
+        # gate below checks the same root and chain the retraction emits.
+        resolution = self._resolve_outbound_target(recipient_bare, message_id)
+        retract_target = resolution.root_id
+        if not retract_target:
+            logger.warning(
+                "XMPP: refusing retraction (chat-scoped outbound root unresolved; "
+                "decision-19 fail-closed)"
+            )
+            return False
+
+        # decision-19 fail-closed gate (accepted; OpenCode PR #15 comment
+        # 1690; partially replaces decision-17 §1): a retraction targeting an
+        # OMEMO-active chat is REFUSED — no stanza, no local modification
+        # (the id stays in _retractable_ids so a retry can succeed if the
+        # chat ever leaves OMEMO), explicit warning distinct from the
+        # decision-7 room-plaintext warning. slixmpp-omemo cannot encrypt
+        # body-less stanzas, so the retraction cannot be OMEMO-protected and
+        # must never go out plaintext.
+        if self.omemo_enabled and recipient_bare in self._omemo_chats:
+            logger.warning(
+                "XMPP: refusing retraction (decision-19 fail-closed: chat policy "
+                "requires OMEMO and body-less retraction stanzas cannot be protected)"
+            )
+            return False
+
+        # decision-19 target/chain-scoped fail-closed gate: require explicit
+        # known-plaintext provenance for the chat-scoped resolved root AND
+        # every member of its correction chain (the resolver covers the
+        # provided alias and every chain member). Protected or unknown
+        # targets/chains are refused non-destructively (no stanza, no state
+        # change, fixed non-content WARNING).
+        if resolution.protection != _REPLY_TARGET_PLAINTEXT:
+            logger.warning(
+                "XMPP: refusing retraction (decision-19 fail-closed: target or "
+                "correction chain is protected or unknown — no plaintext retraction)"
             )
             return False
 
@@ -2278,14 +3484,11 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.warning("XMPP: xep_0424 plugin not available; retraction disabled")
             return False
 
-        # B1: emit the ORIGINAL id (XEP-0424 §5) — a correction fresh id
-        # resolves to its chain root, even after a more recent send.
-        retract_target = self._resolve_retraction_target(recipient_bare, message_id)
-
         try:
-            # Body-less signaling stanza (decision-17 / decision-6): built
-            # directly, sent PLAINTEXT even on OMEMO-active DMs (nothing to
-            # encrypt).
+            # Body-less signaling stanza: built directly and sent plaintext —
+            # only reachable for genuinely plaintext targets (the decision-19
+            # gates above refuse OMEMO-scoped, protected, and unknown targets
+            # fail-closed).
             msg = self.client.make_message(mto=recipient, mtype="chat")
             msg["id"] = self.client.new_id()
             msg["retract"]["id"] = retract_target
@@ -2296,6 +3499,26 @@ class XMPPAdapter(BasePlatformAdapter):
                 msg.enable("store")
             except Exception as exc:
                 logger.debug("XMPP: could not set store hint on retraction: %s", exc)
+            # Synchronously re-resolve and revalidate session readiness,
+            # room/chat scope, retained retraction membership, the SAME
+            # chat-scoped root, and known-plaintext state immediately before
+            # plaintext send.
+            final_resolution = self._resolve_outbound_target(
+                recipient_bare, message_id
+            )
+            if (
+                not self._session_ready()
+                or self._is_room(recipient_bare)
+                or (self.omemo_enabled and recipient_bare in self._omemo_chats)
+                or message_id not in self._retractable_ids.get(recipient_bare, ())
+                or final_resolution.root_id != retract_target
+                or final_resolution.protection != _REPLY_TARGET_PLAINTEXT
+            ):
+                logger.warning(
+                    "XMPP: refusing retraction immediately before send "
+                    "(decision-19 fail-closed)"
+                )
+                return False
             msg.send()
         except Exception as exc:
             logger.warning("XMPP: delete_message failed for %s: %s", recipient_bare, exc)
@@ -2305,19 +3528,34 @@ class XMPPAdapter(BasePlatformAdapter):
 
         # State update — no await between send() and here, so the critical
         # section is atomic on the event loop.
-        # B2: invalidate ALL ids associated with the retracted message (the
-        # original AND every correction fresh id that resolves to it), not
-        # just the provided id.
+        # B2 / PR #15: prune this conversation's eligible chain entries
+        # (from the SAME chat-scoped resolution validated before send) from
+        # clear/chain/retractable tracking and pointers. Retained protected
+        # evidence (outbound protected table) is never removed.
+        protected = self._outbound_protected_ids.get(recipient_bare)
+        protected_ids = set(protected) if isinstance(protected, OrderedDict) else set()
+        eligible = {
+            cid
+            for cid in final_resolution.chain_ids
+            if cid and cid not in protected_ids
+        }
+
+        plaintext = self._outbound_plaintext_ids.get(recipient_bare)
+        if isinstance(plaintext, OrderedDict):
+            for cid in eligible:
+                plaintext.pop(cid, None)
+
+        links = self._outbound_chain_root_of.get(recipient_bare)
+        if isinstance(links, OrderedDict):
+            for alias_id in list(links):
+                if alias_id in eligible or links.get(alias_id) in eligible:
+                    links.pop(alias_id, None)
+
         retractable = self._retractable_ids.get(recipient_bare)
-        doomed = []
         if retractable is not None:
             for tracked_id in list(retractable):
-                if tracked_id == retract_target or (
-                    self._resolve_retraction_target(recipient_bare, tracked_id)
-                    == retract_target
-                ):
-                    doomed.append(tracked_id)
-            for tracked_id in doomed:
+                if tracked_id not in eligible:
+                    continue
                 # Tolerant drop: deque.remove raises ValueError and
                 # set.remove raises KeyError when the id is absent (test
                 # fakes may inject a plain set). The ids were
@@ -2327,19 +3565,16 @@ class XMPPAdapter(BasePlatformAdapter):
                     retractable.remove(tracked_id)
                 except (ValueError, KeyError):
                     pass
-                self._correction_root_of.pop(tracked_id, None)
-        # Close ONLY the retracted message's chain: clear the last-sent id
-        # and the XEP-0308 correction-chain state when they belong to the
-        # retracted message, so a following edit_message is refused (the
+
+        # Close ONLY pointers that belong to the retracted chain so a
+        # following edit_message of the retracted message is refused (the
         # gateway falls back to a fresh send); other messages' chains stay
         # intact.
-        if (
-            self._last_sent_id.get(recipient_bare) in doomed
-            or self._correction_root.get(recipient_bare) == retract_target
-            or self._correction_fresh_id.get(recipient_bare) in doomed
-        ):
+        if self._last_sent_id.get(recipient_bare) in eligible:
             self._last_sent_id.pop(recipient_bare, None)
+        if self._correction_root.get(recipient_bare) in eligible:
             self._correction_root.pop(recipient_bare, None)
+        if self._correction_fresh_id.get(recipient_bare) in eligible:
             self._correction_fresh_id.pop(recipient_bare, None)
         return True
 
@@ -2725,6 +3960,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 self._last_resources[sender_bare] = str(sender_full)
                 chat_id = sender_bare
                 user_id = sender_bare
+            filtered_by_mention = False
             if is_groupchat and self._is_room(room_bare):
                 # TASK-8: bot-loop prevention + mention gate, BEFORE the
                 # dedup/OMEMO/auth/media work. Applies to the rooms this
@@ -2745,16 +3981,44 @@ class XMPPAdapter(BasePlatformAdapter):
                     return
                 # (b) Mention gate: unless XMPP_ALLOW_BOTS=all, only process
                 # room messages that mention us, so several bots sharing a
-                # room do not answer each other forever.
+                # room do not answer each other forever. Defer returning until
+                # after any OMEMO envelope is recorded as known_protected
+                # (without dispatching or recording filtered plaintext).
                 allow_bots = str(_get_scoped_secret("XMPP_ALLOW_BOTS") or "").strip().lower()
-                if allow_bots != "all" and not _is_mentioned(msg.get("body", ""), our_nick):
-                    logger.debug(
-                        "XMPP: _on_message returning - room message from %s in %s does not mention @%s",
-                        nick, room_bare, our_nick,
-                    )
-                    return
+                filtered_by_mention = (
+                    allow_bots != "all" and not _is_mentioned(msg.get("body", ""), our_nick)
+                )
             if sender_bare == JID(self.user_jid).bare:
                 logger.debug("XMPP: _on_message returning - self-message from %s", sender_bare)
+                return
+
+            # OpenCode PR #15 comments 1702/1703: detect OMEMO envelope and
+            # record ``known_protected`` BEFORE mention-gate and
+            # duplicate-dispatch returns (still after self-echo and
+            # self-message route checks), so an unmentioned or duplicate room
+            # stanza carrying an OMEMO envelope still upgrades protection
+            # without dispatching an extra event, recording filtered plaintext,
+            # or altering ordinary dedup.
+            has_encrypted = (
+                msg.xml.find(".//{eu.siacs.conversations.axolotl}encrypted") is not None
+                or msg.xml.find(".//{urn:xmpp:omemo:2}encrypted") is not None
+            )
+            event_message_id = self._extract_inbound_message_id(msg)
+            if has_encrypted:
+                self._record_inbound_reply_target_aliases(
+                    chat_id,
+                    msg,
+                    is_groupchat,
+                    room_bare if is_groupchat else "",
+                    _REPLY_TARGET_PROTECTED,
+                    event_message_id=event_message_id,
+                )
+
+            if filtered_by_mention:
+                logger.debug(
+                    "XMPP: _on_message returning - room message from %s in %s does not mention @%s",
+                    nick, room_bare, our_nick,
+                )
                 return
 
             # Inbound dedup (TASK-6): drop replayed stanzas (MAM replay after
@@ -2774,27 +4038,49 @@ class XMPPAdapter(BasePlatformAdapter):
                 dedup_key = f"{room_bare}|{nick}|{stanza_id}" if stanza_id else ""
             else:
                 dedup_key = f"{sender_bare}|{stanza_id}" if stanza_id else ""
+
             if self._dedup.is_duplicate(dedup_key):
                 logger.debug("XMPP: dropping duplicate/replayed message id=%s from %s", stanza_id, sender_bare)
                 return
 
             body = msg.get("body", "").strip()
-            logger.debug("XMPP: _on_message body=%r has_encrypted check next", body)
+            logger.debug("XMPP: _on_message body=%r has_encrypted check next", _redact_aesgcm_urls(body))
             encrypted = False
+            # Reply-context extraction source (XEP-0461 + OMEMO): the wire
+            # stanza by default; switched to the decrypted stanza when OMEMO
+            # decryption succeeds below. NOTE (OpenCode PR #15 comment 1690,
+            # finding 1; decision-19, amending decision-18): slixmpp_omemo's
+            # decrypt_message() builds the decrypted stanza as
+            # copy(wire stanza) — it deletes the body and the <encrypted/>
+            # elements and sets the body to the decrypted plaintext, but it
+            # RETAINS the wire <reply/> and <fallback/> elements (they are
+            # not part of the authenticated payload; twomemo SCE unpacking
+            # is NotImplementedError). The reply metadata on the decrypted
+            # stanza is therefore still UNAUTHENTICATED wire metadata, so no
+            # quote is ever taken from an OMEMO-carrying stanza (gate below);
+            # only the replied-to id (an id is not content) is kept.
+            reply_source = msg
 
             # Only attempt OMEMO decryption if the stanza actually contains an
             # OMEMO <encrypted> payload. If OMEMO is enabled but the message is
             # plaintext, slixmpp-omemo raises "No supported encrypted content";
             # in that case we keep the plaintext body.
             omemo = self._omemo_plugin()
-            has_encrypted = (
-                msg.xml.find(".//{eu.siacs.conversations.axolotl}encrypted") is not None
-                or msg.xml.find(".//{urn:xmpp:omemo:2}encrypted") is not None
-            )
             logger.debug("XMPP: _on_message has_encrypted=%s omemo=%s omemo_enabled=%s", has_encrypted, omemo is not None, self.omemo_enabled)
             if omemo is not None and self.omemo_enabled and has_encrypted:
                 try:
-                    decrypted, _device_info = await omemo.decrypt_message(msg)
+                    decrypted, device_info = await omemo.decrypt_message(msg)
+                    # Decryption succeeded: the decrypted BODY is
+                    # AEAD-authenticated (OMEMO). The reply METADATA is not:
+                    # decrypt_message() returns copy(wire stanza) with the
+                    # body replaced by the plaintext, so the wire <reply/>
+                    # and <fallback/> elements ride along UNAUTHENTICATED
+                    # (OpenCode PR #15 comment 1690, finding 1; decision-19).
+                    # The quote gate below therefore drops reply_to_text on
+                    # ANY stanza carrying an OMEMO payload, whatever the
+                    # sending device's trust level; only
+                    # reply_to_message_id is kept.
+                    reply_source = decrypted
                     body_text = str(decrypted.get("body", "") or "").strip()
                     if body_text and body_text != body:
                         body = body_text
@@ -2951,6 +4237,20 @@ class XMPPAdapter(BasePlatformAdapter):
                 logger.debug("XMPP: _on_message returning - empty body and no media URL")
                 return
 
+            # OpenCode PR #15 comments 1702/1703: classify genuine clear
+            # inbound messages (no OMEMO envelope, not body-less metadata,
+            # carrying text or media URL) as ``known_plaintext``. Monotonic
+            # helper guarantees a ``known_protected`` id is never downgraded.
+            if not has_encrypted and not metadata_isolated:
+                self._record_inbound_reply_target_aliases(
+                    chat_id,
+                    msg,
+                    is_groupchat,
+                    room_bare if is_groupchat else "",
+                    _REPLY_TARGET_PLAINTEXT,
+                    event_message_id=event_message_id,
+                )
+
             media_path: Optional[str] = None
             msg_type = MessageType.TEXT
             original_msg_type = MessageType.TEXT
@@ -2986,11 +4286,11 @@ class XMPPAdapter(BasePlatformAdapter):
                             msg_type = MessageType.PHOTO
                             media_path = self._cache_media(data, "image")
                     else:
-                        logger.warning("XMPP: failed to download media from %s", url)
+                        logger.warning("XMPP: failed to download media from %s", _log_safe_url(url))
                         msg_type = MessageType.TEXT
                 else:
                     # Plain hyperlink, not media; leave as text.
-                    logger.debug("XMPP: treating URL as text link: %s", url)
+                    logger.debug("XMPP: treating URL as text link: %s", _log_safe_url(url))
                     msg_type = MessageType.TEXT
 
                 # Remember that this was a voice message before we convert it to TEXT
@@ -3062,19 +4362,143 @@ class XMPPAdapter(BasePlatformAdapter):
                     _log_safe_url(url) if url else None,
                     media_path,
                 )
-            # TASK-21 / PR #1 counter-review B5: the stanza id identifies
-            # the message for the processing lifecycle hooks (XEP-0444
-            # reactions). The capture must NOT depend on the message-level
-            # id attribute: when the stanza carries no id, derive
-            # message_id from the XEP-0359 origin-id (direct children
-            # only), mirroring the dedup "origin:<id>" key above.
-            event_message_id = msg.get("id") or None
-            if not event_message_id:
-                for ns in ("{urn:xmpp:sid:0}origin-id", "{urn:xmpp:origin-id:0}origin-id"):
-                    origin_el = msg.xml.find(ns)
-                    if origin_el is not None and origin_el.get("id"):
-                        event_message_id = f"origin:{origin_el.get('id')}"
+            # TASK-21 / PR #1 counter-review B5: ``event_message_id`` was
+            # extracted earlier via ``_extract_inbound_message_id`` (stanza
+            # id attribute, falling back to direct-child XEP-0359 origin-id
+            # as ``origin:<id>``). Both ``known_protected`` and
+            # ``known_plaintext`` reply-target aliases were already recorded
+            # above.
+            # XEP-0461: extract the reply context (replied-to message id +
+            # quoted text) from the stanza onto the event for gateway context
+            # injection. Best-effort, wrapped in try/except pass: the xep_0461
+            # stanza plugin is optional, and slixmpp auto-vivifies
+            # msg["reply"] even when no <reply/> element is on the wire —
+            # presence is therefore checked on the raw XML. The extraction
+            # source is reply_source: the DECRYPTED stanza when OMEMO
+            # decryption succeeded, the wire stanza otherwise. NOTE (OpenCode
+            # PR #15 comment 1690, finding 1; decision-19, amending
+            # decision-18): slixmpp_omemo's decrypt_message() returns
+            # copy(wire stanza) with the body replaced by the plaintext, so
+            # the wire <reply/> + <fallback/> elements are RETAINED on the
+            # decrypted stanza — they are unauthenticated wire metadata, and
+            # neither decryption success nor a TRUSTED (manually verified)
+            # device authenticates them. A quote is therefore transmitted
+            # ONLY from a genuinely plaintext stanza (no OMEMO payload); on
+            # any stanza carrying an OMEMO payload reply_to_text is None
+            # (origin gate below) while reply_to_message_id is kept (an id
+            # is not content), and there is never any fallback to the
+            # unverified wire body of an OMEMO stanza.
+            # The <reply/> element carries no body of its own
+            # per XEP-0461 (Reply.interfaces == {"id", "to"}); the text is the
+            # QUOTED portion of the stanza body — the XEP-0428 fallback region
+            # body[start:end] sliced from the validated span (W1, comments
+            # 1701/1703), i.e. the text of the REPLIED-TO message,
+            # which is what the hermes contract documents reply_to_text as
+            # (gateway/platforms/event.py) and what the gateway renders as a
+            # 'Replying to:' pointer (gateway/run_inbound.py). When the sender
+            # included no XEP-0428 fallback there is no quoted text available,
+            # so reply_to_text stays None (the gateway then skips the pointer)
+            # — we deliberately do NOT fall back to the raw body, which is the
+            # reply's own text.
+            reply_to_message_id: Optional[str] = None
+            reply_to_text: Optional[str] = None
+            # W1 (OpenCode PR #15 comments 1701/1703): ONE validated span
+            # serves BOTH the quote extraction and the aesgcm overlap check
+            # below — the quote is sliced from the same bounds that
+            # _reply_fallback_span validated against the source body, and is
+            # omitted on any doubt (invalid/absent span -> no quote), instead
+            # of relying on slixmpp's get_fallback_body() whose unchecked
+            # body[start:end] slice silently wraps on a negative start and
+            # mis-slices on an oversized end.
+            reply_span: Optional[tuple[int, int]] = None
+            # Review r13: read the source body ONCE into a single local
+            # before the guards — the same read feeds BOTH the quote slice
+            # below and the aesgcm overlap scan further down (no divergent
+            # re-reads between the two uses of the validated span).
+            source_body = reply_source.get("body", "") or ""
+            try:
+                if reply_source.xml.find("{urn:xmpp:reply:0}reply") is not None:
+                    reply_elem = reply_source.get("reply")
+                    if reply_elem is not None:
+                        reply_to_message_id = reply_elem.get("id")
+                        reply_span = _reply_fallback_span(reply_source)
+                        if reply_span is not None:
+                            quote_start, quote_end = reply_span
+                            quoted = source_body[quote_start:quote_end]
+                            reply_to_text = quoted if quoted else None
+            except Exception:
+                pass
+            # Origin gate (OpenCode PR #15 comment 1690, finding 1;
+            # decision-19, amending decision-18): on ANY stanza carrying an
+            # OMEMO payload the quote is dropped — after decryption the
+            # library retains the wire (unauthenticated) <reply/> +
+            # <fallback/> metadata, so the quoted text and its designating
+            # metadata are never both authenticated, whatever the sending
+            # device's trust level (decryption success + TRUSTED is NOT
+            # sufficient). Plaintext stanzas (no OMEMO payload) keep the
+            # quote extracted above. reply_to_message_id is kept (an id is
+            # not content). Evaluated BEFORE the aesgcm quote-span guard
+            # below (reviewer r11 F2): on an OMEMO stanza the fallback span
+            # indices were computed from the WIRE body, which is not the
+            # decrypted body the guard would scan — with the quote already
+            # nulled here, the guards below only ever run on a plaintext
+            # wire body whose indices match the fallback span.
+            if has_encrypted:
+                reply_to_text = None
+            # XEP-0454 §3/§7: an aesgcm:// URL carries its AES-256-GCM key in
+            # the URL fragment and must never reach the LLM through the reply
+            # context. Two fail-closed guards (OpenCode PR #15 comment 1690,
+            # finding 2):
+            # (1) the quote itself contains the aesgcm:// scheme — an
+            #     aesgcm:// URL in the reply's OWN text (outside the quoted
+            #     fallback region) does not null the quote;
+            # (2) the quoted fallback span OVERLAPS an aesgcm:// URL span in
+            #     the source body — a fallback region that cut mid-URL can
+            #     carry only the key-bearing URL TAIL (e.g. "]/img.png#KEY"
+            #     or "#KEY", no scheme left), which guard (1) cannot see.
+            #     W1 (comments 1701/1703): guards (1) and (2) now share ONE
+            #     validated span — the quote is sliced from the same bounds
+            #     the overlap check scans, and omitted on any doubt.
+            if reply_to_text and "aesgcm://" in reply_to_text.lower():
+                reply_to_text = None
+            elif reply_to_text and reply_span is not None:
+                # W1 (comments 1701/1703): the overlap check uses the SAME
+                # validated (start, end) the quote was sliced from, and the
+                # SAME single source_body read (review r13).
+                quote_start, quote_end = reply_span
+                for match in re.finditer(
+                    _AESGCM_URL_PATTERN, source_body, flags=re.IGNORECASE
+                ):
+                    if quote_start < match.end() and match.start() < quote_end:
+                        reply_to_text = None
                         break
+            # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
+            # room-assigned stanza-id, never on the stanza id attribute;
+            # without one the message cannot be replied to, so the override is
+            # "" (core do-not-quote semantics) and the send goes out
+            # unthreaded (reply_to="" is falsy at the threading gate).
+            # Non-groupchat events keep the None default (anchor =
+            # message_id).
+            reply_anchor_override: Optional[str] = None
+            if is_groupchat:
+                reply_anchor_override = (
+                    self._room_assigned_stanza_id(msg, room_bare) or ""
+                )
+                if not reply_anchor_override:
+                    logger.debug(
+                        "XMPP: room %s assigned no XEP-0359 stanza-id to the"
+                        " message from %s; any reply goes out unthreaded",
+                        room_bare,
+                        nick,
+                    )
+            # XEP-0454: every aesgcm:// URL is redacted from the model-facing
+            # text in ALL cases — the URL fragment is the AES-256-GCM key.
+            # This covers a failed media download (the raw body would
+            # otherwise carry the key-bearing URL), residual occurrences
+            # after a successful download, and voice transcripts. The
+            # internal raw body is not touched; logs redact via
+            # _log_safe_url / _redact_aesgcm_urls.
+            display_text = _redact_aesgcm_urls(display_text)
             event = MessageEvent(
                 text=display_text,
                 message_type=msg_type,
@@ -3084,6 +4508,9 @@ class XMPPAdapter(BasePlatformAdapter):
                 media_types=media_types,
                 metadata={},
                 message_id=event_message_id,
+                reply_anchor_override=reply_anchor_override,
+                reply_to_message_id=reply_to_message_id,
+                reply_to_text=reply_to_text,
             )
 
             # PR #1 review B1/B2 + counter-review B4 + final review
@@ -3104,6 +4531,7 @@ class XMPPAdapter(BasePlatformAdapter):
                     is_groupchat=is_groupchat,
                     sender_full=sender_full,
                     sender_bare=sender_bare,
+                    encrypted=has_encrypted,
                 )
 
             logger.debug("XMPP: about to handle_message event text=%r type=%s", display_text, msg_type)
@@ -3175,6 +4603,20 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception:
             return None
 
+    def _xep_0461_plugin(self) -> Any:
+        """The loaded slixmpp xep_0461 plugin, or None when not registered.
+
+        TASK-22: used by _send_text() for outbound reply threading. Accessed
+        via client.plugin.get — the deprecated client["xep_0461"] accessor
+        (which returns False, not None, when unloaded) is deliberately avoided.
+        """
+        if self.client is None:
+            return None
+        try:
+            return self.client.plugin.get("xep_0461", None)
+        except Exception:
+            return None
+
     @staticmethod
     def _room_assigned_stanza_id(msg: Message, room_bare: str) -> Optional[str]:
         """The XEP-0359 stanza-id the room assigned to this message, or None.
@@ -3199,6 +4641,7 @@ class XMPPAdapter(BasePlatformAdapter):
         is_groupchat: bool,
         sender_full: JID,
         sender_bare: str,
+        encrypted: bool,
     ) -> None:
         """Attach the XEP-0444 reaction routing to the inbound event (PR #1 B1/B2/B4/B5, final review P1).
 
@@ -3235,6 +4678,27 @@ class XMPPAdapter(BasePlatformAdapter):
         DMs as chat to the sender bare JID; a PRIVATE room message (chat-type
         stanza from room/nick) reacts as chat to the occupant FULL JID,
         never as public groupchat.
+
+        ``encrypted`` (decision-19, accepted; OpenCode PR #15 comment 1690):
+        whether the TARGET stanza carries an OMEMO payload (the
+        _on_message() ``has_encrypted`` flag) — i.e. whether the message
+        being reacted to is OMEMO-protected. _send_reaction() refuses the
+        reaction fail-closed when this is True (no plaintext action on an
+        OMEMO target); it is recorded on the route because the chat-level
+        OMEMO requirement (_omemo_chats / XMPP_ROOM_OMEMO) alone does not
+        cover every OMEMO-carrying target (e.g. an OMEMO payload received
+        while OMEMO is disabled, or in a plaintext-default room).
+
+        Provenance (OpenCode PR #15 comments 1702/1703): the exact wire
+        target (``target_id``) is captured separately from the provenance
+        key/chat/namespace recorded by ``_record_inbound_reply_target_aliases``:
+        ``origin:<id>`` in namespace ``dm`` for a DM/MUC-PM direct origin-id,
+        the plain message id in ``dm`` when no origin-id exists, and the
+        room-assigned stanza-id in ``room_canonical`` for groupchat. The
+        provenance chat key is ``sender_bare`` — the same chat_id key
+        ``_on_message`` uses, including MUC private messages whose inbound
+        chat_id is the room bare JID. ``_send_reaction`` requires a positive
+        known-clear classification for this exact provenance key.
         """
         if not self._reactions_enabled():
             return
@@ -3249,6 +4713,18 @@ class XMPPAdapter(BasePlatformAdapter):
                 origin_id = el.get("id")
                 break
 
+        has_envelope = False
+        try:
+            xml = getattr(msg, "xml", None)
+            if xml is not None:
+                has_envelope = (
+                    xml.find(".//{eu.siacs.conversations.axolotl}encrypted") is not None
+                )
+        except Exception:
+            has_envelope = True
+        is_encrypted = bool(encrypted) or has_envelope
+
+        provenance_chat = sender_bare
         if is_groupchat:
             room_bare = sender_bare
             # B5: `by` must be the room bare JID EXACTLY; a resourced JID is
@@ -3256,22 +4732,34 @@ class XMPPAdapter(BasePlatformAdapter):
             stanza_id = self._room_assigned_stanza_id(msg, room_bare)
             info: Dict[str, Any] = {
                 "target_id": stanza_id,
+                "provenance_key": stanza_id,
+                "provenance_chat": provenance_chat,
+                "provenance_namespace": _REPLY_TARGET_NS_ROOM_CANONICAL,
                 "mtype": "groupchat",
                 "to": room_bare,
-            }
-        elif self._is_room(sender_bare) and sender_full.resource:
-            # Private room message (MUC PM): chat-type stanza from a room
-            # occupant's full JID. React to the occupant full JID as chat.
-            info = {
-                "target_id": origin_id or message_id,
-                "mtype": "chat",
-                "to": str(sender_full),
+                "encrypted": is_encrypted,
             }
         else:
+            if origin_id:
+                wire_target: Optional[str] = origin_id
+                provenance_key: Optional[str] = f"origin:{origin_id}"
+            else:
+                wire_target = message_id or None
+                provenance_key = wire_target
+            if self._is_room(sender_bare) and sender_full.resource:
+                # Private room message (MUC PM): chat-type stanza from a room
+                # occupant's full JID. React to the occupant full JID as chat.
+                to_jid = str(sender_full)
+            else:
+                to_jid = sender_bare
             info = {
-                "target_id": origin_id or message_id,
+                "target_id": wire_target,
+                "provenance_key": provenance_key,
+                "provenance_chat": provenance_chat,
+                "provenance_namespace": _REPLY_TARGET_NS_DM,
                 "mtype": "chat",
-                "to": sender_bare,
+                "to": to_jid,
+                "encrypted": is_encrypted,
             }
         event._xmpp_reaction_route = info
 
@@ -3279,13 +4767,23 @@ class XMPPAdapter(BasePlatformAdapter):
         """Send one XEP-0444 reaction stanza using the route captured on the event.
 
         ``route`` is the dict attached by _capture_reaction_route() —
-        {"target_id": str|None, "mtype": "chat"|"groupchat", "to": str} —
-        or None. FAIL CLOSED (PR #1 counter-review B4): with no route, or a
-        route whose target_id is None (room message with no room-assigned
-        XEP-0359 stanza-id, XEP-0444 §4.2), NOTHING is emitted. There is
-        deliberately NO bare-JID fallback: re-deriving the destination from
-        chat_id would turn a reaction to a MUC private message into a public
-        groupchat reaction — a confidentiality leak.
+        {"target_id": str|None, "provenance_key": str|None,
+        "provenance_chat": str, "provenance_namespace": str,
+        "mtype": "chat"|"groupchat", "to": str, "encrypted": bool} — or None.
+        FAIL CLOSED (PR #1 counter-review B4): with no route, or a route
+        whose target_id is None (room message with no room-assigned XEP-0359
+        stanza-id, XEP-0444 §4.2), NOTHING is emitted. There is deliberately
+        NO bare-JID fallback: re-deriving the destination from chat_id would
+        turn a reaction to a MUC private message into a public groupchat
+        reaction — a confidentiality leak. In addition (OpenCode PR #15
+        comments 1702/1703), the route must carry valid provenance matching
+        its conversation classification, and the exact provenance key must
+        have a positive ``known_plaintext`` record for ``provenance_chat``
+        in the matching namespace — ``encrypted is False`` alone is NOT
+        clearance. For groupchat the provenance namespace is
+        ``room_canonical`` and the key equals the room-assigned wire target;
+        for chat (DM and MUC-PM) it is ``dm``. Any protected record colliding
+        with the wire target or provenance key in any namespace refuses.
 
         Returns True when the stanza went out. Adapted from fastfinge
         7021d58: the stanza type MUST be "chat" or "groupchat" (XEP-0444 §4 —
@@ -3308,33 +4806,123 @@ class XMPPAdapter(BasePlatformAdapter):
         private room messages react as chat to the occupant full JID, never
         as public groupchat.
 
-        OMEMO decision (decision-1/decision-6, explicit): reaction stanzas
-        stay PLAINTEXT even on OMEMO-active DMs. They carry no message body,
-        and slixmpp-omemo's encrypt_message() returns None for body-less
-        stanzas (oldmemo encrypts only the body; twomemo SCE is not
-        implemented), so there is nothing to encrypt — failing closed would
-        silence reactions on every OMEMO DM. This matches the existing
-        plaintext _send_displayed_marker precedent (XEP-0333 markers are
-        standalone metadata too). Rooms are plaintext by default per
-        decision-1 anyway.
+        OMEMO policy (decision-19, accepted — OpenCode PR #15 comment 1690;
+        partially replaces decision-6 items 1-2): a reaction targeting an
+        OMEMO-protected message is REFUSED fail-closed — NO stanza, NO state
+        change, an explicit warning (distinct from the decision-7
+        room-plaintext warning: this is a refusal, not an assumed plaintext
+        choice), and the session/reception of following messages is
+        unaffected. Reaction stanzas carry no message body, and
+        slixmpp-omemo's encrypt_message() returns None for body-less stanzas
+        (oldmemo encrypts only the body; twomemo SCE is not implemented),
+        so the action CANNOT be OMEMO-protected and must never go out
+        plaintext (no cleartext/OMEMO mixing). The refusal fires when the
+        route's ``encrypted`` flag is True (the target stanza carries an
+        OMEMO payload) OR the destination chat is OMEMO-required
+        (_omemo_required: OMEMO-active DM, or a room opted in via
+        XMPP_ROOM_OMEMO=true). Genuinely plaintext targets are unaffected:
+        plaintext rooms (decision-1) and non-OMEMO DMs keep reacting.
         """
         plugin = self._xep_0444_plugin()
         if plugin is None:
             logger.debug("XMPP: xep_0444 not registered; reaction not sent")
             return False
-        if not route or not route.get("target_id"):
+        if not isinstance(route, dict) or not route.get("target_id"):
             # B4/B1: no reliable route captured (or no room-assigned
             # stanza-id) — emit nothing rather than guess a destination.
-            logger.debug("XMPP: no reliable reaction route; reaction not sent (fail closed)")
+            logger.warning(
+                "XMPP: refusing reaction (missing or unresolved target route; decision-19 fail-closed)"
+            )
             return False
-        mtype = route["mtype"]
-        recipient = JID(route["to"])
+        mtype = route.get("mtype")
+        to = route.get("to")
         reaction_target = route["target_id"]
+        if mtype not in ("chat", "groupchat") or not to:
+            logger.warning(
+                "XMPP: refusing reaction with invalid route (decision-19 fail-closed)"
+            )
+            return False
+        recipient = JID(to)
+        recipient_bare = str(recipient.bare)
+        provenance_key = route.get("provenance_key")
+        provenance_chat = route.get("provenance_chat")
+        provenance_namespace = route.get("provenance_namespace")
+        expected_namespace = (
+            _REPLY_TARGET_NS_ROOM_CANONICAL
+            if mtype == "groupchat"
+            else _REPLY_TARGET_NS_DM
+        )
+        provenance_valid = (
+            isinstance(reaction_target, str)
+            and bool(reaction_target)
+            and isinstance(provenance_key, str)
+            and bool(provenance_key)
+            and isinstance(provenance_chat, str)
+            and bool(provenance_chat)
+            and provenance_namespace == expected_namespace
+            and (mtype != "groupchat" or provenance_key == reaction_target)
+        )
+        if not provenance_valid:
+            logger.warning(
+                "XMPP: refusing reaction (missing or invalid target provenance; decision-19 fail-closed)"
+            )
+            return False
+
+        def _reaction_clearance_ok(is_room_now: bool) -> bool:
+            """Return True only with positive known-clear provenance and no OMEMO/protection."""
+            if route.get("encrypted") is not False:
+                return False
+            if self._omemo_required(recipient_bare, is_room_now):
+                return False
+            # DM identifier representations: the raw target id and its
+            # ``origin:<id>`` form name the same wire id. Positive clearance
+            # on one representation must never override retained protection
+            # on the other, so check BOTH forms (plus the recorded
+            # provenance key) for the exact recorded chat before emission and
+            # on the final synchronous recheck. Protected evidence dominates
+            # any namespace; canonical MUC routing stays unchanged.
+            raw_wire_target = reaction_target
+            if raw_wire_target.startswith("origin:"):
+                raw_wire_target = raw_wire_target[len("origin:"):]
+            target_forms = {
+                reaction_target,
+                provenance_key,
+                raw_wire_target,
+                f"origin:{raw_wire_target}",
+            }
+            for form in target_forms:
+                if (
+                    self._has_protected_reply_target_id(provenance_chat, form)
+                    or self._has_protected_reply_target_id(recipient_bare, form)
+                ):
+                    return False
+            plaintext = self._plaintext_reply_targets.get(provenance_chat)
+            return (
+                isinstance(plaintext, OrderedDict)
+                and (provenance_namespace, provenance_key) in plaintext
+            )
+
+        is_room = self._is_room(recipient_bare)
+        if not _reaction_clearance_ok(is_room):
+            logger.warning(
+                "XMPP: refusing plaintext reaction (decision-19 fail-closed: target "
+                "protection or chat policy forbids body-less plaintext reaction)"
+            )
+            return False
         try:
             msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["id"] = self.client.new_id()
             plugin.set_reactions(msg, reaction_target, reactions)
             msg.enable("store")
+            # Synchronously recheck session readiness, current chat policy, and
+            # target provenance/protection state immediately before plaintext send.
+            is_room_now = self._is_room(recipient_bare)
+            if not self._session_ready() or not _reaction_clearance_ok(is_room_now):
+                logger.warning(
+                    "XMPP: refusing plaintext reaction immediately before send "
+                    "(decision-19 fail-closed)"
+                )
+                return False
             msg.send()
             return True
         except Exception as exc:
@@ -3381,8 +4969,12 @@ class XMPPAdapter(BasePlatformAdapter):
             return
         route = getattr(event, "_xmpp_reaction_route", None)
         if getattr(event, "_xmpp_pending_ack", None):
-            event._xmpp_pending_ack = None
-            await self._send_reaction(route, [])
+            if await self._send_reaction(route, []):
+                event._xmpp_pending_ack = None
+            else:
+                # Acknowledged removal failed/refused: retain pending ack and
+                # do not attempt the outcome emoji on this route.
+                return
         emoji = {
             ProcessingOutcome.SUCCESS: self._OK_EMOJI,
             ProcessingOutcome.FAILURE: self._FAIL_EMOJI,

@@ -1,7 +1,8 @@
 """GREEN pinning tests for backlog TASK-23 (XEP-0424 message retraction).
 
 Covers the reconciled ``delete_message`` (adapter.py) on the decision-1 /
-decision-6 OMEMO policy, ported from fastfinge@314dde3 (delete_message half)
+decision-19 OMEMO policy (decision-19 partially replaces decision-17 §1 /
+decision-6 item 2), ported from fastfinge@314dde3 (delete_message half)
 and fastfinge@c04530e (MUC guard) — port B3 of the reconciliation program
 (decision-2), re-expressed on our lineage (histories disjoint, decision-4).
 NOTE: fastfinge@d8390a7 (reference clone) contains NO XEP-0424 tests (its
@@ -22,14 +23,20 @@ Pinned contract:
   envelope mentioned ``urn:xmpp:message-retract:0`` (the pre-final draft
   namespace); that is NOT what our slixmpp emits and is flagged in the
   TASK-23 notes;
-* decision-6 / decision-1: the retraction stanza is body-less, so it is
-  sent PLAINTEXT even on OMEMO-active DMs — zero ``encrypt_message`` calls,
-  no OMEMO payload on the wire (nothing to encrypt; slixmpp-omemo cannot
-  encrypt body-less stanzas). decision-6's enumeration names XEP-0444/0333
-  explicitly; its stated rationale (item 2: body-less signaling stanzas are
-  outside decision-1's fail-closed perimeter, which covers BODIES only)
-  covers the retraction — flagged in the TASK-23 notes for owner
-  confirmation;
+* decision-19 (accepted — OpenCode PR #15 comment 1690; partially replaces
+  decision-17 §1 / decision-6 item 2): the retraction stanza is body-less
+  and slixmpp-omemo cannot encrypt body-less stanzas, so a retraction whose
+  TARGET is OMEMO-scoped is REFUSED fail-closed — zero
+  ``encrypt_message`` calls, NOTHING on the wire, an explicit warning, and
+  the id stays in ``_retractable_ids`` (no local modification, retry
+  allowed). The scope is checked at two levels: the OMEMO-active chat
+  (``_omemo_chats``) AND the per-message record (``_outbound_protected_ids`` —
+  reviewer r11 F1: outbound DMs encrypt OPPORTUNISTICALLY, independently of
+  ``_omemo_chats``, so a bot-first OMEMO-encrypted DM must be refused too).
+  No cleartext action is mixed into an OMEMO exchange; retractions
+  in genuinely plaintext DMs (decision-1 / decision-7) are unaffected and go
+  out plaintext, built directly and never routed through the OMEMO
+  encryption path;
 * MUC guard (fastfinge@c04530e kept): a room retraction returns False and
   emits NOTHING, even for an id we sent — XEP-0424 §5.1 requires the
   room-assigned XEP-0359 ``<stanza-id>``, and we track only
@@ -61,7 +68,7 @@ Pinned contract:
   (the gateway may hold it via ``SendResult.message_id`` chaining).
 * review round 2 (PR #12 comment 1649): a retraction emits the ORIGINAL
   message id (XEP-0424 §5) — a correction fresh id resolves to its chain
-  root, even after a more recent send (per-id ``_correction_root_of``
+  root, even after a more recent send (chat-scoped ``_outbound_chain_root_of``
   mapping, which survives the singleton chain state a fresh send pops); on
   success ALL ids of the retracted message (original + correction fresh
   ids) are invalidated and only that message's chain is closed, on failure
@@ -72,9 +79,9 @@ Pinned contract:
   the bounded window — at exactly CAP sends every id is still retractable
   and the CAP+1th send evicts the OLDEST id and only it; an evicted id is
   refused (False, nothing on the wire) and the refusal does not re-record
-  it; evicting a CORRECTION fresh id prunes its ``_correction_root_of``
-  mapping at the same point (no dangling mapping — resolving the evicted id
-  falls back to the id itself and the retraction is refused); retracting
+  it; evicting a CORRECTION fresh id keeps it out of ``_retractable_ids``
+  (the chat-scoped chain record still resolves its root and the retraction
+  is refused); retracting
   the NEWEST id with the window exactly full succeeds and shrinks the
   window to CAP-1; and after 2*CAP sends the window length stays exactly
   CAP (it holds precisely the last CAP ids, in send order).
@@ -86,6 +93,7 @@ interpreter (e.g. system python3) this module skips cleanly. Async tests use
 """
 
 import asyncio
+import logging
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -121,7 +129,6 @@ OTHER_BARE = "bob@example.com"
 # The pre-final draft used ...:0 — see the module docstring.
 RETRACT_NS = "urn:xmpp:message-retract:1"
 CORRECT_REPLACE = ".//{urn:xmpp:message-correct:0}replace"
-OMEMO2_ENCRYPTED = ".//{urn:xmpp:omemo:2}encrypted"
 
 # Generic outer body the real slixmpp-omemo encrypt_message sets on the
 # encrypted stanza (mirrors tests/test_edit_corrections.py).
@@ -326,8 +333,9 @@ class _FakeMucClient(_FakeClient):
 class _FakeOmemo:
     """Stand-in for the slixmpp-omemo plugin (xep_0384).
 
-    Counts ``encrypt_message`` calls (the decision-6 pin: a retraction must
-    add ZERO) and mirrors the real ``encrypt_message`` for the "encrypted"
+    Counts ``encrypt_message`` calls (the decision-19 pin: a retraction on
+    an OMEMO target is refused before any encryption attempt, so it adds
+    ZERO) and mirrors the real ``encrypt_message`` for the "encrypted"
     case — an independent COPY of the stanza with its payload cleared, a
     generic fallback body, and an OMEMO-2 ``<encrypted/>`` element.
     """
@@ -458,18 +466,24 @@ def test_dm_retraction_sends_retract_stanza(adapter_factory):
     assert retracts[0].get("id") == target_id
     direct = stanza.xml.findall(f"{{{RETRACT_NS}}}retract")
     assert direct == retracts, "the <retract/> must be a direct child of <message>"
-    # Body-less signaling stanza (decision-6): no <body/>, no fallback text.
+    # Body-less signaling stanza: no <body/>, no fallback text (plaintext
+    # DM here — decision-19 refuses OMEMO-active targets).
     assert stanza.xml.find("body") is None
     assert not stanza.fields.get("body")
     # XEP-0334 <store/> hint, best-effort (mirrors slixmpp send_retraction).
     assert "store" in stanza.enabled
 
 
-def test_retraction_in_omemo_dm_is_plaintext_zero_encrypt_calls(adapter_factory):
-    """decision-6 / decision-1 pin: the retraction stanza is body-less, so on
-    an OMEMO-active DM it goes out PLAINTEXT with ZERO encrypt_message calls
-    and no OMEMO payload on the wire — nothing to encrypt, and decision-1's
-    fail-closed gate covers message BODIES only."""
+def test_retraction_in_omemo_dm_refused_fail_closed(adapter_factory, caplog):
+    """decision-19 (accepted — OpenCode PR #15 comment 1690; partially
+    replaces decision-17 §1 / decision-6 item 2): a retraction targeting an
+    OMEMO-active DM is REFUSED fail-closed — returns False, emits NO stanza,
+    makes NO encrypt_message call, and leaves the id in ``_retractable_ids``
+    (no local modification, so a retry can succeed if the chat ever leaves
+    OMEMO). slixmpp-omemo cannot encrypt body-less stanzas, so the action
+    cannot be OMEMO-protected and must never go out plaintext; the refusal
+    logs an explicit warning distinct from the decision-7 room-plaintext
+    warning."""
     omemo = _FakeOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -482,22 +496,89 @@ def test_retraction_in_omemo_dm_is_plaintext_zero_encrypt_calls(adapter_factory)
     target_id = inst._last_sent_id[DM_BARE]
     assert len(omemo.encrypt_calls) == 1, "the send itself must have encrypted"
     omemo.encrypt_calls.clear()
+    sent_before = len(inst.client.sent)
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        ok = _run(inst.delete_message(DM_BARE, target_id))
+
+    assert ok is False, "the retraction on an OMEMO-active DM must be refused"
+    assert omemo.encrypt_calls == [], "no OMEMO attempt on a refused retraction"
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "the id stays retractable — no local modification on refusal"
+    )
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
+    )
+
+
+def test_retraction_of_opportunistically_encrypted_dm_refused_fail_closed(adapter_factory, caplog):
+    """decision-19 TARGET-scoped fail-closed (reviewer r11 F1, BLOCKING): the
+    chat-level gate (``_omemo_chats``) is mutated only by INBOUND stanzas,
+    while outbound DMs encrypt OPPORTUNISTICALLY whenever the plugin is
+    enabled — so a bot-first OMEMO-encrypted DM (chat NEVER in
+    ``_omemo_chats``) was recorded as retractable and could still be
+    retracted via a PLAINTEXT body-less stanza. The per-message
+    ``_outbound_protected_ids`` record now refuses it: returns False, emits NO
+    stanza, makes NO new ``encrypt_message`` call, and leaves the id in
+    ``_retractable_ids`` (no local modification, retry allowed)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    # The chat is NOT OMEMO-active: no inbound encrypted stanza ever marked
+    # it — only the opportunistic outbound encryption protects the message.
+    assert DM_BARE not in inst._omemo_chats
+
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert len(omemo.encrypt_calls) == 1, "the opportunistic DM send must have encrypted"
+    assert target_id in inst._outbound_protected_ids.get(DM_BARE, ()), (
+        "the encrypted send must record its id as OMEMO-protected"
+    )
+    encrypt_calls_before = len(omemo.encrypt_calls)
+    sent_before = len(inst.client.sent)
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        ok = _run(inst.delete_message(DM_BARE, target_id))
+
+    assert ok is False, "the retraction of an OMEMO-encrypted target must be refused"
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
+        "no OMEMO attempt on a refused retraction"
+    )
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "the id stays retractable — no local modification on refusal"
+    )
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
+    )
+
+
+def test_plaintext_dm_retraction_still_allowed_with_omemo_enabled(adapter_factory):
+    """Positive counterpart of the target-scoped gate (reviewer r11 F1): with
+    OMEMO enabled but no OMEMO plugin installed, the DM send goes out
+    PLAINTEXT (nothing was encrypted, so no per-message protection is
+    recorded) and its retraction still succeeds — the new gate must not
+    over-refuse genuinely plaintext targets (decision-1 / decision-7)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._outbound_protected_ids, (
+        "a plaintext send records no OMEMO protection"
+    )
 
     ok = _run(inst.delete_message(DM_BARE, target_id))
 
     assert ok is True
-    assert omemo.encrypt_calls == [], (
-        "decision-6: a body-less retraction must not be routed through OMEMO"
-    )
-    stanza = inst.client.sent[-1]
-    assert stanza.xml.find(OMEMO2_ENCRYPTED) is None, (
-        "the retraction must not carry an OMEMO payload"
-    )
-    retracts = _retract_elements(stanza)
-    assert len(retracts) == 1 and retracts[0].get("id") == target_id
-    assert stanza.xml.find("body") is None
-    # OMEMO routing: addressed to the bare JID, like the encrypted send.
-    assert stanza.mto == JID(DM_BARE)
+    assert len(inst.client.sent) == 2, "the plaintext retraction must be emitted"
 
 
 def test_muc_retraction_returns_false_guard(adapter_factory):
@@ -520,7 +601,7 @@ def test_muc_retraction_returns_false_guard(adapter_factory):
     assert inst.client.sent == [], "the MUC guard must emit nothing"
 
 
-def test_unknown_or_foreign_id_refused_nothing_on_wire(adapter_factory):
+def test_unknown_or_foreign_id_refused_nothing_on_wire(adapter_factory, caplog):
     """Refusal semantics: an id we never sent, an id sent in a DIFFERENT
     chat, and an id in an unknown chat are all refused with nothing on the
     wire — we only retract messages this adapter sent in that chat."""
@@ -534,10 +615,25 @@ def test_unknown_or_foreign_id_refused_nothing_on_wire(adapter_factory):
     known_id = inst._last_sent_id[DM_BARE]
     sent_before = len(inst.client.sent)
 
-    assert _run(inst.delete_message(DM_BARE, "never-sent-id")) is False
-    assert _run(inst.delete_message(OTHER_BARE, known_id)) is False
-    assert _run(inst.delete_message("nobody@example.com", known_id)) is False
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst.delete_message(DM_BARE, "never-sent-id")) is False
+        assert _run(inst.delete_message(OTHER_BARE, known_id)) is False
+        assert _run(inst.delete_message("nobody@example.com", known_id)) is False
     assert len(inst.client.sent) == sent_before, "refusals must emit nothing"
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "decision-19" in r.getMessage()
+    ]
+    assert len(warnings) == 3, "each untracked retraction must emit a fixed warning"
+    assert all(
+        DM_BARE not in msg
+        and OTHER_BARE not in msg
+        and "nobody@example.com" not in msg
+        and "never-sent-id" not in msg
+        and known_id not in msg
+        for msg in warnings
+    )
 
 
 def test_double_emission_guard(adapter_factory):
@@ -677,13 +773,25 @@ def test_send_failure_before_enqueue_leaves_id_non_retractable(adapter_factory):
     _mark_session_ready(inst)
     inst.client.fail_send = True
 
+    created = []
+    original_make_message = inst.client.make_message
+
+    def _capturing_make_message(mto=None, mtype=None):
+        stanza = original_make_message(mto=mto, mtype=mtype)
+        created.append(stanza)
+        return stanza
+
+    inst.client.make_message = _capturing_make_message
+
     result = _run(inst.send(DM_BARE, "hello"))
     assert result.success is False, "the simulated send() failure must surface"
 
-    # The attempted stanza took fake-id-1 (the first new_id() call) but was
+    # The constructed stanza carries the generator's attempted id but was
     # never enqueued, so it must not be retractable.
-    assert inst.client._counter == 1
-    failed_id = "fake-id-1"
+    assert len(created) == 1
+    failed_id = created[0].fields.get("id")
+    assert failed_id
+    assert inst._is_instance_outbound_target_id(failed_id)
     assert failed_id not in inst._retractable_ids.get(DM_BARE, ())
     assert _run(inst.delete_message(DM_BARE, failed_id)) is False
     assert inst.client.sent == [], "the refused retraction must emit nothing"
@@ -751,7 +859,7 @@ def test_retract_correction_fresh_id_after_newer_send_emits_original(adapter_fac
     """PR #12 comment 1649 (B1): resolving a correction fresh id to its
     ORIGINAL id must survive a more recent send — the fresh send pops the
     singleton ``_correction_root``/``_correction_fresh_id`` chain state, so
-    the resolution relies on the per-id ``_correction_root_of`` mapping."""
+    the resolution relies on the chat-scoped ``_outbound_chain_root_of`` mapping."""
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
@@ -1000,14 +1108,12 @@ def test_retract_evicted_id_refused_nothing_on_wire(adapter_factory):
     assert evicted_id not in window, "a refusal must not re-record the id"
 
 
-def test_eviction_of_correction_fresh_id_prunes_correction_root_of(adapter_factory):
+def test_eviction_of_correction_fresh_id_refuses_retraction(adapter_factory):
     """PR #12 comment 1652 follow-up (c): when a CORRECTION fresh id is
-    evicted from the window, ``_record_retractable_id`` prunes its
-    ``_correction_root_of`` mapping at the same point — no dangling mapping
-    is left behind. Pinned intended behavior for the evicted id: resolving
-    it falls back SAFELY to the id itself (the singleton chain state was
-    popped by the newer sends) and ``delete_message`` refuses it (False,
-    nothing on the wire) because it is no longer in the window.
+    evicted from ``_retractable_ids``, the chat-scoped
+    ``_outbound_chain_root_of`` mapping still resolves it to its root and
+    ``delete_message`` refuses it (False, nothing on the wire) because it is
+    no longer in the retractable window.
     """
     inst = adapter_factory()
     inst.client = _FakeClient()
@@ -1022,7 +1128,7 @@ def test_eviction_of_correction_fresh_id_prunes_correction_root_of(adapter_facto
     assert result.success is True, f"correction failed: {result.error}"
     fresh_id = result.message_id
     assert fresh_id and fresh_id != original_id
-    assert inst._correction_root_of.get(fresh_id) == original_id
+    assert inst._outbound_chain_root_of[DM_BARE][fresh_id] == original_id
 
     # Fill the window past the cap so BOTH the original id and the
     # correction fresh id are evicted (the fresh id goes last, as the oldest
@@ -1034,10 +1140,8 @@ def test_eviction_of_correction_fresh_id_prunes_correction_root_of(adapter_facto
     window = inst._retractable_ids[DM_BARE]
     assert len(window) == cap
     assert fresh_id not in window and original_id not in window
-    # No dangling mapping: the eviction pruned the fresh id's root entry.
-    assert fresh_id not in inst._correction_root_of
-    # Safe fallback: resolution returns the id itself (no root to emit)...
-    assert inst._resolve_retraction_target(DM_BARE, fresh_id) == fresh_id
+    # Chat-scoped provenance still resolves the chain root after eviction...
+    assert inst._resolve_outbound_target(DM_BARE, fresh_id).root_id == original_id
     # ...and the retraction itself is refused, nothing on the wire.
     sent_before = len(inst.client.sent)
     assert _run(inst.delete_message(DM_BARE, fresh_id)) is False
@@ -1101,3 +1205,80 @@ def test_double_eviction_stress_window_stays_capped(adapter_factory):
         "the window must hold exactly the last CAP ids, in send order"
     )
     assert all(tracked_id not in window for tracked_id in ids[:cap])
+
+
+def test_retraction_refused_when_chain_correction_was_encrypted(
+    adapter_factory, caplog
+):
+    """W2 / PR #15: a plaintext root R linked to a protected correction alias F
+    protects the WHOLE chain — delete_message(R) and delete_message(F) are BOTH
+    refused (False), NOTHING is emitted on the wire, and both ids stay
+    retractable (no local modification). Even after active edit pointers
+    expire, the chat-scoped bounded outbound protection and chain records keep
+    refusing both ids non-destructively."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    root_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._outbound_protected_ids, "the plaintext send records no protection"
+
+    # Simulate a protected correction alias recorded in the chain (edit_message
+    # itself refuses to encrypt corrections with oldmemo).
+    fresh_id = "corr-protected-1"
+    inst._record_retractable_id(DM_BARE, fresh_id)
+    inst._record_omemo_sent_id(DM_BARE, fresh_id)
+    inst._record_outbound_chain_link(DM_BARE, fresh_id, root_id)
+    assert DM_BARE not in inst._omemo_chats, "the chat-level gate does not apply"
+
+    sent_before = len(inst.client.sent)
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst.delete_message(DM_BARE, root_id)) is False, (
+            "retracting the plaintext root of a chain with an encrypted"
+            " correction must be refused"
+        )
+        assert _run(inst.delete_message(DM_BARE, fresh_id)) is False, (
+            "retracting the encrypted correction fresh id must be refused"
+        )
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    window = inst._retractable_ids[DM_BARE]
+    assert root_id in window and fresh_id in window, (
+        "both ids stay retractable — no local modification on refusal"
+    )
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
+    )
+
+    # Even after active edit pointers expire, chat-scoped outbound
+    # chain/protection records still refuse both root and alias.
+    inst._correction_root.clear()
+    inst._correction_fresh_id.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst.delete_message(DM_BARE, root_id)) is False
+        assert _run(inst.delete_message(DM_BARE, fresh_id)) is False
+    assert len(inst.client.sent) == sent_before
+    assert root_id in window and fresh_id in window
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+
+
+def test_retraction_refused_for_unknown_outbound_provenance(adapter_factory, caplog):
+    """An id present in _retractable_ids with NO recorded outbound plaintext
+    provenance (unknown) must be refused non-destructively (no stanza, id kept
+    in _retractable_ids, decision-19 warning)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    unknown_id = "unknown-retract-id"
+    inst._record_retractable_id(DM_BARE, unknown_id)
+    sent_before = len(inst.client.sent)
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        assert _run(inst.delete_message(DM_BARE, unknown_id)) is False
+    assert len(inst.client.sent) == sent_before
+    assert unknown_id in inst._retractable_ids[DM_BARE]
+    assert any("decision-19" in r.getMessage() for r in caplog.records)

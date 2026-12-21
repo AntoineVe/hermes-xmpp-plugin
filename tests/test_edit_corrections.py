@@ -67,6 +67,7 @@ import asyncio
 import logging
 import math
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 
 import pytest
 
@@ -495,6 +496,9 @@ def adapter_factory(monkeypatch):
         merged.update(secrets or {})
         monkeypatch.setattr(adapter, "_get_scoped_secret", _secret_lut(merged))
         inst = adapter.XMPPAdapter(FakeConfig())
+        # Mark session ready by default for correction emission tests.
+        inst._running = True
+        inst._session_started_event.set()
         monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
         # Authorization is not what these tests pin: allow every sender so a
         # future auth gate cannot mask the routing.
@@ -566,125 +570,34 @@ def _assert_encrypted_correction(stanza, expected_target_id, clear_text, *, labe
     )
 
 
-def test_correction_in_omemo_dm_is_encrypted(adapter_factory):
-    """A XEP-0308 correction in an OMEMO-active DM goes out through the OMEMO
-    path (decision-1: same outgoing path as normal messages): the emitted
-    stanza carries an OMEMO ``<encrypted/>`` payload, the ``<replace/>``
-    element re-attached after encryption (encrypt_message clears it) targeting
-    the original id, and the XEP-0380 EME hint. The correction returns its
-    FRESH stanza id in ``SendResult.message_id``; successive corrections keep
-    targeting the ORIGINAL id (XEP-0308 §4, PR #9 review comment 1622), and
-    the outer plaintext body never contains the correction text."""
+def test_correction_in_omemo_dm_is_encrypted(adapter_factory, caplog):
+    """PR #15 / decision-19: installed oldmemo can protect only the body, not
+    the semantic ``<replace/>`` action/target. A correction in an OMEMO-active
+    DM is therefore REFUSED fail-closed with NO stanza, NO encryption attempt,
+    NO local state mutation, and a fixed non-content decision-19 WARNING."""
     omemo = _FakeOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
-    # Simulate an OMEMO-active DM chat (populated in production by the inbound
-    # accounting when a DM stanza decrypts).
     inst._omemo_chats.add(DM_BARE)
 
-    # A prior send() establishes the last-sent id for XEP-0308.
     result = _run(inst.send(DM_BARE, "still working"))
     assert result.success is True, f"initial send failed: {result.error}"
     last_id = inst._last_sent_id[DM_BARE]
     encrypt_calls_after_send = len(omemo.encrypt_calls)
-    assert len(inst.client.sent) == 1, (
-        "the initial send must emit exactly one stanza"
-    )
+    sent_before = len(inst.client.sent)
+    assert sent_before == 1
 
-    result = _run(inst.edit_message(DM_BARE, last_id, "done"))
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(DM_BARE, last_id, "done"))
 
-    assert result.success is True, f"edit_message failed: {result.error}"
-    # The correction went through the OMEMO encrypt path.
-    assert len(omemo.encrypt_calls) == encrypt_calls_after_send + 1, (
-        "the DM correction must be encrypted via omemo.encrypt_message"
-    )
-    assert omemo.encrypt_calls[-1]["identifier"] == DM_BARE
-    stanza = inst.client.sent[-1]
-    assert stanza.mtype == "chat"
-    _assert_encrypted_correction(stanza, last_id, "done", label="DM correction")
-    assert stanza.xml.find(EME_ENCRYPTION) is not None, (
-        "the encrypted correction must carry the XEP-0380 EME hint (same as "
-        "_send_text)"
-    )
-    # The correction returns its FRESH stanza id in SendResult.message_id and
-    # becomes the new last-sent stanza; every <replace/> keeps targeting the
-    # ORIGINAL id (XEP-0308 §4).
-    new_id = stanza.fields["id"]
-    assert result.message_id == new_id, (
-        f"edit_message must return the correction's own stanza id {new_id}, "
-        f"got {result.message_id!r}"
-    )
-    assert result.message_id != last_id
-    assert inst._last_sent_id[DM_BARE] == new_id
-    # Copy independence: encrypt_message returns a distinct stanza copy with
-    # its payload cleared, leaving the pre-encryption input message untouched.
-    pre_encrypt_msg = omemo.encrypt_calls[-1]["msg"]
-    assert stanza is not pre_encrypt_msg, (
-        "encrypt_message must return an independent stanza copy"
-    )
-    assert stanza.xml is not pre_encrypt_msg.xml, (
-        "the encrypted stanza must not share .xml with the pre-encryption input"
-    )
-    assert stanza.fields is not pre_encrypt_msg.fields, (
-        "the encrypted stanza must not share .fields with the pre-encryption input"
-    )
-    assert pre_encrypt_msg.sent is False, (
-        "the pre-encryption input stanza must not be marked sent"
-    )
-    assert pre_encrypt_msg.xml.get("id") == new_id, (
-        "the fresh root id must be retained on both the input and encrypted copy"
-    )
-    assert pre_encrypt_msg.xml.find(OMEMO2_ENCRYPTED) is None, (
-        "the pre-encryption input stanza must not gain <encrypted/>"
-    )
-    pre_replaces = pre_encrypt_msg.xml.findall(CORRECT_REPLACE)
-    assert len(pre_replaces) == 1 and pre_replaces[0].get("id") == last_id, (
-        "the pre-encryption input stanza must retain its original <replace/> XML"
-    )
-    pre_body = pre_encrypt_msg.xml.find("body")
-    assert pre_body is not None and pre_body.text == "done", (
-        "the pre-encryption input stanza must retain its original body XML, "
-        f"got {pre_body.text if pre_body is not None else None!r}"
-    )
-    # Double-emission guard: the correction must emit EXACTLY ONE stanza —
-    # a msg.send() after encrypted.send() would append a second one here.
-    assert len(inst.client.sent) == 2, (
-        "the encrypted DM correction must emit exactly one stanza, got "
-        f"{len(inst.client.sent)}"
-    )
-
-    # Successive corrections keep targeting the ORIGINAL id (XEP-0308 §4; PR #9
-    # review comment 1622, blocking 1). The hermes-agent gateway keeps the
-    # original id across edits, so a chained edit passes last_id again.
-    chained = _run(inst.edit_message(DM_BARE, last_id, "final answer"))
-    assert chained.success is True, f"chained edit failed: {chained.error}"
-    chained_stanza = inst.client.sent[-1]
-    _assert_encrypted_correction(
-        chained_stanza, last_id, "final answer", label="chained DM correction"
-    )
-    assert chained_stanza.fields["id"] != new_id, (
-        "each correction stanza must carry a FRESH id"
-    )
-    assert chained.message_id == chained_stanza.fields["id"]
-    assert len(inst.client.sent) == 3, (
-        "the chained correction must emit exactly one additional stanza, got "
-        f"{len(inst.client.sent)}"
-    )
-
-    # A caller chaining on the previous correction's FRESH id
-    # (SendResult.message_id) resolves to the same original target.
-    chained2 = _run(inst.edit_message(DM_BARE, chained.message_id, "final answer v2"))
-    assert chained2.success is True, f"second chained edit failed: {chained2.error}"
-    _assert_encrypted_correction(
-        inst.client.sent[-1],
-        last_id,
-        "final answer v2",
-        label="second chained DM correction",
-    )
-    assert len(inst.client.sent) == 4, (
-        "the second chained correction must emit exactly one additional stanza, "
-        f"got {len(inst.client.sent)}"
-    )
+    assert result.success is False
+    assert result.error
+    assert len(omemo.encrypt_calls) == encrypt_calls_after_send
+    assert len(inst.client.sent) == sent_before
+    assert inst._last_sent_id[DM_BARE] == last_id
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
 
 
 def test_correction_in_omemo_dm_fails_closed_on_encryption_error(adapter_factory):
@@ -754,8 +667,8 @@ def test_correction_in_omemo_dm_fails_closed_without_encrypted_stanza(adapter_fa
         f"stanza, got success=True (error={result.error!r})"
     )
     assert result.error, "fail-closed DM correction must set SendResult.error"
-    assert len(omemo.encrypt_calls) == 1, (
-        "the DM correction must attempt OMEMO encryption"
+    assert len(omemo.encrypt_calls) == 0, (
+        "PR #15 / decision-19: must refuse before any encryption attempt"
     )
     assert inst.client.sent == [], (
         "fail-closed violation: a correction stanza was emitted in clear "
@@ -763,47 +676,25 @@ def test_correction_in_omemo_dm_fails_closed_without_encrypted_stanza(adapter_fa
     )
 
 
-def test_correction_in_omemo_dm_uses_plugin_interface_without_xml(adapter_factory):
-    """The stanza returned by ``encrypt_message`` is not guaranteed to expose
-    an ``xml`` element: when ``hasattr(encrypted, "xml")`` is False,
-    ``edit_message`` must re-attach ``<replace/>`` and the EME hint through
-    the ``replace`` / ``eme`` plugin interfaces
-    (``encrypted["replace"]["id"]`` / ``encrypted["eme"]``) and still emit
-    exactly one stanza returning its fresh id."""
+def test_correction_in_omemo_dm_uses_plugin_interface_without_xml(adapter_factory, caplog):
+    """PR #15 / decision-19: even with a non-XML OMEMO fake, corrections in an
+    OMEMO-active DM are refused fail-closed before any encryption attempt (no
+    metadata re-attachment fallback)."""
     omemo = _FakeOmemo(encrypt_result="noxml")
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
     inst._omemo_chats.add(DM_BARE)
-    # Pin the last-sent id directly: the "noxml" fake cannot serve a prior
-    # send() through _send_text — only the correction path is under test.
     inst._last_sent_id[DM_BARE] = "prior-id"
 
-    result = _run(inst.edit_message(DM_BARE, "prior-id", "corrected"))
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(DM_BARE, "prior-id", "corrected"))
 
-    assert result.success is True, f"edit_message failed: {result.error}"
-    assert len(omemo.encrypt_calls) == 1, (
-        "the DM correction must be encrypted via omemo.encrypt_message"
-    )
-    # Double-emission guard: exactly one stanza emitted for the correction.
-    assert len(inst.client.sent) == 1, (
-        f"the correction must emit exactly one stanza, got {len(inst.client.sent)}"
-    )
-    stanza = inst.client.sent[-1]
-    assert not hasattr(stanza, "xml"), "the fake stanza must NOT expose .xml"
-    assert stanza.fields["replace"]["id"] == "prior-id", (
-        "the plugin-interface path must set the <replace/> target via "
-        f"encrypted[\"replace\"][\"id\"], got {stanza.fields.get('replace')!r}"
-    )
-    assert stanza.fields["eme"]["namespace"] == "eu.siacs.conversations.axolotl", (
-        f"the EME hint namespace must be set via encrypted[\"eme\"], got "
-        f"{stanza.fields.get('eme')!r}"
-    )
-    assert stanza.fields["eme"]["name"] == "OMEMO"
-    # The correction still returns its FRESH stanza id and becomes the new
-    # last-sent id.
-    assert result.message_id == stanza.fields["id"]
-    assert result.message_id != "prior-id"
-    assert inst._last_sent_id[DM_BARE] == result.message_id
+    assert result.success is False
+    assert result.error
+    assert len(omemo.encrypt_calls) == 0
+    assert inst.client.sent == []
+    assert inst._last_sent_id[DM_BARE] == "prior-id"
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
 
 
 def test_correction_in_plaintext_room_stays_plaintext(adapter_factory, caplog):
@@ -850,10 +741,10 @@ def test_correction_in_plaintext_room_stays_plaintext(adapter_factory, caplog):
     )
 
 
-def test_correction_in_optin_room_is_encrypted(adapter_factory):
-    """decision-1 opt-in: with XMPP_ROOM_OMEMO=true and working OMEMO, the room
-    correction is encrypted — the stanza carries an OMEMO <encrypted> payload
-    with the <replace/> element re-attached after encryption."""
+def test_correction_in_optin_room_is_encrypted(adapter_factory, caplog):
+    """PR #15 / decision-19: in an opted-in OMEMO room (XMPP_ROOM_OMEMO=true),
+    corrections are refused fail-closed because oldmemo cannot protect
+    ``<replace/>`` action/target metadata."""
     omemo = _FakeOmemo()
     inst = _make_joined(
         adapter_factory,
@@ -865,22 +756,18 @@ def test_correction_in_optin_room_is_encrypted(adapter_factory):
     result = _run(inst.send(ROOM, "still working"))
     assert result.success is True, f"initial opt-in room send failed: {result.error}"
     last_id = inst._last_sent_id[ROOM]
-    assert len(client.sent) == 1, (
-        "the initial opt-in room send must emit exactly one stanza"
-    )
+    encrypt_calls_after_send = len(omemo.encrypt_calls)
+    assert len(client.sent) == 1
 
-    result = _run(inst.edit_message(ROOM, last_id, "done"))
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(ROOM, last_id, "done"))
 
-    assert result.success is True, f"edit_message failed: {result.error}"
-    stanza = client.sent[-1]
-    assert stanza.mtype == "groupchat"
-    _assert_encrypted_correction(stanza, last_id, "done", label="opt-in room correction")
-    # Double-emission guard: the correction must emit EXACTLY ONE stanza —
-    # a msg.send() after encrypted.send() would append a second one here.
-    assert len(client.sent) == 2, (
-        "the encrypted opt-in room correction must emit exactly one stanza, "
-        f"got {len(client.sent)}"
-    )
+    assert result.success is False
+    assert result.error
+    assert len(omemo.encrypt_calls) == encrypt_calls_after_send
+    assert len(client.sent) == 1
+    assert inst._last_sent_id[ROOM] == last_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
 
 
 def test_correction_in_optin_room_fails_closed(adapter_factory):
@@ -906,8 +793,8 @@ def test_correction_in_optin_room_fails_closed(adapter_factory):
         f"fail closed, got success=True (error={result.error!r})"
     )
     assert result.error, "fail-closed room correction must set SendResult.error"
-    assert len(omemo.encrypt_calls) == 1, (
-        "the opted-in room correction must attempt OMEMO encryption"
+    assert len(omemo.encrypt_calls) == 0, (
+        "PR #15 / decision-19: must refuse before any encryption attempt"
     )
     assert client.sent == [], (
         "fail-closed violation: stanzas were emitted in clear after the OMEMO "
@@ -915,7 +802,7 @@ def test_correction_in_optin_room_fails_closed(adapter_factory):
     )
 
 
-def test_correction_refuses_non_last_id_before_encryption(adapter_factory):
+def test_correction_refuses_non_last_id_before_encryption(adapter_factory, caplog):
     """XEP-0308 only corrects the immediately previous message: a target that
     is not the chat's last-sent id is refused BEFORE any OMEMO encryption or
     stanza emission (the gateway falls back to a fresh send)."""
@@ -925,7 +812,8 @@ def test_correction_refuses_non_last_id_before_encryption(adapter_factory):
     inst._omemo_chats.add(DM_BARE)
     inst._last_sent_id[DM_BARE] = "last-sent-id"
 
-    result = _run(inst.edit_message(DM_BARE, "some-older-id", "corrected text"))
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(DM_BARE, "some-older-id", "corrected text"))
 
     assert result.success is False
     assert result.error == "not the last message"
@@ -933,20 +821,28 @@ def test_correction_refuses_non_last_id_before_encryption(adapter_factory):
         "a refused correction must not attempt OMEMO encryption"
     )
     assert inst.client.sent == [], "a refused correction must not emit a stanza"
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "decision-19" in r.getMessage()
+    ]
+    assert warnings, "refused correction must emit a fixed decision-19 warning"
+    assert all(
+        DM_BARE not in msg
+        and "some-older-id" not in msg
+        and "last-sent-id" not in msg
+        and "corrected text" not in msg
+        for msg in warnings
+    )
 
 
 def test_successive_corrections_target_original_id(adapter_factory):
-    """XEP-0308 §4 rules (PR #9 review comment 1622, blocking 1): successive
-    corrections of the same message ALL target the ORIGINAL id in
-    ``<replace/>``, while each correction stanza carries a FRESH id. The
-    hermes-agent gateway keeps the original id across edits, so three
-    ``edit_message`` calls with the same original id must all succeed, each
-    emitting exactly one stanza whose ``<replace/>`` points at the original
-    id, with ``_last_sent_id`` tracking the latest correction's fresh id."""
-    omemo = _FakeOmemo()
-    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    """XEP-0308 §4 rules on a known-clear plaintext DM: successive corrections
+    of the same message ALL target the ORIGINAL id in ``<replace/>``, while
+    each correction stanza carries a FRESH id and records its plaintext
+    provenance and chain link."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
     inst.client = _FakeClient()
-    inst._omemo_chats.add(DM_BARE)
 
     result = _run(inst.send(DM_BARE, "still working"))
     assert result.success is True, f"initial send failed: {result.error}"
@@ -957,33 +853,46 @@ def test_successive_corrections_target_original_id(adapter_factory):
         result = _run(inst.edit_message(DM_BARE, original_id, text))
         assert result.success is True, f"correction {i} failed: {result.error}"
         stanza = inst.client.sent[-1]
-        _assert_encrypted_correction(stanza, original_id, text, label=f"correction {i}")
+        replaces = stanza.xml.findall(CORRECT_REPLACE)
+        assert len(replaces) == 1 and replaces[0].get("id") == original_id
+        assert stanza.fields.get("body") == text
         fresh_id = stanza.fields["id"]
         assert fresh_id not in fresh_ids, f"correction {i} reused a stanza id"
         assert result.message_id == fresh_id
-        # _last_sent_id tracks the fresh id of the latest correction stanza.
         assert inst._last_sent_id[DM_BARE] == fresh_id
+        assert inst._outbound_chain_root_of[DM_BARE][fresh_id] == original_id
         fresh_ids.append(fresh_id)
 
-    # Exactly one stanza per correction, on top of the initial send.
-    assert len(inst.client.sent) == 4, (
-        f"expected 1 send + 3 corrections, got {len(inst.client.sent)} stanzas"
-    )
-    # The chain is still alive: a 4th correction with the original id succeeds.
+    assert len(inst.client.sent) == 4
     result = _run(inst.edit_message(DM_BARE, original_id, "edit 4"))
     assert result.success is True, f"4th correction failed: {result.error}"
-    _assert_encrypted_correction(
-        inst.client.sent[-1], original_id, "edit 4", label="4th correction"
-    )
+    replaces = inst.client.sent[-1].xml.findall(CORRECT_REPLACE)
+    assert len(replaces) == 1 and replaces[0].get("id") == original_id
+
+    # Addressing the latest correction alias (not only the original root)
+    # also succeeds for a known-clear chain and keeps <replace id=original_id>.
+    latest_alias = result.message_id
+    alias_result = _run(inst.edit_message(DM_BARE, latest_alias, "edit 5 via alias"))
+    assert alias_result.success is True, f"alias correction failed: {alias_result.error}"
+    alias_stanza = inst.client.sent[-1]
+    alias_replaces = alias_stanza.xml.findall(CORRECT_REPLACE)
+    assert len(alias_replaces) == 1 and alias_replaces[0].get("id") == original_id
+    assert alias_stanza.fields.get("body") == "edit 5 via alias"
+    assert alias_result.message_id not in fresh_ids and alias_result.message_id != latest_alias
+    assert inst._last_sent_id[DM_BARE] == alias_result.message_id
+    assert inst._outbound_chain_root_of[DM_BARE][alias_result.message_id] == original_id
+    assert len(inst.client.sent) == 6
 
 
-def test_correction_aborted_when_send_interleaves_during_encryption(adapter_factory):
-    """PR #9 review comment 1622, blocking 2: the last-message check must be
-    re-validated AFTER the OMEMO encryption await and before any emission or
-    state update. While the correction's encryption is parked on a gate, a
-    fresh send in the SAME chat completes; when the gate opens the correction
-    must be REFUSED ("not the last message"), nothing obsolete may be emitted,
-    and ``_last_sent_id`` must reflect the newest message."""
+def test_correction_aborted_when_send_interleaves_during_encryption(
+    adapter_factory, caplog
+):
+    """PR #15 / decision-19: a correction in an OMEMO-active DM never enters
+    OMEMO encryption (no ``correction_entered`` wait). It is refused fail-closed
+    before send with a fixed non-content WARNING log, zero stanzas emitted, and
+    no correction-tracking mutation; a newer send still supersedes
+    ``_last_sent_id``, and a later edit of the stale id is refused as
+    ``"not the last message"``."""
     omemo = _GatedOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -994,54 +903,52 @@ def test_correction_aborted_when_send_interleaves_during_encryption(adapter_fact
         assert result.success is True, f"initial send failed: {result.error}"
         original_id = inst._last_sent_id[DM_BARE]
         assert len(inst.client.sent) == 1
+        encrypt_calls_after_send = len(omemo.encrypt_calls)
 
-        correction = asyncio.create_task(
-            inst.edit_message(DM_BARE, original_id, "done")
+        with caplog.at_level(logging.WARNING, logger="adapter"):
+            refused = await inst.edit_message(DM_BARE, original_id, "done")
+
+        assert not omemo.correction_entered.is_set(), (
+            "decision-19: edit_message must never enter OMEMO encryption"
         )
-        # Wait until the correction's encryption is parked on the gate.
-        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
+        assert len(omemo.encrypt_calls) == encrypt_calls_after_send
+        assert len(inst.client.sent) == 1
+        assert inst._last_sent_id[DM_BARE] == original_id
+        assert DM_BARE not in inst._correction_root
+        assert DM_BARE not in inst._correction_fresh_id
 
-        # Interleave a fresh send in the SAME chat while the correction is
-        # parked: it encrypts immediately (no replace field) and completes.
         newer = await inst.send(DM_BARE, "a newer message")
         assert newer.success is True, f"interleaved send failed: {newer.error}"
         newer_id = inst._last_sent_id[DM_BARE]
         assert newer_id != original_id
         assert len(inst.client.sent) == 2
 
-        # Release the correction's encryption: the post-encryption
-        # re-validation must now refuse it — the target is no longer last.
-        omemo.gate.set()
-        result = await correction
-        return result, newer_id
+        stale = await inst.edit_message(DM_BARE, original_id, "too late")
+        return refused, stale, newer_id
 
-    result, newer_id = _run(scenario())
+    refused, stale, newer_id = _run(scenario())
 
-    assert result.success is False, (
-        f"the obsolete correction must be refused, got success=True "
-        f"(message_id={result.message_id!r})"
-    )
-    assert result.error == "not the last message"
-    # Nothing obsolete was emitted: only the initial send and the interleaved
-    # fresh send are on the wire.
-    assert len(inst.client.sent) == 2, (
-        "an obsolete correction stanza was emitted: "
-        f"{len(inst.client.sent)} stanzas on the wire"
-    )
-    # State reflects the newest message, not the aborted correction.
+    assert refused.success is False
+    assert refused.error == "OMEMO action protection unavailable for target"
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("done" not in r.getMessage() for r in caplog.records)
+    assert stale.success is False
+    assert stale.error == "not the last message"
+    assert len(inst.client.sent) == 2
     assert inst._last_sent_id[DM_BARE] == newer_id
 
 
-def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
-    """PR #9 last blocking finding (round 5): ``_send_text`` must record EACH
-    chunk's stanza id in ``_last_sent_id`` (and invalidate any open correction
-    chain) only AFTER the chunk is successfully ENQUEUED (send() returned),
-    not at stanza creation. While a fragmented send is parked mid-loop (first
-    chunk created but not yet enqueued), the pre-fragmentation message is
-    still the last ENQUEUED stanza: ``_last_sent_id`` is unchanged and a
-    correction targeting it is still ALLOWED. Once the chunks are enqueued,
-    the recorded id is the last chunk actually enqueued and the correction
-    chain is invalidated."""
+def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory, caplog):
+    """PR #9 last blocking finding (round 5) + PR #15 / decision-19:
+    ``_send_text`` must record EACH chunk's stanza id in ``_last_sent_id``
+    (and invalidate any open correction chain) only AFTER the chunk is
+    successfully ENQUEUED (send() returned), not at stanza creation. While a
+    fragmented send is parked mid-loop (first chunk created but not yet
+    enqueued), ``_last_sent_id`` is unchanged and nothing new is on the wire;
+    in an OMEMO-required DM the mid-loop edit attempt is refused fail-closed
+    (decision-19) with no stanza and no state mutation. Once the chunks are
+    enqueued, ``_last_sent_id`` is the last chunk actually enqueued, and a
+    subsequent edit of ``original_id`` is refused as ``"not the last message"``."""
     omemo = _ChunkGateOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -1067,17 +974,35 @@ def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
         mid_loop_last_id = inst._last_sent_id[DM_BARE]
         sent_mid_loop = len(inst.client.sent)
 
-        # The correction targets the pre-fragmentation message, which is still
-        # the last ENQUEUED stanza: it must be ALLOWED now (creation alone does
-        # not invalidate it).
-        correction = await inst.edit_message(DM_BARE, original_id, "done")
+        # In an OMEMO-required DM, decision-19 refuses the edit fail-closed
+        # without emitting a stanza or mutating correction/last-sent tracking.
+        with caplog.at_level(logging.WARNING, logger="adapter"):
+            correction = await inst.edit_message(DM_BARE, original_id, "done")
+        post_refusal_last_id = inst._last_sent_id[DM_BARE]
+        sent_after_refusal = len(inst.client.sent)
 
         # Release the fragmented send so it can complete.
         omemo.gate.set()
         frag_result = await fragmented
-        return correction, mid_loop_last_id, sent_mid_loop, original_id, frag_result
+        return (
+            correction,
+            mid_loop_last_id,
+            sent_mid_loop,
+            post_refusal_last_id,
+            sent_after_refusal,
+            original_id,
+            frag_result,
+        )
 
-    correction, mid_loop_last_id, sent_mid_loop, original_id, frag_result = _run(scenario())
+    (
+        correction,
+        mid_loop_last_id,
+        sent_mid_loop,
+        post_refusal_last_id,
+        sent_after_refusal,
+        original_id,
+        frag_result,
+    ) = _run(scenario())
 
     # Enqueue-time recording: while chunk 1 was only created (parked in
     # encryption), the recorded id still pointed at the previous message.
@@ -1088,23 +1013,24 @@ def test_fragmented_send_records_id_at_enqueue_not_creation(adapter_factory):
     assert sent_mid_loop == 1, (
         f"chunk 1 must not be on the wire yet while parked, got {sent_mid_loop} stanzas"
     )
-    # The correction of the still-last-enqueued message is allowed and emitted.
-    assert correction.success is True, (
-        "the correction must be allowed while no newer stanza is enqueued, "
-        f"got refused: {correction.error!r}"
-    )
-    # The fragmented send then completes normally: initial send + correction +
-    # one stanza per wire chunk (chunk count derived from
-    # adapter._WIRE_CHUNK_SIZE, reviewer r7 F5).
+    # decision-19 fail-closed refusal while the DM is OMEMO-required.
+    assert correction.success is False
+    assert correction.error == "OMEMO action protection unavailable for target"
+    assert post_refusal_last_id == original_id
+    assert sent_after_refusal == 1
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("done" not in r.getMessage() for r in caplog.records)
+    # The fragmented send then completes normally: initial send + one stanza
+    # per wire chunk (chunk count derived from adapter._WIRE_CHUNK_SIZE).
     assert frag_result.success is True, f"fragmented send failed: {frag_result.error}"
     expected_chunks = math.ceil(frag_len / adapter._WIRE_CHUNK_SIZE)
-    assert len(inst.client.sent) == 2 + expected_chunks, (
-        f"expected 1 initial + 1 correction + {expected_chunks} chunk stanzas, "
+    assert len(inst.client.sent) == 1 + expected_chunks, (
+        f"expected 1 initial + {expected_chunks} chunk stanzas, "
         f"got {len(inst.client.sent)}"
     )
-    # The recorded id is the LAST chunk actually enqueued, and the correction
-    # chain opened by the mid-loop correction was invalidated at enqueue time.
+    # The recorded id is the LAST chunk actually enqueued.
     assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+    assert inst._last_sent_id[DM_BARE] != original_id
     assert DM_BARE not in inst._correction_root
     assert DM_BARE not in inst._correction_fresh_id
 
@@ -1142,17 +1068,11 @@ def test_fragmented_send_failure_preserves_last_enqueued_id(adapter_factory):
         f"_last_sent_id, got {inst._last_sent_id[DM_BARE]!r}"
     )
 
-    # The previous message is still the last ENQUEUED stanza: a correction
-    # targeting it is still allowed.
-    omemo.encrypt_result = "encrypted"
-    correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
-    assert correction.success is True, (
-        "the correction of the preserved last-enqueued id must be allowed, "
-        f"got {correction.error!r}"
-    )
-    assert len(inst.client.sent) == 1, (
-        "the allowed correction must emit exactly one stanza"
-    )
+    # The correction of a protected/OMEMO-active target is refused fail-closed,
+    # while a newer send landing afterwards still supersedes _last_sent_id.
+    correction_res = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
+    assert correction_res.success is False
+    assert inst.client.sent == []
 
     # (2) Mid-loop failure AFTER chunk 1 was enqueued: the recorded id is the
     # last chunk actually enqueued.
@@ -1183,69 +1103,60 @@ def test_fragmented_send_failure_preserves_last_enqueued_id(adapter_factory):
     refused = _run(inst2.edit_message(DM_BARE, baseline_id, "done"))
     assert refused.success is False
     assert refused.error == "not the last message"
-    # ...but chunk 1, still the last enqueued stanza, is.
-    allowed = _run(inst2.edit_message(DM_BARE, chunk1_id, "done"))
-    assert allowed.success is True, (
-        f"the correction of the last enqueued chunk must be allowed, got {allowed.error!r}"
-    )
+    # ...and chunk 1 is OMEMO-protected so editing it is refused fail-closed.
+    blocked = _run(inst2.edit_message(DM_BARE, chunk1_id, "done"))
+    assert blocked.success is False
+    assert len(inst2.client.sent) == 2
 
 
-def test_correction_refused_when_dm_becomes_omemo_required_during_encryption(adapter_factory):
-    """PR #9 review comment 1625, blocking 2 (decision-1 fail-closed): the OMEMO
-    requirement decided at entry may be STALE at emission time. A DM that
-    becomes OMEMO-required while the correction's encryption await is parked
-    must NEVER receive a plaintext correction: when encryption produces no
-    stanza, the correction is REFUSED (SendResult(success=False), error set,
-    nothing on the wire) instead of falling back to plaintext."""
+def test_correction_refused_when_dm_becomes_omemo_required_during_encryption(
+    adapter_factory, caplog
+):
+    """PR #15 / decision-19: a DM that becomes OMEMO-required refuses a
+    correction fail-closed BEFORE any encryption attempt (no
+    ``correction_entered`` wait, no plaintext emission, no encryption call, no
+    correction-tracking mutation, fixed non-content WARNING log)."""
     omemo = _GatedOmemo()
-    omemo.encrypt_result = "none"  # no encrypted stanza once the gate opens
+    omemo.encrypt_result = "none"
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
-    # The DM is NOT OMEMO-active at entry.
 
     async def scenario():
-        # Initial send: opportunistic OMEMO produces no stanza -> plaintext
-        # fallback, allowed because OMEMO is not required for this DM yet.
         result = await inst.send(DM_BARE, "still working")
         assert result.success is True, f"initial send failed: {result.error}"
         original_id = inst._last_sent_id[DM_BARE]
         assert len(inst.client.sent) == 1
+        encrypt_calls_after_send = len(omemo.encrypt_calls)
 
-        correction = asyncio.create_task(
-            inst.edit_message(DM_BARE, original_id, "done")
-        )
-        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
-
-        # During the parked encryption await the chat becomes OMEMO-active.
+        # Chat becomes OMEMO-active before the correction is emitted.
         inst._omemo_chats.add(DM_BARE)
-        omemo.gate.set()
-        return await correction
+        with caplog.at_level(logging.WARNING, logger="adapter"):
+            correction = await inst.edit_message(DM_BARE, original_id, "done")
+        return correction, original_id, encrypt_calls_after_send
 
-    result = _run(scenario())
+    result, original_id, encrypt_calls_after_send = _run(scenario())
 
-    assert result.success is False, (
-        "a correction must be refused when the DM became OMEMO-required during "
-        "the encryption await and encryption produced no stanza, got "
-        f"success=True (message_id={result.message_id!r})"
+    assert result.success is False
+    assert result.error == "OMEMO action protection unavailable for target"
+    assert not omemo.correction_entered.is_set(), (
+        "decision-19: edit_message must never enter OMEMO encryption"
     )
-    assert result.error and "OMEMO" in result.error, (
-        f"the refusal must set an OMEMO error, got {result.error!r}"
-    )
-    # Nothing plaintext on the wire: only the initial send was emitted.
-    assert len(inst.client.sent) == 1, (
-        "fail-closed violation: a plaintext correction reached the wire after "
-        "the DM became OMEMO-required: "
-        f"{[(s.mtype, s.fields.get('body')) for s in inst.client.sent]}"
-    )
+    assert len(omemo.encrypt_calls) == encrypt_calls_after_send
+    assert len(inst.client.sent) == 1
+    assert inst._last_sent_id[DM_BARE] == original_id
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("done" not in r.getMessage() for r in caplog.records)
 
 
-def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(adapter_factory):
-    """PR #9 review comment 1625, blocking 2 (inverse safe case): the DM becomes
-    OMEMO-required during the parked encryption await but encryption SUCCEEDS
-    -> the correction is emitted ENCRYPTED (never plaintext, never
-    over-refused). Together with the required-at-entry + encryption-success
-    case pinned by test_correction_in_omemo_dm_is_encrypted, this pins that
-    the fail-closed revalidation only refuses the PLAINTEXT fallback."""
+def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(
+    adapter_factory, caplog
+):
+    """PR #15 / decision-19: even when OMEMO encryption would succeed, a DM
+    that becomes OMEMO-required refuses corrections fail-closed before send
+    (no ``correction_entered`` wait, no encryption attempt, no stanza emitted,
+    no correction-tracking mutation, fixed non-content WARNING log)."""
     omemo = _GatedOmemo()  # encrypt_result="encrypted"
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -1254,37 +1165,44 @@ def test_correction_encrypted_when_dm_becomes_omemo_required_during_encryption(a
         result = await inst.send(DM_BARE, "still working")
         assert result.success is True, f"initial send failed: {result.error}"
         original_id = inst._last_sent_id[DM_BARE]
-        correction = asyncio.create_task(
-            inst.edit_message(DM_BARE, original_id, "done")
-        )
-        await asyncio.wait_for(omemo.correction_entered.wait(), timeout=5)
+        assert len(inst.client.sent) == 1
+        encrypt_calls_after_send = len(omemo.encrypt_calls)
+
+        # Chat becomes OMEMO-required before edit emission.
         inst._omemo_chats.add(DM_BARE)
-        omemo.gate.set()
-        return await correction, original_id
+        with caplog.at_level(logging.WARNING, logger="adapter"):
+            correction = await inst.edit_message(DM_BARE, original_id, "done")
+        return correction, original_id, encrypt_calls_after_send
 
-    result, original_id = _run(scenario())
+    result, original_id, encrypt_calls_after_send = _run(scenario())
 
-    assert result.success is True, (
-        f"an encrypted correction must not be over-refused: {result.error!r}"
+    assert result.success is False
+    assert result.error == "OMEMO action protection unavailable for target"
+    assert not omemo.correction_entered.is_set(), (
+        "decision-19: edit_message must never enter OMEMO encryption"
     )
-    stanza = inst.client.sent[-1]
-    _assert_encrypted_correction(
-        stanza, original_id, "done", label="late-required DM correction"
-    )
-    assert len(inst.client.sent) == 2, (
-        f"expected 1 initial send + 1 correction, got {len(inst.client.sent)}"
-    )
+    assert len(omemo.encrypt_calls) == encrypt_calls_after_send
+    assert len(inst.client.sent) == 1
+    assert inst._last_sent_id[DM_BARE] == original_id
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("done" not in r.getMessage() for r in caplog.records)
 
 
-def test_media_send_records_id_at_enqueue_not_creation(adapter_factory, monkeypatch, tmp_path):
-    """PR #9 last blocking finding (round 5): ``_send_media_stanza`` must
-    record the media stanza's id in ``_last_sent_id`` (and invalidate any open
-    correction chain) only AFTER the stanza is successfully ENQUEUED, not at
-    creation. While a media send is parked mid-flow (stanza created but not
-    yet enqueued), the pre-media message is still the last ENQUEUED stanza:
-    ``_last_sent_id`` is unchanged and a correction targeting it is still
-    ALLOWED. Once the media stanza is enqueued, the recorded id is the media
-    stanza's and the chain is invalidated."""
+def test_media_send_records_id_at_enqueue_not_creation(
+    adapter_factory, monkeypatch, tmp_path, caplog
+):
+    """PR #9 last blocking finding (round 5) + PR #15 / decision-19:
+    ``_send_media_stanza`` must record the media stanza's id in
+    ``_last_sent_id`` (and invalidate any open correction chain) only AFTER
+    the stanza is successfully ENQUEUED, not at creation. While a media send
+    is parked mid-flow (stanza created but not yet enqueued), ``_last_sent_id``
+    is unchanged and nothing new is on the wire; in an OMEMO-required DM the
+    mid-flow edit attempt is refused fail-closed (decision-19) with no stanza
+    and no state mutation. Once the media stanza is enqueued, ``_last_sent_id``
+    is the media stanza's id and a subsequent edit of ``original_id`` is
+    refused as ``"not the last message"``."""
     omemo = _MediaGateOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -1316,16 +1234,35 @@ def test_media_send_records_id_at_enqueue_not_creation(adapter_factory, monkeypa
         mid_flow_last_id = inst._last_sent_id[DM_BARE]
         sent_mid_flow = len(inst.client.sent)
 
-        # The correction targets the pre-media message, still the last
-        # ENQUEUED stanza: it must be ALLOWED now.
-        correction = await inst.edit_message(DM_BARE, original_id, "done")
+        # In an OMEMO-required DM, decision-19 refuses the edit fail-closed
+        # without emitting a stanza or mutating correction/last-sent tracking.
+        with caplog.at_level(logging.WARNING, logger="adapter"):
+            correction = await inst.edit_message(DM_BARE, original_id, "done")
+        post_refusal_last_id = inst._last_sent_id[DM_BARE]
+        sent_after_refusal = len(inst.client.sent)
 
         # Release the media send so it can complete.
         omemo.gate.set()
         media_result = await media
-        return correction, mid_flow_last_id, sent_mid_flow, original_id, media_result
+        return (
+            correction,
+            mid_flow_last_id,
+            sent_mid_flow,
+            post_refusal_last_id,
+            sent_after_refusal,
+            original_id,
+            media_result,
+        )
 
-    correction, mid_flow_last_id, sent_mid_flow, original_id, media_result = _run(scenario())
+    (
+        correction,
+        mid_flow_last_id,
+        sent_mid_flow,
+        post_refusal_last_id,
+        sent_after_refusal,
+        original_id,
+        media_result,
+    ) = _run(scenario())
 
     # Enqueue-time recording: while the media stanza was only created (parked
     # in encryption), the recorded id still pointed at the previous message.
@@ -1336,20 +1273,21 @@ def test_media_send_records_id_at_enqueue_not_creation(adapter_factory, monkeypa
     assert sent_mid_flow == 1, (
         f"the media stanza must not be on the wire yet while parked, got {sent_mid_flow} stanzas"
     )
-    # The correction of the still-last-enqueued message is allowed and emitted.
-    assert correction.success is True, (
-        "the correction must be allowed while no newer stanza is enqueued, "
-        f"got refused: {correction.error!r}"
-    )
-    # The media send then completes normally: initial send + correction +
-    # media stanza.
+    # decision-19 fail-closed refusal while the DM is OMEMO-required.
+    assert correction.success is False
+    assert correction.error == "OMEMO action protection unavailable for target"
+    assert post_refusal_last_id == original_id
+    assert sent_after_refusal == 1
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("done" not in r.getMessage() for r in caplog.records)
+    # The media send then completes normally: initial send + media stanza.
     assert media_result.success is True, f"media send failed: {media_result.error}"
-    assert len(inst.client.sent) == 3, (
-        f"expected 1 initial send + 1 correction + 1 media stanza, got {len(inst.client.sent)}"
+    assert len(inst.client.sent) == 2, (
+        f"expected 1 initial send + 1 media stanza, got {len(inst.client.sent)}"
     )
-    # The recorded id is the media stanza's (enqueued last) and the correction
-    # chain opened by the mid-flow correction was invalidated at enqueue time.
+    # The recorded id is the media stanza's (enqueued last).
     assert inst._last_sent_id[DM_BARE] == inst.client.sent[-1].fields["id"]
+    assert inst._last_sent_id[DM_BARE] != original_id
     assert DM_BARE not in inst._correction_root
     assert DM_BARE not in inst._correction_fresh_id
 
@@ -1393,17 +1331,11 @@ def test_media_send_failure_preserves_last_enqueued_id(adapter_factory, monkeypa
         f"_last_sent_id, got {inst._last_sent_id[DM_BARE]!r}"
     )
 
-    # The previous message is still the last ENQUEUED stanza: a correction
-    # targeting it is still allowed.
-    omemo.encrypt_result = "encrypted"
+    # The previous message is still the last ENQUEUED stanza; because the chat
+    # is OMEMO-active, editing it is refused fail-closed with no stanza emitted.
     correction = _run(inst.edit_message(DM_BARE, "prior-id", "done"))
-    assert correction.success is True, (
-        "the correction of the preserved last-enqueued id must be allowed, "
-        f"got {correction.error!r}"
-    )
-    assert len(inst.client.sent) == 1, (
-        "the allowed correction must emit exactly one stanza"
-    )
+    assert correction.success is False
+    assert inst.client.sent == []
 
 
 def test_concurrent_sends_record_last_enqueued_id(adapter_factory):
@@ -1499,3 +1431,519 @@ def test_send_failure_before_enqueue_preserves_last_id(adapter_factory, monkeypa
         f"got {correction.error!r}"
     )
     assert len(inst.client.sent) == 2
+
+
+# ----------------------------------------------------------------------
+# OpenCode PR #15 comments 1701/1703 (W2): the edit control bears on the
+# TARGETED message, including after a correction — when the target itself
+# or any member of its correction chain went out OMEMO-encrypted
+# (_outbound_protected_ids), the correction is OMEMO-required even in a chat that
+# is NOT in _omemo_chats: encrypted when possible, REFUSED fail-closed
+# (no plaintext correction of an OMEMO-protected message) when encryption
+# is unavailable or fails.
+# ----------------------------------------------------------------------
+
+
+def test_edit_of_omemo_sent_message_in_plaintext_chat_is_encrypted(
+    adapter_factory, caplog
+):
+    """PR #15 / decision-19: a message that went out OMEMO-encrypted
+    (opportunistic DM send, recorded in _outbound_protected_ids) in a chat NOT in
+    _omemo_chats cannot be corrected even with a working OMEMO plugin: the
+    target-message protection triggers fail-closed refusal before any
+    encryption attempt, with no stanza emitted, no tracking mutation, and a
+    fixed non-content WARNING log."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    assert DM_BARE not in inst._omemo_chats, "chat-level policy would allow plaintext"
+
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._outbound_protected_ids[DM_BARE], (
+        "the opportunistic DM send must record its id as OMEMO-protected"
+    )
+    encrypt_calls_before = len(omemo.encrypt_calls)
+    sent_before = len(inst.client.sent)
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is False
+    assert result.error == "OMEMO action protection unavailable for target"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before
+    assert len(inst.client.sent) == sent_before
+    assert inst._last_sent_id[DM_BARE] == target_id
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("secret done" not in r.getMessage() for r in caplog.records)
+
+
+def test_edit_of_omemo_sent_message_fails_closed_without_plugin(
+    adapter_factory, monkeypatch
+):
+    """W2 fail-closed: the OMEMO plugin becomes UNAVAILABLE after the
+    target was sent encrypted — the correction of that OMEMO-protected
+    message is REFUSED (SendResult(success=False)) and NOTHING is emitted
+    in cleartext, even though the chat is not in _omemo_chats. Before W2
+    the correction went out plaintext (force_omemo was chat-scoped only)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._outbound_protected_ids[DM_BARE]
+    assert DM_BARE not in inst._omemo_chats
+
+    # The OMEMO plugin becomes unavailable (uninstalled / failed to load).
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: None)
+    sent_before = len(inst.client.sent)
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is False, (
+        "a correction of an OMEMO-protected target must fail closed when"
+        f" encryption is unavailable, got success=True (error={result.error!r})"
+    )
+    assert result.error
+    assert len(inst.client.sent) == sent_before, (
+        "fail-closed violation: a plaintext correction of an OMEMO-protected"
+        " message was emitted"
+    )
+
+
+def test_edit_of_omemo_sent_message_fails_closed_on_encryption_error(
+    adapter_factory, monkeypatch
+):
+    """W2 fail-closed: encryption FAILS for the correction of an
+    OMEMO-protected target in a chat not in _omemo_chats — refused, nothing
+    in cleartext (before W2 the failed opportunistic attempt fell back to
+    a plaintext correction)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert target_id in inst._outbound_protected_ids[DM_BARE]
+    assert DM_BARE not in inst._omemo_chats
+
+    # Encryption now fails (no devices / broken session).
+    monkeypatch.setattr(
+        inst, "_omemo_plugin", lambda: _FakeOmemo(encrypt_result="raise")
+    )
+    sent_before = len(inst.client.sent)
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "secret done"))
+
+    assert result.success is False, (
+        "a correction of an OMEMO-protected target must fail closed when"
+        f" encryption fails, got success=True (error={result.error!r})"
+    )
+    assert result.error
+    assert len(inst.client.sent) == sent_before, (
+        "fail-closed violation: a plaintext correction of an OMEMO-protected"
+        " message was emitted after the encryption failure"
+    )
+
+
+def test_edit_after_encrypted_correction_fails_closed_without_plugin(
+    adapter_factory, monkeypatch, caplog
+):
+    """PR #15 / decision-19: a PLAINTEXT root R in a plaintext chat may still
+    be corrected in clear (never encrypted, even when an OMEMO plugin is
+    attached). Once any member F of the chain is recorded as OMEMO-protected,
+    further edits targeting the chain root R (or F) are refused fail-closed
+    both with and without the plugin, with no encryption attempt, no stanza
+    emitted, no tracking mutation, and a fixed non-content WARNING log."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    root_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._outbound_protected_ids, "the plaintext send records no protection"
+
+    # Even when the plugin becomes available, editing a known-clear root stays
+    # plaintext and does NOT call omemo.encrypt_message.
+    omemo = _FakeOmemo()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    corrected = _run(inst.edit_message(DM_BARE, root_id, "edited"))
+    assert corrected.success is True, f"correction failed: {corrected.error}"
+    fresh_id = corrected.message_id
+    assert len(omemo.encrypt_calls) == 0
+    assert inst._resolve_outbound_target(DM_BARE, fresh_id).root_id == root_id
+    assert inst._outbound_chain_root_of[DM_BARE][fresh_id] == root_id
+
+    # Mark the correction member F as protected (chat-scoped store): the
+    # whole chain becomes protected and further edits of R are refused.
+    inst._record_omemo_sent_id(DM_BARE, fresh_id)
+    sent_before = len(inst.client.sent)
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        refused_with_plugin = _run(inst.edit_message(DM_BARE, root_id, "edited again"))
+    assert refused_with_plugin.success is False
+    assert refused_with_plugin.error == "OMEMO action protection unavailable for target"
+    assert len(omemo.encrypt_calls) == 0
+    assert len(inst.client.sent) == sent_before
+    assert inst._last_sent_id[DM_BARE] == fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("edited again" not in r.getMessage() for r in caplog.records)
+
+    # Removing the plugin keeps the same fail-closed refusal.
+    caplog.clear()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: None)
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        refused_without_plugin = _run(
+            inst.edit_message(DM_BARE, root_id, "edited without plugin")
+        )
+    assert refused_without_plugin.success is False
+    assert refused_without_plugin.error == "OMEMO action protection unavailable for target"
+    assert len(inst.client.sent) == sent_before
+    assert inst._last_sent_id[DM_BARE] == fresh_id
+    assert any("decision-19" in r.getMessage() for r in caplog.records)
+    assert all("edited without plugin" not in r.getMessage() for r in caplog.records)
+
+
+def test_edit_of_plaintext_sent_message_in_plaintext_chat_still_works(adapter_factory):
+    """W2 positive counterpart: a genuinely PLAINTEXT-sent message in a
+    plaintext chat (no OMEMO protection recorded) still corrects plaintext
+    — the target-message protection must not over-refuse genuine
+    cleartext (decision-1 / decision-7)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._outbound_protected_ids
+    assert DM_BARE not in inst._omemo_chats
+
+    result = _run(inst.edit_message(DM_BARE, target_id, "edited"))
+
+    assert result.success is True, f"edit_message failed: {result.error}"
+    stanza = inst.client.sent[-1]
+    replaces = stanza.xml.findall(CORRECT_REPLACE)
+    assert len(replaces) == 1 and replaces[0].get("id") == target_id
+    assert stanza.fields.get("body") == "edited"
+
+
+@pytest.mark.parametrize("bad_id_mode", ["collision", "empty", "non_instance"])
+def test_edit_refuses_unusable_fresh_id_retaining_state(
+    adapter_factory, caplog, bad_id_mode
+):
+    """decision-19 fail-closed fresh-id guard: a clear correction targeting a
+    known-plaintext message is refused when the freshly generated stanza id is
+    unusable (empty or already tracked for this chat), with one fixed
+    content-free diagnostic, zero new stanza emission and no local state
+    mutation (last-sent id, correction chain, retraction/outbound trackers)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+    inst.client = _FakeClient()
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    sent_before = len(inst.client.sent)
+    assert sent_before == 1
+
+    if bad_id_mode == "collision":
+        bad_id = target_id
+    elif bad_id_mode == "non_instance":
+        bad_id = "fake-id-1"
+    else:
+        bad_id = ""
+    inst._next_outbound_target_id = lambda: bad_id
+
+    last_before = inst._last_sent_id[DM_BARE]
+    chain_root_of_before = dict(inst._outbound_chain_root_of.get(DM_BARE, {}))
+    retractable_before = set(inst._retractable_ids.get(DM_BARE, ()))
+    plaintext_ids_before = dict(inst._outbound_plaintext_ids.get(DM_BARE, {}))
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.edit_message(DM_BARE, target_id, "edited secret text"))
+
+    assert result.success is False
+    assert result.error == "fresh stanza id collides with known message id"
+    assert len(inst.client.sent) == sent_before
+    assert inst._last_sent_id[DM_BARE] == last_before == target_id
+    assert DM_BARE not in inst._correction_root
+    assert DM_BARE not in inst._correction_fresh_id
+    assert inst._outbound_chain_root_of.get(DM_BARE, {}) == chain_root_of_before
+    assert set(inst._retractable_ids.get(DM_BARE, ())) == retractable_before
+    assert inst._outbound_plaintext_ids.get(DM_BARE, {}) == plaintext_ids_before
+
+    guard_logs = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and "fresh stanza id" in r.getMessage()
+    ]
+    assert len(guard_logs) == 1, (
+        f"expected exactly one fixed fresh-id diagnostic, got "
+        f"{[r.getMessage() for r in caplog.records]}"
+    )
+    message = guard_logs[0].getMessage()
+    assert (
+        message
+        == "XMPP: refusing XEP-0308 correction (fresh stanza id empty or "
+        "collides with known chat outbound/chain id; decision-19 fail-closed)"
+    )
+    assert "edited secret text" not in message
+    assert target_id not in message
+
+
+# ---------------------------------------------------------------------------
+# Outbound target state / resolver helper tests (PR #15 action subunit)
+# ---------------------------------------------------------------------------
+
+
+def test_outbound_resolver_chat_separation(adapter_factory):
+    """Same synthetic ordinary id stays isolated per chat across state and aliases."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+    chat_a = "alice@example.org"
+    chat_b = "bob@example.org"
+    shared_id = "msg-shared-1"
+    alias_id = "msg-alias-1"
+
+    inst._record_enqueued_id(chat_a, {"id": shared_id}, omemo=False)
+    inst._record_outbound_target_state(chat_a, alias_id, "known_plaintext")
+    inst._record_outbound_chain_link(chat_a, alias_id, shared_id)
+
+    inst._record_enqueued_id(chat_b, {"id": shared_id}, omemo=True)
+
+    res_a = inst._resolve_outbound_target(chat_a, alias_id)
+    assert res_a.root_id == shared_id
+    assert res_a.protection == "known_plaintext"
+    assert res_a.reason == "known_plaintext"
+
+    res_b = inst._resolve_outbound_target(chat_b, shared_id)
+    assert res_b.root_id == shared_id
+    assert res_b.protection == "known_protected"
+    assert res_b.reason == "protected_member"
+
+    res_b_alias = inst._resolve_outbound_target(chat_b, alias_id)
+    assert res_b_alias.protection == "unknown"
+    assert res_b_alias.reason == "unrecorded"
+
+
+def test_outbound_resolver_duplicate_protected_never_becomes_clear(adapter_factory):
+    """A protected record is never downgraded by a later plaintext record."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+    target_id = "msg-dup-1"
+
+    inst._record_enqueued_id(DM_BARE, {"id": target_id}, omemo=True)
+    inst._record_enqueued_id(DM_BARE, {"id": target_id}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, target_id, "known_plaintext")
+
+    res = inst._resolve_outbound_target(DM_BARE, target_id)
+    assert res.protection == "known_protected"
+    assert res.reason == "protected_member"
+    assert target_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+
+
+def test_outbound_resolver_alias_root_never_overwritten_and_reused_is_ambiguous(
+    adapter_factory,
+):
+    """Reusing an alias for a different root or an independent id marks it ambiguous."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+    root_a = "msg-root-a"
+    root_b = "msg-root-b"
+    alias_id = "msg-alias-reused"
+    indep_id = "msg-indep-reused"
+
+    inst._record_enqueued_id(DM_BARE, {"id": root_a}, omemo=False)
+    inst._record_enqueued_id(DM_BARE, {"id": root_b}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_a)
+
+    # Attempt to reassign alias_id to root_b: must NOT overwrite root_a.
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_b)
+
+    assert inst._outbound_chain_root_of[DM_BARE][alias_id] == root_a
+    assert alias_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    res_alias = inst._resolve_outbound_target(DM_BARE, alias_id)
+    assert res_alias.protection == "unknown"
+    assert res_alias.reason == "ambiguous_alias"
+
+    # Independent enqueued id reused as an alias is marked ambiguous and purged.
+    inst._record_enqueued_id(DM_BARE, {"id": indep_id}, omemo=False)
+    inst._record_outbound_chain_link(DM_BARE, indep_id, root_a)
+
+    assert indep_id not in inst._outbound_chain_root_of[DM_BARE]
+    assert indep_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    res_indep = inst._resolve_outbound_target(DM_BARE, indep_id)
+    assert res_indep.protection == "unknown"
+    assert res_indep.reason == "ambiguous_alias"
+
+
+def test_outbound_resolver_evicted_alias_unknown_without_disabling_fresh_clear(
+    adapter_factory, monkeypatch
+):
+    """LRU link eviction deauthorizes the evicted alias without saturating the chat."""
+    monkeypatch.setattr(adapter, "_OUTBOUND_CORRECTION_LINKS_CAP", 2)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+
+    root_id = "msg-root-lru"
+    alias_old = "msg-alias-old"
+    alias_active = "msg-alias-active"
+    alias_new = "msg-alias-new"
+    fresh_clear = "msg-fresh-clear"
+
+    inst._record_enqueued_id(DM_BARE, {"id": root_id}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, alias_old, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_old, root_id)
+
+    inst._record_outbound_target_state(DM_BARE, alias_active, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_active, root_id)
+    # Mark alias_active as active so eviction drops alias_old instead.
+    inst._last_sent_id[DM_BARE] = alias_active
+
+    inst._record_outbound_target_state(DM_BARE, alias_new, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_new, root_id)
+
+    assert alias_old not in inst._outbound_chain_root_of[DM_BARE]
+    assert alias_old not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert alias_active in inst._outbound_chain_root_of[DM_BARE]
+
+    res_old = inst._resolve_outbound_target(DM_BARE, alias_old)
+    assert res_old.protection == "unknown"
+    assert res_old.reason == "unrecorded"
+
+    # A genuinely new clear target still resolves as known_plaintext.
+    inst._record_enqueued_id(DM_BARE, {"id": fresh_clear}, omemo=False)
+    res_fresh = inst._resolve_outbound_target(DM_BARE, fresh_clear)
+    assert res_fresh.protection == "known_plaintext"
+    assert res_fresh.reason == "known_plaintext"
+
+
+def test_outbound_resolver_cycle_fails_closed_unknown(adapter_factory):
+    """Cycles in chain links fail closed as unknown."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+    a_id = "msg-cyc-a"
+    b_id = "msg-cyc-b"
+
+    inst._record_outbound_target_state(DM_BARE, a_id, "known_plaintext")
+    inst._record_outbound_target_state(DM_BARE, b_id, "known_plaintext")
+    inst._outbound_chain_root_of.setdefault(DM_BARE, OrderedDict())[a_id] = b_id
+    inst._outbound_chain_root_of[DM_BARE][b_id] = a_id
+
+    res = inst._resolve_outbound_target(DM_BARE, a_id)
+    assert res.protection == "unknown"
+    assert res.reason == "cycle"
+
+
+def test_outbound_resolver_root_eviction_drops_orphan_alias(
+    adapter_factory, monkeypatch
+):
+    """Evicting a root drops dependent aliases so no orphan alias remains plain."""
+    monkeypatch.setattr(adapter, "_OUTBOUND_PLAINTEXT_TARGETS_CAP", 3)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+
+    root_id = "msg-root-evict"
+    alias_id = "msg-alias-orphan"
+    other_1 = "msg-other-1"
+    other_2 = "msg-other-2"
+
+    inst._record_outbound_target_state(DM_BARE, root_id, "known_plaintext")
+    inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_id)
+    # _record_outbound_chain_link refreshed root_id; push two more entries to evict alias_id/root_id.
+    inst._record_outbound_target_state(DM_BARE, other_1, "known_plaintext")
+    inst._record_outbound_target_state(DM_BARE, other_2, "known_plaintext")
+
+    assert alias_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert alias_id not in inst._outbound_chain_root_of.get(DM_BARE, {})
+    res_orphan = inst._resolve_outbound_target(DM_BARE, alias_id)
+    assert res_orphan.protection == "unknown"
+
+
+def test_outbound_chain_protected_alias_eviction_keeps_root_non_clear(
+    adapter_factory, monkeypatch
+):
+    """PR #15 blocking chain finding: a protected correction alias losing its
+    tracking link must not make its root (or reachable chain members) clear."""
+    monkeypatch.setattr(adapter, "_OUTBOUND_CORRECTION_LINKS_CAP", 1)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+
+    root_id = "msg-chain-root-prot"
+    alias_id = "msg-chain-alias-prot"
+    alias_new = "msg-chain-alias-new"
+    fresh_clear = "msg-chain-fresh-clear"
+
+    inst._record_enqueued_id(DM_BARE, {"id": root_id}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+    inst._record_omemo_sent_id(DM_BARE, alias_id)
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_id)
+
+    # Evict the protected alias link before the cap drops it.
+    inst._record_outbound_chain_link(DM_BARE, alias_new, root_id)
+
+    assert alias_id not in inst._outbound_chain_root_of.get(DM_BARE, {})
+    assert root_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert inst._resolve_outbound_target(DM_BARE, root_id).protection != "known_plaintext"
+    assert inst._resolve_outbound_target(DM_BARE, root_id).protection == "unknown"
+
+    # An unaffected new clear target still operates.
+    inst._record_enqueued_id(DM_BARE, {"id": fresh_clear}, omemo=False)
+    res_fresh = inst._resolve_outbound_target(DM_BARE, fresh_clear)
+    assert res_fresh.protection == "known_plaintext"
+    assert res_fresh.reason == "known_plaintext"
+
+
+def test_outbound_chain_ambiguous_alias_eviction_keeps_root_non_clear(
+    adapter_factory, monkeypatch
+):
+    """PR #15 blocking chain finding: an ambiguous correction alias whose link
+    is no longer tracked leaves its root never clear."""
+    monkeypatch.setattr(adapter, "_OUTBOUND_CORRECTION_LINKS_CAP", 1)
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+
+    root_id = "msg-chain-root-amb"
+    alias_id = "msg-chain-alias-amb"
+    alias_new = "msg-chain-alias-new2"
+    fresh_clear = "msg-chain-fresh-clear2"
+
+    inst._record_enqueued_id(DM_BARE, {"id": root_id}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_id)
+    inst._mark_outbound_ambiguous(DM_BARE, alias_id)
+
+    inst._record_outbound_chain_link(DM_BARE, alias_new, root_id)
+
+    assert alias_id not in inst._outbound_chain_root_of.get(DM_BARE, {})
+    assert root_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert inst._resolve_outbound_target(DM_BARE, root_id).protection != "known_plaintext"
+    assert inst._resolve_outbound_target(DM_BARE, root_id).protection == "unknown"
+
+    inst._record_enqueued_id(DM_BARE, {"id": fresh_clear}, omemo=False)
+    res_fresh = inst._resolve_outbound_target(DM_BARE, fresh_clear)
+    assert res_fresh.protection == "known_plaintext"
+    assert res_fresh.reason == "known_plaintext"
+
+
+def test_outbound_chain_clear_observation_in_contaminated_chain_refused(
+    adapter_factory, caplog
+):
+    """PR #15 blocking chain finding: a clear observation on any member of a
+    currently contaminated chain is refused with a safe local log only."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "false"}, omemo=None)
+
+    root_id = "msg-chain-root-obs"
+    alias_id = "msg-chain-alias-obs"
+
+    inst._record_enqueued_id(DM_BARE, {"id": root_id}, omemo=False)
+    inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+    inst._record_outbound_chain_link(DM_BARE, alias_id, root_id)
+    inst._mark_outbound_ambiguous(DM_BARE, alias_id)
+    assert root_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        inst._record_outbound_target_state(DM_BARE, root_id, "known_plaintext")
+        inst._record_outbound_target_state(DM_BARE, alias_id, "known_plaintext")
+
+    assert root_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert alias_id not in inst._outbound_plaintext_ids.get(DM_BARE, {})
+    assert inst._resolve_outbound_target(DM_BARE, root_id).protection == "unknown"
+    warnings = [r.getMessage() for r in caplog.records if "decision-19" in r.getMessage()]
+    assert len(warnings) == 2
+    assert all(root_id not in m and alias_id not in m for m in warnings)

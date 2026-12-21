@@ -4,7 +4,9 @@ title: 'port(xep-0444): reactions'
 status: Done
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-20T16:32:00Z'
+updated_date: '2026-12-21T16:01:05Z'
+field_updated_at:
+  content: '2026-12-21T16:01:05.060Z'
 labels:
   - reconciliation
   - pr-draft
@@ -12,6 +14,9 @@ dependencies: []
 priority: medium
 type: feature
 ordinal: 5000
+workflow_history:
+  - at: '2026-12-21T16:01:05Z'
+    checked: {ac: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}
 ---
 
 ## Description
@@ -22,18 +27,18 @@ Reconciliation program per decision-2 (accepted 2026-12-20), port B1 of 4 FROM f
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [x] #1 Local branch port/xep-0444-reactions exists on our lineage with the XEP-0444 reactions implementation and its tests
-- [x] #2 Test suite green on our lineage (hermes-xmpp-plugin)
-- [x] #3 PR body drafted in the task notes
-- [x] #4 Nothing pushed and no PR opened without explicit approval of AntoineVe
-- [x] #5 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B1: reaction target id in rooms must be the XEP-0359 stanza-id of the room (by = room bare JID), not the message stanza id; in DMs prefer origin-id then id fallback; add a test asserting the outgoing reaction stanza id derived from the incoming message
-- [x] #6 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B2: reactions to private room messages must never become public groupchat: derive outgoing mtype from the incoming conversation type, not the bare JID; address the occupant full JID, or send nothing if unsupported
-- [x] #7 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B3: body-less reaction stanzas must not touch OMEMO chat-state tracking (adapter.py ~620): add an explicit test that an active OMEMO conversation state is unchanged by an inbound body-less reaction stanza
-- [x] #8 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B4: preserve recipient through the whole processing: key (chat_id, message_id) does not uniquely identify a room event; if the captured route is gone, bare-JID fallback breaks MUC-PM confidentiality — attach recipient, type, target and ack to the event itself; without a reliable route, emit nothing; cover concurrency and missing-route in tests through the completion hook
-- [x] #9 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B5: select only XEP-0359 ids of the current message: read origin-id and stanza-id among direct children; for rooms require by == room bare JID without folding a resourced JID onto the room; do not make XEP-0359 id capture depend on the message-level id attribute
-- [x] #10 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B6: include XEP-0333 markers in the OMEMO-state isolation (adapter.py:2278): extend filter and the state-preservation test to body-less marker stanzas; decision-6 unchanged for outbound plaintext metadata
-- [x] #11 BLOCKING (PR #1 review, OpenCode, comment 1589, 2026-12-20 17:02 UTC) P1: adapter.py:2457 — capture still gated on event.message_id; a room message carrying only a valid room-assigned stanza-id (no id, no origin-id) is ignored by both hooks. Let capture decide from the room XEP-0359 stanza-id itself; cover this case in start and completion hooks with tests.
-- [x] #12 BLOCKING (PR #1 review, OpenCode, comment 1589, 2026-12-20 17:02 UTC) P2: adapter.py:2268-2273 — the OMEMO exemption also spares messages containing BOTH text and a XEP-0333 marker / legacy chatstate; those must keep the normal OMEMO processing per decision-1. Apply the no-text condition to ALL metadata exemptions (reactions/chat-states too) and adjust the with-text test case. decision-6 outbound policy and decision-7 unchanged.
+- [x] #1 #1 Local branch port/xep-0444-reactions exists on our lineage with the XEP-0444 reactions implementation and its tests
+- [x] #2 #2 Test suite green on our lineage (hermes-xmpp-plugin)
+- [x] #3 #3 PR body drafted in the task notes
+- [x] #4 #4 Nothing pushed and no PR opened without explicit approval of AntoineVe
+- [x] #5 #5 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B1: reaction target id in rooms must be the XEP-0359 stanza-id of the room (by = room bare JID), not the message stanza id; in DMs prefer origin-id then id fallback; add a test asserting the outgoing reaction stanza id derived from the incoming message
+- [x] #6 #6 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B2: reactions to private room messages must never become public groupchat: derive outgoing mtype from the incoming conversation type, not the bare JID; address the occupant full JID, or send nothing if unsupported
+- [x] #7 #7 BLOCKING (PR #1 review, OpenCode, 2026-12-20 16:11 UTC) B3: body-less reaction stanzas must not touch OMEMO chat-state tracking (adapter.py ~620): add an explicit test that an active OMEMO conversation state is unchanged by an inbound body-less reaction stanza
+- [x] #8 #8 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B4: preserve recipient through the whole processing: key (chat_id, message_id) does not uniquely identify a room event; if the captured route is gone, bare-JID fallback breaks MUC-PM confidentiality — attach recipient, type, target and ack to the event itself; without a reliable route, emit nothing; cover concurrency and missing-route in tests through the completion hook
+- [x] #9 #9 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B5: select only XEP-0359 ids of the current message: read origin-id and stanza-id among direct children; for rooms require by == room bare JID without folding a resourced JID onto the room; do not make XEP-0359 id capture depend on the message-level id attribute
+- [x] #10 #10 BLOCKING (PR #1 review, OpenCode, comment 1585, 2026-12-20 16:37 UTC) B6: include XEP-0333 markers in the OMEMO-state isolation (adapter.py:2278): extend filter and the state-preservation test to body-less marker stanzas; per decision-19 reactions on an OMEMO-protected target are refused fail-closed (no plaintext stanza), replacing the former decision-6 outbound plaintext policy
+- [x] #11 #11 BLOCKING (PR #1 review, OpenCode, comment 1589, 2026-12-20 17:02 UTC) P1: adapter.py:2457 — capture still gated on event.message_id; a room message carrying only a valid room-assigned stanza-id (no id, no origin-id) is ignored by both hooks. Let capture decide from the room XEP-0359 stanza-id itself; cover this case in start and completion hooks with tests.
+- [x] #12 #12 BLOCKING (PR #1 review, OpenCode, comment 1589, 2026-12-20 17:02 UTC) P2: adapter.py:2268-2273 — the OMEMO exemption also spares messages containing BOTH text and a XEP-0333 marker / legacy chatstate; those must keep the normal OMEMO processing per decision-1. Apply the no-text condition to ALL metadata exemptions (reactions/chat-states too) and adjust the with-text test case. decision-19 (reactions refused fail-closed on OMEMO targets) and decision-7 unchanged.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -88,6 +93,8 @@ PR #1 (https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/1) MERGED int
 Review rounds: 3 OpenCode reviews on PR #1 — round 1 (2026-12-20 16:11 UTC, B1-B3 recorded as AC#5-7), round 2 (comment 1585, 16:37 UTC, B4-B6 recorded as AC#8-10), round 3 (comment 1589, 17:02 UTC, P1/P2 recorded as AC#11-12). All blockers resolved; final review favorable (comment 1594).
 Decisions applied: decision-6 (reaction/marker stanzas sent plaintext — owner ruling, slixmpp-omemo cannot encrypt body-less stanzas), decision-7 (OMEMO preference not obligation, documented in README), decision-5 (commits unsigned, identity Vibe), decision-4 (push/PR gated on owner approval — approval granted, PR opened then merged by owner).
 Verification on merged main @ cf45cc3 (repo .venv python): 134 tests passed (26 in tests/test_reactions.py), ruff clean. AC #1-#12 all checked.
+
+CORRECTION RECORD (decision-19 accepted; OpenCode PR #15 comment 1690 corrections on branch port/xep-0461-threads, commits 062d697 + 7a17bfc + r12 fix): the passages above stating that XEP-0444 reaction stanzas are sent PLAINTEXT on OMEMO targets (the OWNER RULING paragraph, the PR-draft bullet Reaction stanzas sent as plaintext, the review-record lines Outbound plaintext decision stands, and the FINAL NOTES Decisions applied line citing decision-6) are SUPERSEDED. Per decision-19 (which partially replaces decision-6 items 1-2): reactions (XEP-0444) on an OMEMO-protected target are REFUSED fail-closed — no plaintext stanza on the wire, explicit client warning, no silent local or remote change, reception of following messages unaffected. Editions (XEP-0308) remain OMEMO-encrypted or refused. Reception-side handling is unchanged.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

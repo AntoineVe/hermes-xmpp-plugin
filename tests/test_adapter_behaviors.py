@@ -151,6 +151,13 @@ def test_edit_message_refuses_non_last_id(monkeypatch, make_adapter):
     inst = make_adapter({"XMPP_OMEMO_ENABLED": "false"})
     client = _FakeClient()
     inst.client = client
+    # Establish a fully ready XMPP session (same normal setup as
+    # test_retraction._mark_session_ready): decision-19 checks session
+    # readiness before target eligibility, so the refusal under test must come
+    # from the non-last target id, not a not-ready session.
+    inst._running = True
+    inst._session_started_event.set()
+    client._session_started = True
     inst._last_sent_id[CHAT_ID] = "last-sent-id"
 
     result = _run(inst.edit_message(CHAT_ID, "some-older-id", "corrected text"))
