@@ -25,11 +25,15 @@ Pinned contract:
   TASK-23 notes;
 * decision-19 (accepted — OpenCode PR #15 comment 1690; partially replaces
   decision-17 §1 / decision-6 item 2): the retraction stanza is body-less
-  and slixmpp-omemo cannot encrypt body-less stanzas, so a retraction
-  targeting an OMEMO-active DM is REFUSED fail-closed — zero
+  and slixmpp-omemo cannot encrypt body-less stanzas, so a retraction whose
+  TARGET is OMEMO-scoped is REFUSED fail-closed — zero
   ``encrypt_message`` calls, NOTHING on the wire, an explicit warning, and
   the id stays in ``_retractable_ids`` (no local modification, retry
-  allowed). No cleartext action is mixed into an OMEMO exchange; retractions
+  allowed). The scope is checked at two levels: the OMEMO-active chat
+  (``_omemo_chats``) AND the per-message record (``_omemo_sent_ids`` —
+  reviewer r11 F1: outbound DMs encrypt OPPORTUNISTICALLY, independently of
+  ``_omemo_chats``, so a bot-first OMEMO-encrypted DM must be refused too).
+  No cleartext action is mixed into an OMEMO exchange; retractions
   in genuinely plaintext DMs (decision-1 / decision-7) are unaffected and go
   out plaintext, built directly and never routed through the OMEMO
   encryption path;
@@ -506,6 +510,75 @@ def test_retraction_in_omemo_dm_refused_fail_closed(adapter_factory, caplog):
     assert any("decision-19" in r.getMessage() for r in caplog.records), (
         "the refusal must log an explicit decision-19 warning"
     )
+
+
+def test_retraction_of_opportunistically_encrypted_dm_refused_fail_closed(adapter_factory, caplog):
+    """decision-19 TARGET-scoped fail-closed (reviewer r11 F1, BLOCKING): the
+    chat-level gate (``_omemo_chats``) is mutated only by INBOUND stanzas,
+    while outbound DMs encrypt OPPORTUNISTICALLY whenever the plugin is
+    enabled — so a bot-first OMEMO-encrypted DM (chat NEVER in
+    ``_omemo_chats``) was recorded as retractable and could still be
+    retracted via a PLAINTEXT body-less stanza. The per-message
+    ``_omemo_sent_ids`` record now refuses it: returns False, emits NO
+    stanza, makes NO new ``encrypt_message`` call, and leaves the id in
+    ``_retractable_ids`` (no local modification, retry allowed)."""
+    omemo = _FakeOmemo()
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    # The chat is NOT OMEMO-active: no inbound encrypted stanza ever marked
+    # it — only the opportunistic outbound encryption protects the message.
+    assert DM_BARE not in inst._omemo_chats
+
+    result = _run(inst.send(DM_BARE, "secret preview"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert len(omemo.encrypt_calls) == 1, "the opportunistic DM send must have encrypted"
+    assert target_id in inst._omemo_sent_ids.get(DM_BARE, ()), (
+        "the encrypted send must record its id as OMEMO-protected"
+    )
+    encrypt_calls_before = len(omemo.encrypt_calls)
+    sent_before = len(inst.client.sent)
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        ok = _run(inst.delete_message(DM_BARE, target_id))
+
+    assert ok is False, "the retraction of an OMEMO-encrypted target must be refused"
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    assert len(omemo.encrypt_calls) == encrypt_calls_before, (
+        "no OMEMO attempt on a refused retraction"
+    )
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "the id stays retractable — no local modification on refusal"
+    )
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
+    )
+
+
+def test_plaintext_dm_retraction_still_allowed_with_omemo_enabled(adapter_factory):
+    """Positive counterpart of the target-scoped gate (reviewer r11 F1): with
+    OMEMO enabled but no OMEMO plugin installed, the DM send goes out
+    PLAINTEXT (nothing was encrypted, so no per-message protection is
+    recorded) and its retraction still succeeds — the new gate must not
+    over-refuse genuinely plaintext targets (decision-1 / decision-7)."""
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=None)
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+    assert DM_BARE not in inst._omemo_sent_ids, (
+        "a plaintext send records no OMEMO protection"
+    )
+
+    ok = _run(inst.delete_message(DM_BARE, target_id))
+
+    assert ok is True
+    assert len(inst.client.sent) == 2, "the plaintext retraction must be emitted"
 
 
 def test_muc_retraction_returns_false_guard(adapter_factory):

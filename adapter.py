@@ -625,6 +625,22 @@ class XMPPAdapter(BasePlatformAdapter):
         # in a long-lived chat; ids that fall out of the window are refused
         # like any unknown id.
         self._retractable_ids: Dict[str, deque] = {}
+        # decision-19 TARGET-scoped fail-closed (reviewer r11 F1, BLOCKING):
+        # per bare JID, the ids of the stanzas this adapter sent
+        # OMEMO-ENCRYPTED. ``_omemo_chats`` is mutated only by INBOUND
+        # stanzas, while outbound DMs encrypt OPPORTUNISTICALLY whenever the
+        # plugin is enabled — so chat-level membership cannot tell whether a
+        # given SENT stanza went out encrypted, and a bot-first
+        # OMEMO-encrypted DM could still be retracted via a PLAINTEXT
+        # body-less stanza. ``delete_message`` refuses a plaintext retraction
+        # when the resolved target is in this set, IN ADDITION to the
+        # chat-level check. Filled only at the post-enqueue recording points
+        # of ENCRYPTED sends (``_record_enqueued_id`` with ``omemo=True``,
+        # ``edit_message`` with ``sent_encrypted``); bounded by the
+        # ``_retractable_ids`` window — ids are discarded when they leave the
+        # window (``_record_retractable_id`` eviction) or are retracted
+        # (``delete_message`` doomed-ids invalidation).
+        self._omemo_sent_ids: Dict[str, set[str]] = {}
         # Anti-race typing state: stop_typing sets a cooldown so that stray
         # refresh ticks from the base adapter's _keep_typing loop (which may
         # outlive the adapter's own stop_typing call after /new or media sends)
@@ -1267,10 +1283,34 @@ class XMPPAdapter(BasePlatformAdapter):
         # by the window (a no-op when the evicted id is not a correction
         # fresh id).
         if ids.maxlen is not None and len(ids) >= ids.maxlen:
-            self._correction_root_of.pop(ids[0], None)
+            evicted_id = ids[0]
+            self._correction_root_of.pop(evicted_id, None)
+            # decision-19 target scope (reviewer r11 F1): the evicted id
+            # leaves the retractable window, so its per-message OMEMO
+            # protection record goes too (bounded by the window).
+            omemo_sent = self._omemo_sent_ids.get(recipient_bare)
+            if omemo_sent is not None:
+                omemo_sent.discard(evicted_id)
         ids.append(stanza_id)
 
-    def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
+    def _record_omemo_sent_id(self, recipient_bare: str, stanza_id: str) -> None:
+        """Record ``stanza_id`` as OMEMO-protected on the wire for ``recipient_bare``.
+
+        decision-19 TARGET-scoped fail-closed (reviewer r11 F1, BLOCKING):
+        ``_omemo_chats`` is mutated only by INBOUND stanzas, while outbound
+        DMs encrypt OPPORTUNISTICALLY whenever the plugin is enabled — so
+        chat-level membership cannot tell whether a given SENT stanza went
+        out encrypted. This per-message set records exactly that, and
+        ``delete_message`` refuses a plaintext retraction when the resolved
+        target is in it (in addition to the chat-level check). Filled only
+        at the post-enqueue recording points of ENCRYPTED sends; bounded by
+        the ``_retractable_ids`` window — ids are discarded when they leave
+        the window (``_record_retractable_id`` eviction) or are retracted
+        (``delete_message`` doomed-ids invalidation).
+        """
+        self._omemo_sent_ids.setdefault(recipient_bare, set()).add(stanza_id)
+
+    def _record_enqueued_id(self, recipient_bare: str, stanza: Any, omemo: bool = False) -> None:
         """Record a successfully ENQUEUED stanza's id as the chat's last-sent id.
 
         PR #9 last blocking finding (review round 5): the id is written ONLY
@@ -1289,6 +1329,12 @@ class XMPPAdapter(BasePlatformAdapter):
         TASK-23: also records the id in ``_retractable_ids`` (via
         ``_record_retractable_id``, which bounds the per-chat window) so
         the stanza becomes retractable via XEP-0424 (``delete_message``).
+
+        ``omemo=True`` (decision-19 target scope, reviewer r11 F1): the
+        enqueued stanza went out OMEMO-ENCRYPTED, so its id is also recorded
+        in ``_omemo_sent_ids`` — ``delete_message`` then refuses a PLAINTEXT
+        retraction of it even when the chat is not in ``_omemo_chats``
+        (opportunistic DM encryption).
         """
         try:
             stanza_id = stanza["id"]
@@ -1306,6 +1352,10 @@ class XMPPAdapter(BasePlatformAdapter):
         # TASK-23: the enqueued stanza is now retractable via XEP-0424
         # (delete_message refuses any id not recorded here).
         self._record_retractable_id(recipient_bare, stanza_id)
+        if omemo:
+            # decision-19 target scope (reviewer r11 F1): an ENCRYPTED stanza
+            # id is recorded as OMEMO-protected on the wire.
+            self._record_omemo_sent_id(recipient_bare, stanza_id)
         self._correction_root.pop(recipient_bare, None)
         self._correction_fresh_id.pop(recipient_bare, None)
 
@@ -1419,7 +1469,10 @@ class XMPPAdapter(BasePlatformAdapter):
                             encrypted.send()
                             # Record the id only now: the chunk was successfully
                             # ENQUEUED (PR #9 round 5, enqueue-time semantics).
-                            self._record_enqueued_id(recipient_bare, encrypted)
+                            # omemo=True (decision-19 target scope, reviewer
+                            # r11 F1): the chunk went out OMEMO-encrypted, so
+                            # its id is recorded as OMEMO-protected.
+                            self._record_enqueued_id(recipient_bare, encrypted, omemo=True)
                             if i == 0 and reply_to and thread_plugin is not None:
                                 # TASK-22: threading is plaintext-path only —
                                 # this chunk went out OMEMO-encrypted, so it is
@@ -1719,7 +1772,10 @@ class XMPPAdapter(BasePlatformAdapter):
                     encrypted.send()
                     # Record the id only now: the stanza was successfully
                     # ENQUEUED (PR #9 round 5, enqueue-time semantics).
-                    self._record_enqueued_id(recipient_bare, encrypted)
+                    # omemo=True (decision-19 target scope, reviewer r11 F1):
+                    # the stanza went out OMEMO-encrypted, so its id is
+                    # recorded as OMEMO-protected.
+                    self._record_enqueued_id(recipient_bare, encrypted, omemo=True)
                     logger.info("XMPP: OMEMO %s sent to %s", kind_label, recipient.bare)
                     # Reviewer r7 F3: return the SAME id that was just recorded
                     # (record/return symmetry with the plaintext branch below).
@@ -2266,6 +2322,12 @@ class XMPPAdapter(BasePlatformAdapter):
             # record its fresh id as retractable (the gateway may hold it
             # via SendResult.message_id chaining).
             self._record_retractable_id(recipient_bare, new_id)
+            if sent_encrypted:
+                # decision-19 target scope (reviewer r11 F1): the correction
+                # went out OMEMO-encrypted — record its fresh id as
+                # OMEMO-protected so delete_message refuses a plaintext
+                # retraction of it.
+                self._record_omemo_sent_id(recipient_bare, new_id)
             # Record the correction chain: the next correction of this message
             # must keep targeting target_id (the original), whether the caller
             # passes the original id or this correction's fresh id.
@@ -2353,7 +2415,9 @@ class XMPPAdapter(BasePlatformAdapter):
           filled by ``_record_enqueued_id`` and ``edit_message`` at their
           post-enqueue recording points via ``_record_retractable_id``);
           any other id is refused so we never emit a retraction for a
-          message we do not own. Reviewer task23 F5: the per-chat window
+          message we do not own. Checked BEFORE the OMEMO gates (reviewer
+          r11 F3) so foreign ids keep this accurate diagnostic. Reviewer
+          task23 F5: the per-chat window
           is bounded to the last ``_RETRACTABLE_IDS_CAP`` ids, so an id
           older than the window is refused like any unknown id;
         * MUC rooms: a room retraction must reference the room-assigned
@@ -2364,12 +2428,18 @@ class XMPPAdapter(BasePlatformAdapter):
           until that mapping exists (fastfinge@c04530e guard kept —
           ``_last_sent_id`` / ``_retractable_ids`` track client-generated
           ids only, which is NOT sufficient for XEP-0424 in MUC);
-        * OMEMO-active chat (decision-19, accepted — OpenCode PR #15 comment
-          1690; partially replaces decision-17 §1): slixmpp-omemo cannot
+        * OMEMO target (decision-19, accepted — OpenCode PR #15 comment
+          1690; partially replaces decision-17 §1; TARGET-scoped since
+          reviewer r11 F1): slixmpp-omemo cannot
           encrypt body-less stanzas, so a retraction on an OMEMO target is
           refused fail-closed with an explicit warning (distinct from the
           decision-7 room-plaintext warning); the id stays in
-          ``_retractable_ids`` (no local modification, retry allowed);
+          ``_retractable_ids`` (no local modification, retry allowed).
+          The OMEMO scope is checked at TWO levels: the chat-level check
+          (``_omemo_chats``) AND the per-message check (``_omemo_sent_ids``
+          — the RESOLVED target message itself went out OMEMO-encrypted,
+          e.g. a bot-first DM encrypted opportunistically before any
+          inbound encrypted stanza marked the chat);
         * xep_0424 plugin unavailable;
         * session not ready (PR #12 comment 1649, B3): client presence is
           not session readiness — while a (re)connect is in flight slixmpp
@@ -2390,11 +2460,15 @@ class XMPPAdapter(BasePlatformAdapter):
         retraction stanza is BODY-LESS (no ``<body/>``, no fallback text),
         and slixmpp-omemo cannot encrypt body-less stanzas
         (``encrypt_message()`` returns None for them; twomemo SCE is
-        unimplemented) — so a retraction targeting an OMEMO-active chat
+        unimplemented) — so a retraction whose target is OMEMO-scoped
         CANNOT be OMEMO-protected and is REFUSED fail-closed (no stanza, no
         local modification, explicit warning; the id stays in
-        ``_retractable_ids`` so a retry can succeed if the chat ever leaves
-        OMEMO). No cleartext action is ever mixed into an OMEMO exchange.
+        ``_retractable_ids`` so a retry can succeed if the target ever
+        leaves OMEMO scope). The scope is TARGET-scoped (reviewer r11 F1):
+        an OMEMO-active chat (``_omemo_chats``) OR a target message that
+        itself went out OMEMO-encrypted (``_omemo_sent_ids``) — outbound
+        DMs encrypt opportunistically, independently of ``_omemo_chats``.
+        No cleartext action is ever mixed into an OMEMO exchange.
         Retractions in genuinely plaintext chats (decision-1 / decision-7)
         are unaffected: the stanza is built directly and never routed
         through the OMEMO encryption path.
@@ -2442,6 +2516,24 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return False
 
+        # Refuse unknown / foreign ids: only retract stanzas we sent. This
+        # ownership check runs BEFORE the decision-19 OMEMO gates (reviewer
+        # r11 F3) so foreign ids keep the accurate "not sent by this
+        # adapter" diagnostic instead of an OMEMO refusal.
+        if message_id not in self._retractable_ids.get(recipient_bare, ()):
+            logger.debug(
+                "XMPP: refusing retraction of id %s in %s (not sent by this adapter)",
+                message_id,
+                recipient_bare,
+            )
+            return False
+
+        # B1: emit the ORIGINAL id (XEP-0424 §5) — a correction fresh id
+        # resolves to its chain root, even after a more recent send. Resolved
+        # here, before the decision-19 gates, so the target-scoped gate below
+        # checks the same id the retraction stanza will emit.
+        retract_target = self._resolve_retraction_target(recipient_bare, message_id)
+
         # decision-19 fail-closed gate (accepted; OpenCode PR #15 comment
         # 1690; partially replaces decision-17 §1): a retraction targeting an
         # OMEMO-active chat is REFUSED — no stanza, no local modification
@@ -2460,10 +2552,22 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return False
 
-        # Refuse unknown / foreign ids: only retract stanzas we sent.
-        if message_id not in self._retractable_ids.get(recipient_bare, ()):
-            logger.debug(
-                "XMPP: refusing retraction of id %s in %s (not sent by this adapter)",
+        # decision-19 TARGET-scoped fail-closed gate (reviewer r11 F1,
+        # BLOCKING): _omemo_chats is mutated only by INBOUND stanzas, while
+        # outbound DMs encrypt OPPORTUNISTICALLY whenever the plugin is
+        # enabled — so a bot-first OMEMO-encrypted DM (or a message sent
+        # before any inbound encrypted stanza, or after a peer plaintext
+        # downgrade discarded the chat) is NOT covered by the chat-level gate
+        # above yet was recorded as retractable. Refuse when the RESOLVED
+        # target message itself went out OMEMO-encrypted: no stanza, no local
+        # modification (the id stays retractable), explicit decision-19
+        # warning.
+        if retract_target in self._omemo_sent_ids.get(recipient_bare, ()):
+            logger.warning(
+                "XMPP: refusing retraction of id %s in %s (target message was"
+                " sent OMEMO-encrypted; decision-19 fail-closed: no plaintext"
+                " retraction on an OMEMO target — body-less stanzas cannot be"
+                " OMEMO-encrypted)",
                 message_id,
                 recipient_bare,
             )
@@ -2477,14 +2581,11 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.warning("XMPP: xep_0424 plugin not available; retraction disabled")
             return False
 
-        # B1: emit the ORIGINAL id (XEP-0424 §5) — a correction fresh id
-        # resolves to its chain root, even after a more recent send.
-        retract_target = self._resolve_retraction_target(recipient_bare, message_id)
-
         try:
             # Body-less signaling stanza: built directly and sent plaintext —
-            # only reachable for genuinely plaintext chats (the decision-19
-            # gate above refuses OMEMO-active targets, fail-closed).
+            # only reachable for genuinely plaintext targets (the decision-19
+            # gates above refuse OMEMO-scoped targets — chat-level and
+            # per-message — fail-closed).
             msg = self.client.make_message(mto=recipient, mtype="chat")
             msg["id"] = self.client.new_id()
             msg["retract"]["id"] = retract_target
@@ -2527,6 +2628,12 @@ class XMPPAdapter(BasePlatformAdapter):
                 except (ValueError, KeyError):
                     pass
                 self._correction_root_of.pop(tracked_id, None)
+                # decision-19 target scope (reviewer r11 F1): a retracted id
+                # leaves the retractable window, so its per-message OMEMO
+                # protection record goes too.
+                omemo_sent = self._omemo_sent_ids.get(recipient_bare)
+                if omemo_sent is not None:
+                    omemo_sent.discard(tracked_id)
         # Close ONLY the retracted message's chain: clear the last-sent id
         # and the XEP-0308 correction-chain state when they belong to the
         # retracted message, so a following edit_message is refused (the
@@ -3341,6 +3448,23 @@ class XMPPAdapter(BasePlatformAdapter):
                         reply_to_text = quoted if quoted else None
             except Exception:
                 pass
+            # Origin gate (OpenCode PR #15 comment 1690, finding 1;
+            # decision-19, amending decision-18): on ANY stanza carrying an
+            # OMEMO payload the quote is dropped — after decryption the
+            # library retains the wire (unauthenticated) <reply/> +
+            # <fallback/> metadata, so the quoted text and its designating
+            # metadata are never both authenticated, whatever the sending
+            # device's trust level (decryption success + TRUSTED is NOT
+            # sufficient). Plaintext stanzas (no OMEMO payload) keep the
+            # quote extracted above. reply_to_message_id is kept (an id is
+            # not content). Evaluated BEFORE the aesgcm quote-span guard
+            # below (reviewer r11 F2): on an OMEMO stanza the fallback span
+            # indices were computed from the WIRE body, which is not the
+            # decrypted body the guard would scan — with the quote already
+            # nulled here, the guards below only ever run on a plaintext
+            # wire body whose indices match the fallback span.
+            if has_encrypted:
+                reply_to_text = None
             # XEP-0454 §3/§7: an aesgcm:// URL carries its AES-256-GCM key in
             # the URL fragment and must never reach the LLM through the reply
             # context. Two fail-closed guards (OpenCode PR #15 comment 1690,
@@ -3365,18 +3489,6 @@ class XMPPAdapter(BasePlatformAdapter):
                         if quote_start < match.end() and match.start() < quote_end:
                             reply_to_text = None
                             break
-            # Origin gate (OpenCode PR #15 comment 1690, finding 1;
-            # decision-19, amending decision-18): on ANY stanza carrying an
-            # OMEMO payload the quote is dropped — after decryption the
-            # library retains the wire (unauthenticated) <reply/> +
-            # <fallback/> metadata, so the quoted text and its designating
-            # metadata are never both authenticated, whatever the sending
-            # device's trust level (decryption success + TRUSTED is NOT
-            # sufficient). Plaintext stanzas (no OMEMO payload) keep the
-            # quote extracted above. reply_to_message_id is kept (an id is
-            # not content).
-            if has_encrypted:
-                reply_to_text = None
             # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
             # room-assigned stanza-id, never on the stanza id attribute;
             # without one the message cannot be replied to, so the override is
