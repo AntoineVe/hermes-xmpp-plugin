@@ -1301,9 +1301,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 #   plain stanza built here fed the attempt and was never
                 #   sent).
                 # The reply stanza itself is built by _make_reply_stanza()
-                # (no fallback argument — see its docstring for the rationale;
-                # decision-6/17 concern body-less signalling stanzas on OMEMO
-                # sessions, not reply payloads, so they are not cited here).
+                # (no fallback argument — see its docstring for the rationale).
                 thread_plugin = None
                 if i == 0 and reply_to:
                     thread_plugin = self._xep_0461_plugin()
@@ -1434,23 +1432,36 @@ class XMPPAdapter(BasePlatformAdapter):
         """Build one XEP-0461 reply stanza for ``chunk`` (TASK-22), or None
         when the xep_0461 plugin is unavailable.
 
-        Wraps the plugin's make_reply(): reply to = the resolved recipient,
-        reply id = ``reply_to``, mto/mbody/mtype passed through, and NO
-        fallback argument — no quoted fallback is prepended to the body,
-        matching the fastfinge reference (which also passes no fallback), so
-        the body stays clean for every client while XEP-0461-capable clients
-        render the thread from the <reply/> element (id/to only). Callers gate
-        on _xep_0461_plugin() first; with no await in between, this lookup
-        returns the same plugin. The caller sets the stanza id and records it
-        only after send() succeeded (PR #9 enqueue-time semantics).
+        Wraps the plugin's make_reply(): reply id = ``reply_to``,
+        mto/mbody/mtype passed through, and NO fallback argument — no quoted
+        fallback is prepended to the body, matching the fastfinge reference
+        (which also passes no fallback), so the body stays clean for every
+        client while XEP-0461-capable clients render the thread from the
+        <reply/> element. The optional <reply/> "to" author hint (slixmpp:
+        "Full JID of the quoted author") is kept for DMs — the chat partner
+        IS the quoted author, so it is the conversation JID — and OMITTED for
+        groupchat: there the conversation JID is the room, not the quoted
+        author (an occupant full JID we do not track for outbound sends), so
+        per XEP-0461 the optional hint is dropped and clients resolve the
+        replied-to message by id (orchestrator ruling, review r2 F2).
+        Callers gate on _xep_0461_plugin() first; with no await in between,
+        this lookup returns the same plugin. The caller sets the stanza id
+        and records it only after send() succeeded (PR #9 enqueue-time
+        semantics).
         """
         plugin = self._xep_0461_plugin()
         if plugin is None:
             return None
-        return plugin.make_reply(
+        stanza = plugin.make_reply(
             str(recipient), reply_to,
             mto=str(recipient), mbody=chunk, mtype=mtype,
         )
+        if mtype == "groupchat":
+            # Omit the optional "to" author hint (see docstring). Setting the
+            # interface to "" removes the attribute — slixmpp _set_attr
+            # semantics, probed against the .venv slixmpp 1.18.
+            stanza["reply"]["to"] = ""
+        return stanza
 
     async def send_voice(
         self,
@@ -3177,10 +3188,11 @@ class XMPPAdapter(BasePlatformAdapter):
             # fastfinge@7e627d9: the xep_0461 stanza plugin is optional, and
             # slixmpp auto-vivifies msg["reply"] even when no <reply/> element
             # is on the wire — presence is therefore checked on the raw XML.
-            # The <reply/> element itself carries no body (decision-6 /
-            # decision-17); the text is the QUOTED portion of the stanza body —
-            # the XEP-0428 fallback body (get_fallback_body()), i.e. the text
-            # of the REPLIED-TO message, which is what the hermes contract
+            # The <reply/> element carries no body of its own per XEP-0461
+            # (Reply.interfaces == {"id", "to"}); the text is the QUOTED
+            # portion of the stanza body — the XEP-0428 fallback body
+            # (get_fallback_body()), i.e. the text of the REPLIED-TO message,
+            # which is what the hermes contract
             # documents reply_to_text as (gateway/platforms/event.py) and what
             # the gateway renders as a 'Replying to:' pointer
             # (gateway/run_inbound.py). When the sender included no XEP-0428

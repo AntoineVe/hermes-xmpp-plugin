@@ -32,10 +32,11 @@ Pinned contract:
   (the reply's own new text) — an upstream semantic slip we do not port
   bug-for-bug (decision-2: we adapt);
 * outbound: send()'s reply_to is wired through _send_text(); ONLY the first
-  chunk threads, via the xep_0461 plugin's make_reply() (reply to = the
-  resolved recipient, reply id = reply_to, NO fallback/quoted text — the
-  <reply/> element carries only id/to per decision-6 / decision-17), and
-  ONLY on the plaintext emission path: a chunk emitted OMEMO-encrypted is
+  chunk threads, via the xep_0461 plugin's make_reply() (reply id = reply_to,
+  NO fallback/quoted text — per XEP-0461 the <reply/> element carries only
+  the id/to attributes, Reply.interfaces == {"id", "to"}; the optional to
+  author hint is omitted in groupchat and kept as the conversation JID in
+  DMs), and ONLY on the plaintext emission path: a chunk emitted OMEMO-encrypted is
   sent unthreaded (encrypt_message() clears the stanza payload;
   fastfinge's _send_encrypted does not thread either), while a chunk whose
   OMEMO attempt failed on a non-forced chat is threaded at its plaintext
@@ -138,6 +139,18 @@ class _Recorder:
         self.events.append(event)
 
 
+class _ReplyField(dict):
+    """Dict-like <reply/> field mirroring slixmpp _set_attr semantics:
+    setting an interface to '' or None REMOVES the attribute (probed against
+    the .venv slixmpp 1.18), so fake and real stanzas agree."""
+
+    def __setitem__(self, key, value):
+        if value is None or value == "":
+            self.pop(key, None)
+        else:
+            super().__setitem__(key, value)
+
+
 class _FakeStanza:
     """Stand-in for an outbound slixmpp Message stanza: records fields/send()."""
 
@@ -154,6 +167,12 @@ class _FakeStanza:
         self.fields[key] = value
 
     def __getitem__(self, key):
+        if key == "reply":
+            current = self.fields.get("reply")
+            if not isinstance(current, _ReplyField):
+                current = _ReplyField(current if isinstance(current, dict) else {})
+                self.fields["reply"] = current
+            return current
         return self.fields.setdefault(key, {})
 
     def set_to(self, jid):
@@ -214,9 +233,11 @@ class _FakeXep0461:
         )
         # Delegate to the client like real slixmpp make_reply() does
         # (self.xmpp.make_message(**msg_kwargs)) so the make_calls counter
-        # stays meaningful, then set the <reply/> element.
+        # stays meaningful, then set the <reply/> element via its interfaces
+        # (the _ReplyField wrapper mirrors slixmpp _set_attr semantics).
         stanza = self._client.make_message(**msg_kwargs)
-        stanza.fields["reply"] = {"to": reply_to, "id": reply_id}
+        stanza["reply"]["to"] = reply_to
+        stanza["reply"]["id"] = reply_id
         return stanza
 
 
@@ -397,8 +418,8 @@ def test_xep_0461_make_reply_wire_form_offline():
     (xep_0428 auto-loads as a dependency), and make_reply() must produce the
     wire form _send_text() relies on: a <reply to=... id=.../> child, the
     chunk as <body/>, and NO quoted fallback content (the adapter passes no
-    fallback argument — the <reply/> element carries only id/to, per
-    decision-6 / decision-17)."""
+    fallback argument — per XEP-0461 the <reply/> element carries only the
+    id/to attributes, Reply.interfaces == {"id", "to"})."""
     from slixmpp import ClientXMPP
 
     client = ClientXMPP("bot@example.com", "secret")
@@ -422,6 +443,35 @@ def test_xep_0461_make_reply_wire_form_offline():
     # No XEP-0428 fallback element and no quoted text prepended to the body.
     assert msg.xml.find(f"{{{FALLBACK_NS}}}fallback") is None
     assert "orig-123" not in (msg.get("body") or "")
+
+
+def test_make_reply_stanza_to_hint_groupchat_vs_dm_offline(adapter_factory):
+    """Real-slixmpp pin of review r2 F2: _make_reply_stanza() OMITS the
+    optional <reply/> 'to' author hint for groupchat sends (attribute
+    removed — probed against the .venv slixmpp 1.18 _set_attr semantics:
+    setting the interface to '' deletes the attribute) and KEEPS it for DMs,
+    where the chat partner is the quoted author."""
+    from slixmpp import ClientXMPP
+
+    inst = adapter_factory()
+    client = ClientXMPP("bot@example.com", "secret")
+    client.use_message_ids = True
+    client.register_plugin("xep_0030")
+    client.register_plugin("xep_0461")
+    inst.client = client
+
+    room_stanza = inst._make_reply_stanza(JID(ROOM), "room-msg-1", "hello", "groupchat")
+    room_reply = room_stanza.xml.find(f"{{{REPLY_NS}}}reply")
+    assert room_reply is not None
+    assert "to" not in room_reply.attrib, "groupchat reply must omit the optional to hint"
+    assert room_reply.get("id") == "room-msg-1"
+    assert room_stanza.get("body") == "hello"
+
+    dm_stanza = inst._make_reply_stanza(JID(DM_BARE), "orig-123", "hello", "chat")
+    dm_reply = dm_stanza.xml.find(f"{{{REPLY_NS}}}reply")
+    assert dm_reply is not None
+    assert dm_reply.get("to") == DM_BARE, "DM reply keeps the to hint (chat partner = quoted author)"
+    assert dm_reply.get("id") == "orig-123"
 
 
 def test_connect_registers_xep_0461_when_available(adapter_factory, monkeypatch):
@@ -585,6 +635,9 @@ def test_outbound_first_chunk_threads_later_chunks_plain(adapter_factory):
 
     assert len(inst.client.sent) == 2
     first, second = inst.client.sent
+    # F2: in DMs the optional to hint stays — the chat partner IS the quoted
+    # author, so the hint is the conversation JID.
+    assert first.fields["reply"]["to"] == DM_BARE
     assert first.fields.get("reply") == {"to": DM_BARE, "id": "orig-123"}
     assert first.fields.get("body") == chunk1
     assert "reply" not in second.fields
@@ -694,7 +747,6 @@ def test_outbound_room_first_chunk_threads_groupchat(adapter_factory):
 
     assert len(threads.calls) == 1, "exactly one chunk may thread"
     call = threads.calls[0]
-    assert call["reply_to"] == ROOM
     assert call["reply_id"] == "room-msg-1"
     assert call["kwargs"]["mto"] == ROOM
     assert call["kwargs"]["mbody"] == chunk1
@@ -703,7 +755,10 @@ def test_outbound_room_first_chunk_threads_groupchat(adapter_factory):
     assert len(inst.client.sent) == 2
     first, second = inst.client.sent
     assert first.mtype == "groupchat"
-    assert first.fields.get("reply") == {"to": ROOM, "id": "room-msg-1"}
+    # F2: in groupchat the optional <reply/> "to" author hint is OMITTED (the
+    # room JID is not the quoted author); clients resolve the reply by id.
+    assert "to" not in first.fields["reply"]
+    assert first.fields["reply"]["id"] == "room-msg-1"
     assert first.fields.get("body") == chunk1
     assert second.mtype == "groupchat"
     assert "reply" not in second.fields
