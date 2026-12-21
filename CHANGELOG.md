@@ -7,8 +7,9 @@
   processing (👀 on start, ✅/❌ on completion), ported from the fastfinge
   lineage (TASK-21); `XMPP_REACTIONS=false` disables them.
 - **XEP-0308 message editing (PR #9).** `edit_message` emits a Last Message
-  Correction against the adapter's own last-sent stanza id per chat, with the
-  correction marker verified in encrypted XML (TASK-24).
+  Correction targeting the original message id, emitted only on recorded
+  plaintext chains, and refused fail-closed on protected, unknown, or
+  OMEMO-required targets (decision-19).
 - **XEP-0424 message retraction (PR #12).** `delete_message` retracts the
   original id and closes the full correction chain, refusing while the OMEMO
   session is not ready (TASK-23, decision-17; §1 superseded on OMEMO targets
