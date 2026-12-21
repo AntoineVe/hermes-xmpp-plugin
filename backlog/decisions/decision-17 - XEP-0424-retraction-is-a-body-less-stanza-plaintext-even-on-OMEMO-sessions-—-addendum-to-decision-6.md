@@ -26,4 +26,4 @@ decision-6 enumere nommément XEP-0444 (reactions) et XEP-0333 (markers/chat-sta
 - Chiffrer la retraction via une enveloppe SCE (twomemo) : rejete, non implemente dans slixmpp-omemo.
 
 ## Suivi
-Propose par le reviewer de TASK-23 (finding F1) le 2026-12-20. En attente d'acceptation par AntoineVe. Revoir si slixmpp-omemo implemente le chiffrement des stanzas sans body (SCE/twomemo).
+Propose par le reviewer de TASK-23 (finding F1) le 2026-12-20. Accepte par AntoineVe le 2026-12-20. Revoir si slixmpp-omemo implemente le chiffrement des stanzas sans body (SCE/twomemo).
