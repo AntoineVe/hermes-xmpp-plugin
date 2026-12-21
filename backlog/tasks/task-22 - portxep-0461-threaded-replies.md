@@ -1,13 +1,13 @@
 ---
 id: TASK-22
 title: 'port(xep-0461): threaded replies'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T18:57:13Z'
+updated_date: '2026-12-21T21:38:49Z'
 field_updated_at:
-  status: '2026-12-21T10:15:46.473Z'
-  content: '2026-12-21T18:57:13.364Z'
+  status: '2026-12-21T21:38:49.525Z'
+  content: '2026-12-21T21:38:49.526Z'
 labels:
   - reconciliation
   - pr-draft
@@ -19,6 +19,9 @@ workflow_history:
   - at: '2026-12-21T10:15:46Z'
     from: To Do
     status: In Progress
+  - at: '2026-12-21T21:38:49Z'
+    from: In Progress
+    status: Done
 ---
 
 ## Description
@@ -78,6 +81,8 @@ REVIEW R13 RECORD (OpenCode PR #15 comments 1701/1702/1703, implemented in commi
 REVIEW R13-POLISH / R14 RECORD (polish commit dc5261f on top of 634c285: single _THREAD_BROKEN_OMEMO_WARNING constant, single hoisted source_body read, 2 new tests, README scoping): reviewer r14 APPROVED 0 blocking / 4 non-blocking doc-only; verifier r14 VERIFIED — 241 tests passed, ruff clean. NO MERGE — owner instruction.
 
 REVIEW D20-REBASE RECORD (follow-up branch rebased onto new PR #15 head ad0c85c, OpenCode commits 6fb5b1c, 5d7979a, ad0c85c): only the aesgcm trailing-delimiter preservation + tests and the README decision-20 citation were ported as a new commit; the typed OMEMOActionRefusedError/callback idea from the Vibe follow-up branch was NOT ported per OpenCode PR #15 comment 1708 (do not port without agreement on the contract); suite 296+ tests passed at the new head ad0c85c; decision-20 was flipped to accepted after PR #15 merged into main as 1df6a39 (see decision-20); NO MERGE. Status head reference updated: dc5261f -> ad0c85c.
+
+CLOSING NOTE (2026-12-21, planner on behalf of orchestrator): PR #15 merged into main as 1df6a39 (branch port/xep-0461-threads), follow-up PR #20 merged as f6d8ad2, decision-18/19/20 accepted, release v2.1.0 prepared in PR #22 (branch release/v2.1.0, runbook doc-4), NO further merge action pending from the harness — merge was the owner call and is done.
 <!-- SECTION:NOTES:END -->
 
 ## Comments
