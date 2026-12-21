@@ -1,12 +1,13 @@
 ---
 id: TASK-23
 title: 'port(xep-0424): message retraction'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T00:43:40Z'
+updated_date: '2026-12-21T00:47:04Z'
 field_updated_at:
-  content: '2026-12-21T00:43:40.120Z'
+  content: '2026-12-21T00:47:04.090Z'
+  status: '2026-12-21T00:47:04.090Z'
 labels:
   - reconciliation
   - pr-draft
@@ -14,6 +15,11 @@ dependencies: []
 priority: medium
 type: feature
 ordinal: 7000
+workflow_history:
+  - at: '2026-12-21T00:47:04Z'
+    from: In Progress
+    status: Done
+    checked: {ac: [1, 2, 3, 4]}
 ---
 
 ## Description
@@ -24,10 +30,10 @@ Reconciliation program per decision-2 (accepted 2026-12-20), port B3 of 4 FROM f
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Local branch port/xep-0424-retraction exists on our lineage with the XEP-0424 retraction implementation and its tests
-- [ ] #2 Test suite green on our lineage (hermes-xmpp-plugin)
-- [ ] #3 PR body drafted in the task notes
-- [ ] #4 Nothing pushed and no PR opened without explicit approval of AntoineVe
+- [x] #1 Local branch port/xep-0424-retraction exists on our lineage with the XEP-0424 retraction implementation and its tests
+- [x] #2 Test suite green on our lineage (hermes-xmpp-plugin)
+- [x] #3 PR body drafted in the task notes
+- [x] #4 Nothing pushed and no PR opened without explicit approval of AntoineVe
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -80,4 +86,6 @@ Review fix round 1 (reviewer task23 findings F2-F5, non-blocking; F1 handled sep
 Review fix round 2 (PR #12 review comment 1649, OpenCode; 3 blocking + 1 doc non-blocking). B1: delete_message now emits the ORIGINAL message id per XEP-0424 section 5 — a correction fresh id resolves to its chain root via the new per-id _correction_root_of mapping (written by edit_message at its post-enqueue recording point; pruned on window eviction in _record_retractable_id and on retraction), so resolution survives a newer send that pops the singleton _correction_root/_correction_fresh_id; the test test_correction_fresh_id_is_retractable was updated (it pinned the wrong fresh id) and now pins the emitted value on the wire. B2: on success ALL ids associated with the retracted message (the original AND every correction fresh id resolving to it) are discarded from _retractable_ids and only that message chain is closed (_last_sent_id/_correction_root/_correction_fresh_id cleared when they belong to the retracted message; other chains stay intact); on failure everything is preserved. B3: new _session_ready() gate replaces the client-presence check — requires the adapter connected state (is_connected) AND the session_start event for the current client AND the slixmpp _session_started flag when exposed (slixmpp XMLStream.send parks stanzas in __queued_stanzas until session_start; on a client that a reconnect replaces, a parked retraction would be lost while delete_message returned True); the refusal returns False WITHOUT consuming the id (it stays in _retractable_ids for the retry). Doc: delete_message docstring and README OMEMO clause now cite decision-17 (accepted, addendum to decision-6) and drop the pending-owner-confirmation wording. Tests: 6 new in tests/test_retraction.py (correction fresh id after newer send emits original; original after newer unrelated send emits original with the newer chain intact; retract original invalidates correction ids and edit is refused; failed retraction preserves the full chain; not-ready refusal keeps the id retractable then retry succeeds; mid-reconnect refusal preserves the id then retry succeeds). Validation: .venv/bin/python -m pytest tests -q -> 172 passed (166 baseline + 6 new), 0 skipped; ruff check . -> clean. Committed on top of 33971d4 on port/xep-0424-retraction; NOT pushed, no PR merge, main untouched (AC#4). ACs stay unchecked, status stays In Progress.
 
 Review fix round 3 (PR #12 comment 1652, owner-relecture follow-ups, NON-BLOCKING): N1 — refreshed the Drafted PR body (AC#3) block to the current state (XEP-0334 store hint citation, namespace urn:xmpp:message-retract:1, decision-17 accepted addendum to decision-6, B1/B2/B3 from comment 1649 included, commits 78410d8..1c90ef8 + this fix commit, review/verification status; counts 172 passed / 19 retraction tests at reviewed head 1c90ef8, 177 passed / 24 retraction tests with this round). N2 — added 5 eviction edge-case tests to tests/test_retraction.py for the _retractable_ids window (cap _RETRACTABLE_IDS_CAP=50): (a) exactly at CAP all ids retractable, CAP+1th send evicts the OLDEST and only it; (b) retraction of an evicted id refused (False), nothing on wire; (c) eviction of a correction fresh id prunes _correction_root_of consistently (no dangling mapping, resolution falls back to the id itself, retraction refused); (d) retraction of the newest id at a full window succeeds, window shrinks to CAP-1; (e) 2*CAP sends, window length stays equal to CAP. Validation: .venv/bin/python -m pytest tests -q -> 177 passed (172 + 5 new), 0 skipped; ruff check . -> clean. Committed on top of 1c90ef8 on port/xep-0424-retraction; NOT pushed, no merge, main untouched (AC#4). ACs stay unchecked, status stays In Progress.
+
+CLOSURE NOTE (2026-12-21): merged via PR #12 (branch port/xep-0424-retraction, 7 commits, head 228bcc9 = current main) with explicit owner approval. Suite 177 passed / ruff clean; reviewer APPROVED 0 findings (r1-r4); verifier VERIFIED; decision-17 accepted (XEP-0424 plaintext on OMEMO, addendum decision-6). 3 review blockers from PR #12 comment 1649 fixed: original-id retraction per XEP-0424 section 5, full chain invalidation, _session_ready gate. AC#4 satisfied: push/PR done WITH explicit owner approval (2026-12-21).
 <!-- SECTION:NOTES:END -->
