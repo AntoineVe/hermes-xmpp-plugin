@@ -68,6 +68,16 @@ Pinned contract:
   everything is preserved; and the retraction is refused while the session
   is not ready (slixmpp would park the stanza on a client that a reconnect
   replaces), WITHOUT consuming the id so the caller's retry can succeed.
+* review round 3 (PR #12 comment 1652 follow-ups): eviction edge cases of
+  the bounded window — at exactly CAP sends every id is still retractable
+  and the CAP+1th send evicts the OLDEST id and only it; an evicted id is
+  refused (False, nothing on the wire) and the refusal does not re-record
+  it; evicting a CORRECTION fresh id prunes its ``_correction_root_of``
+  mapping at the same point (no dangling mapping — resolving the evicted id
+  falls back to the id itself and the retraction is refused); retracting
+  the NEWEST id with the window exactly full succeeds and shrinks the
+  window to CAP-1; and after 2*CAP sends the window length stays exactly
+  CAP (it holds precisely the last CAP ids, in send order).
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
 Hermes core source onto sys.path only for that interpreter). Under any other
@@ -923,3 +933,171 @@ def test_retraction_refused_mid_reconnect_id_preserved(adapter_factory):
     stanza = inst.client.sent[-1]
     retracts = _retract_elements(stanza)
     assert len(retracts) == 1 and retracts[0].get("id") == target_id
+
+
+def test_window_exactly_at_cap_all_retractable_then_oldest_only_evicted(adapter_factory):
+    """PR #12 comment 1652 follow-up (a): at EXACTLY
+    ``_RETRACTABLE_IDS_CAP`` sends every id is still in the per-chat window
+    (membership in ``_retractable_ids`` is the exact gate ``delete_message``
+    checks, so all CAP ids are retractable); the CAP+1th send evicts the
+    OLDEST id and ONLY it — every other id stays in the window and the
+    window length stays CAP.
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    ids = []
+    for i in range(cap):
+        result = _run(inst.send(DM_BARE, f"message {i}"))
+        assert result.success is True, f"send {i} failed: {result.error}"
+        ids.append(inst._last_sent_id[DM_BARE])
+
+    window = inst._retractable_ids[DM_BARE]
+    assert len(window) == cap
+    assert all(tracked_id in window for tracked_id in ids), (
+        "at exactly CAP sends every id must still be retractable"
+    )
+
+    # The CAP+1th send evicts the OLDEST id and only it.
+    result = _run(inst.send(DM_BARE, "message cap"))
+    assert result.success is True, f"CAP+1th send failed: {result.error}"
+    ids.append(inst._last_sent_id[DM_BARE])
+    assert len(window) == cap, "the window length must stay capped"
+    assert ids[0] not in window, "the CAP+1th send must evict the oldest id"
+    assert all(tracked_id in window for tracked_id in ids[1:]), (
+        "only the oldest id may be evicted"
+    )
+
+
+def test_retract_evicted_id_refused_nothing_on_wire(adapter_factory):
+    """PR #12 comment 1652 follow-up (b): an id that fell out of the bounded
+    window is refused like any unknown id — ``delete_message`` returns
+    False, NOTHING is emitted on the wire, and the refusal does not
+    re-record the id (it stays evicted).
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    ids = []
+    for i in range(cap + 1):
+        result = _run(inst.send(DM_BARE, f"message {i}"))
+        assert result.success is True, f"send {i} failed: {result.error}"
+        ids.append(inst._last_sent_id[DM_BARE])
+
+    evicted_id = ids[0]
+    window = inst._retractable_ids[DM_BARE]
+    assert evicted_id not in window, "the oldest id must have been evicted"
+
+    sent_before = len(inst.client.sent)
+    assert _run(inst.delete_message(DM_BARE, evicted_id)) is False
+    assert len(inst.client.sent) == sent_before, "the refusal must emit nothing"
+    assert evicted_id not in window, "a refusal must not re-record the id"
+
+
+def test_eviction_of_correction_fresh_id_prunes_correction_root_of(adapter_factory):
+    """PR #12 comment 1652 follow-up (c): when a CORRECTION fresh id is
+    evicted from the window, ``_record_retractable_id`` prunes its
+    ``_correction_root_of`` mapping at the same point — no dangling mapping
+    is left behind. Pinned intended behavior for the evicted id: resolving
+    it falls back SAFELY to the id itself (the singleton chain state was
+    popped by the newer sends) and ``delete_message`` refuses it (False,
+    nothing on the wire) because it is no longer in the window.
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    result = _run(inst.send(DM_BARE, "original"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    original_id = inst._last_sent_id[DM_BARE]
+    result = _run(inst.edit_message(DM_BARE, original_id, "edited"))
+    assert result.success is True, f"correction failed: {result.error}"
+    fresh_id = result.message_id
+    assert fresh_id and fresh_id != original_id
+    assert inst._correction_root_of.get(fresh_id) == original_id
+
+    # Fill the window past the cap so BOTH the original id and the
+    # correction fresh id are evicted (the fresh id goes last, as the oldest
+    # remaining entry once the original id has fallen out).
+    for i in range(cap):
+        result = _run(inst.send(DM_BARE, f"filler {i}"))
+        assert result.success is True, f"filler send {i} failed: {result.error}"
+
+    window = inst._retractable_ids[DM_BARE]
+    assert len(window) == cap
+    assert fresh_id not in window and original_id not in window
+    # No dangling mapping: the eviction pruned the fresh id's root entry.
+    assert fresh_id not in inst._correction_root_of
+    # Safe fallback: resolution returns the id itself (no root to emit)...
+    assert inst._resolve_retraction_target(DM_BARE, fresh_id) == fresh_id
+    # ...and the retraction itself is refused, nothing on the wire.
+    sent_before = len(inst.client.sent)
+    assert _run(inst.delete_message(DM_BARE, fresh_id)) is False
+    assert len(inst.client.sent) == sent_before, "the refusal must emit nothing"
+
+
+def test_retract_newest_id_right_at_full_window_boundary(adapter_factory):
+    """PR #12 comment 1652 follow-up (d): boundary retraction — with the
+    window exactly FULL (CAP ids), retracting the NEWEST id succeeds: one
+    retraction stanza targeting that id goes out, the id leaves the window
+    (length CAP-1) and every other id stays retractable; the retraction
+    stanza itself is never recorded in the window.
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    ids = []
+    for i in range(cap):
+        result = _run(inst.send(DM_BARE, f"message {i}"))
+        assert result.success is True, f"send {i} failed: {result.error}"
+        ids.append(inst._last_sent_id[DM_BARE])
+
+    window = inst._retractable_ids[DM_BARE]
+    assert len(window) == cap, "the window must be exactly full"
+    newest_id = ids[-1]
+
+    assert _run(inst.delete_message(DM_BARE, newest_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == newest_id
+    assert len(window) == cap - 1, "the retracted id must leave the window"
+    assert newest_id not in window
+    assert all(tracked_id in window for tracked_id in ids[:-1]), (
+        "the other ids must stay retractable"
+    )
+
+
+def test_double_eviction_stress_window_stays_capped(adapter_factory):
+    """PR #12 comment 1652 follow-up (e): double-eviction stress — after
+    2*CAP sends the window length stays EXACTLY CAP and holds precisely the
+    last CAP ids in send order (the first CAP ids are all evicted).
+    """
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    ids = []
+    for i in range(2 * cap):
+        result = _run(inst.send(DM_BARE, f"message {i}"))
+        assert result.success is True, f"send {i} failed: {result.error}"
+        ids.append(inst._last_sent_id[DM_BARE])
+
+    window = inst._retractable_ids[DM_BARE]
+    assert len(window) == cap, "the window length must stay == CAP"
+    assert list(window) == ids[cap:], (
+        "the window must hold exactly the last CAP ids, in send order"
+    )
+    assert all(tracked_id not in window for tracked_id in ids[:cap])
