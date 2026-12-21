@@ -2173,14 +2173,15 @@ class XMPPAdapter(BasePlatformAdapter):
                     elif force_omemo:
                         logger.error(
                             "XMPP: OMEMO correction required for %s but failed; "
-                            "not falling back to plaintext",
+                            "not falling back to plaintext (decision-19 fail-closed)",
                             recipient,
                         )
                         return SendResult(success=False, error="OMEMO encryption required but failed")
                 except Exception as exc:
                     if force_omemo:
                         logger.error(
-                            "XMPP: OMEMO correction required for %s but failed: %s",
+                            "XMPP: OMEMO correction required for %s but failed"
+                            " (decision-19 fail-closed): %s",
                             recipient,
                             exc,
                         )
@@ -2195,7 +2196,8 @@ class XMPPAdapter(BasePlatformAdapter):
                     # (plugin unavailable or encryption not attempted): fail
                     # closed, never a silent plaintext correction.
                     logger.error(
-                        "XMPP: OMEMO correction required for %s but no encrypted stanza produced",
+                        "XMPP: OMEMO correction required for %s but no encrypted"
+                        " stanza produced (decision-19 fail-closed)",
                         recipient,
                     )
                     return SendResult(
@@ -2233,7 +2235,8 @@ class XMPPAdapter(BasePlatformAdapter):
                 if self._omemo_required(recipient_bare, is_room_now):
                     logger.error(
                         "XMPP: OMEMO correction required for %s but no encrypted "
-                        "stanza was produced; refusing the plaintext fallback",
+                        "stanza was produced; refusing the plaintext fallback"
+                        " (decision-19 fail-closed)",
                         recipient,
                     )
                     return SendResult(
@@ -2361,6 +2364,12 @@ class XMPPAdapter(BasePlatformAdapter):
           until that mapping exists (fastfinge@c04530e guard kept —
           ``_last_sent_id`` / ``_retractable_ids`` track client-generated
           ids only, which is NOT sufficient for XEP-0424 in MUC);
+        * OMEMO-active chat (decision-19, accepted — OpenCode PR #15 comment
+          1690; partially replaces decision-17 §1): slixmpp-omemo cannot
+          encrypt body-less stanzas, so a retraction on an OMEMO target is
+          refused fail-closed with an explicit warning (distinct from the
+          decision-7 room-plaintext warning); the id stays in
+          ``_retractable_ids`` (no local modification, retry allowed);
         * xep_0424 plugin unavailable;
         * session not ready (PR #12 comment 1649, B3): client presence is
           not session readiness — while a (re)connect is in flight slixmpp
@@ -2376,16 +2385,19 @@ class XMPPAdapter(BasePlatformAdapter):
         correction fresh id retracts its chain root, even after a more
         recent send; any other id is emitted as given.
 
-        OMEMO policy (decision-17, accepted — addendum to decision-6 /
-        decision-1): the retraction stanza is BODY-LESS (no ``<body/>``, no
-        fallback text), so it is sent PLAINTEXT even on OMEMO-active DMs —
-        there is nothing to encrypt and slixmpp-omemo cannot encrypt
-        body-less stanzas (``encrypt_message()`` returns None for them).
-        decision-17 settles explicitly what decision-6's item 2 states
-        generally: decision-1's fail-closed gate covers message BODIES
-        only; body-less signaling stanzas are outside its perimeter. The
-        stanza is built directly and never routed through the OMEMO
-        encryption path.
+        OMEMO policy (decision-19, accepted — OpenCode PR #15 comment 1690;
+        partially replaces decision-17 §1 / decision-6 item 2): the
+        retraction stanza is BODY-LESS (no ``<body/>``, no fallback text),
+        and slixmpp-omemo cannot encrypt body-less stanzas
+        (``encrypt_message()`` returns None for them; twomemo SCE is
+        unimplemented) — so a retraction targeting an OMEMO-active chat
+        CANNOT be OMEMO-protected and is REFUSED fail-closed (no stanza, no
+        local modification, explicit warning; the id stays in
+        ``_retractable_ids`` so a retry can succeed if the chat ever leaves
+        OMEMO). No cleartext action is ever mixed into an OMEMO exchange.
+        Retractions in genuinely plaintext chats (decision-1 / decision-7)
+        are unaffected: the stanza is built directly and never routed
+        through the OMEMO encryption path.
 
         On success (PR #12 comment 1649, B2) ALL ids associated with the
         retracted message are invalidated — the original AND every
@@ -2430,6 +2442,24 @@ class XMPPAdapter(BasePlatformAdapter):
             )
             return False
 
+        # decision-19 fail-closed gate (accepted; OpenCode PR #15 comment
+        # 1690; partially replaces decision-17 §1): a retraction targeting an
+        # OMEMO-active chat is REFUSED — no stanza, no local modification
+        # (the id stays in _retractable_ids so a retry can succeed if the
+        # chat ever leaves OMEMO), explicit warning distinct from the
+        # decision-7 room-plaintext warning. slixmpp-omemo cannot encrypt
+        # body-less stanzas, so the retraction cannot be OMEMO-protected and
+        # must never go out plaintext.
+        if self.omemo_enabled and recipient_bare in self._omemo_chats:
+            logger.warning(
+                "XMPP: refusing retraction of id %s in %s (OMEMO-active chat;"
+                " decision-19 fail-closed: no plaintext retraction on an OMEMO"
+                " target — body-less stanzas cannot be OMEMO-encrypted)",
+                message_id,
+                recipient_bare,
+            )
+            return False
+
         # Refuse unknown / foreign ids: only retract stanzas we sent.
         if message_id not in self._retractable_ids.get(recipient_bare, ()):
             logger.debug(
@@ -2452,9 +2482,9 @@ class XMPPAdapter(BasePlatformAdapter):
         retract_target = self._resolve_retraction_target(recipient_bare, message_id)
 
         try:
-            # Body-less signaling stanza (decision-17 / decision-6): built
-            # directly, sent PLAINTEXT even on OMEMO-active DMs (nothing to
-            # encrypt).
+            # Body-less signaling stanza: built directly and sent plaintext —
+            # only reachable for genuinely plaintext chats (the decision-19
+            # gate above refuses OMEMO-active targets, fail-closed).
             msg = self.client.make_message(mto=recipient, mtype="chat")
             msg["id"] = self.client.new_id()
             msg["retract"]["id"] = retract_target
@@ -3406,6 +3436,7 @@ class XMPPAdapter(BasePlatformAdapter):
                     is_groupchat=is_groupchat,
                     sender_full=sender_full,
                     sender_bare=sender_bare,
+                    encrypted=has_encrypted,
                 )
 
             logger.debug("XMPP: about to handle_message event text=%r type=%s", display_text, msg_type)
@@ -3515,6 +3546,7 @@ class XMPPAdapter(BasePlatformAdapter):
         is_groupchat: bool,
         sender_full: JID,
         sender_bare: str,
+        encrypted: bool,
     ) -> None:
         """Attach the XEP-0444 reaction routing to the inbound event (PR #1 B1/B2/B4/B5, final review P1).
 
@@ -3551,6 +3583,16 @@ class XMPPAdapter(BasePlatformAdapter):
         DMs as chat to the sender bare JID; a PRIVATE room message (chat-type
         stanza from room/nick) reacts as chat to the occupant FULL JID,
         never as public groupchat.
+
+        ``encrypted`` (decision-19, accepted; OpenCode PR #15 comment 1690):
+        whether the TARGET stanza carries an OMEMO payload (the
+        _on_message() ``has_encrypted`` flag) — i.e. whether the message
+        being reacted to is OMEMO-protected. _send_reaction() refuses the
+        reaction fail-closed when this is True (no plaintext action on an
+        OMEMO target); it is recorded on the route because the chat-level
+        OMEMO requirement (_omemo_chats / XMPP_ROOM_OMEMO) alone does not
+        cover every OMEMO-carrying target (e.g. an OMEMO payload received
+        while OMEMO is disabled, or in a plaintext-default room).
         """
         if not self._reactions_enabled():
             return
@@ -3574,6 +3616,7 @@ class XMPPAdapter(BasePlatformAdapter):
                 "target_id": stanza_id,
                 "mtype": "groupchat",
                 "to": room_bare,
+                "encrypted": encrypted,
             }
         elif self._is_room(sender_bare) and sender_full.resource:
             # Private room message (MUC PM): chat-type stanza from a room
@@ -3582,12 +3625,14 @@ class XMPPAdapter(BasePlatformAdapter):
                 "target_id": origin_id or message_id,
                 "mtype": "chat",
                 "to": str(sender_full),
+                "encrypted": encrypted,
             }
         else:
             info = {
                 "target_id": origin_id or message_id,
                 "mtype": "chat",
                 "to": sender_bare,
+                "encrypted": encrypted,
             }
         event._xmpp_reaction_route = info
 
@@ -3595,13 +3640,13 @@ class XMPPAdapter(BasePlatformAdapter):
         """Send one XEP-0444 reaction stanza using the route captured on the event.
 
         ``route`` is the dict attached by _capture_reaction_route() —
-        {"target_id": str|None, "mtype": "chat"|"groupchat", "to": str} —
-        or None. FAIL CLOSED (PR #1 counter-review B4): with no route, or a
-        route whose target_id is None (room message with no room-assigned
-        XEP-0359 stanza-id, XEP-0444 §4.2), NOTHING is emitted. There is
-        deliberately NO bare-JID fallback: re-deriving the destination from
-        chat_id would turn a reaction to a MUC private message into a public
-        groupchat reaction — a confidentiality leak.
+        {"target_id": str|None, "mtype": "chat"|"groupchat", "to": str,
+        "encrypted": bool} — or None. FAIL CLOSED (PR #1 counter-review B4):
+        with no route, or a route whose target_id is None (room message with
+        no room-assigned XEP-0359 stanza-id, XEP-0444 §4.2), NOTHING is
+        emitted. There is deliberately NO bare-JID fallback: re-deriving the
+        destination from chat_id would turn a reaction to a MUC private
+        message into a public groupchat reaction — a confidentiality leak.
 
         Returns True when the stanza went out. Adapted from fastfinge
         7021d58: the stanza type MUST be "chat" or "groupchat" (XEP-0444 §4 —
@@ -3624,15 +3669,22 @@ class XMPPAdapter(BasePlatformAdapter):
         private room messages react as chat to the occupant full JID, never
         as public groupchat.
 
-        OMEMO decision (decision-1/decision-6, explicit): reaction stanzas
-        stay PLAINTEXT even on OMEMO-active DMs. They carry no message body,
-        and slixmpp-omemo's encrypt_message() returns None for body-less
-        stanzas (oldmemo encrypts only the body; twomemo SCE is not
-        implemented), so there is nothing to encrypt — failing closed would
-        silence reactions on every OMEMO DM. This matches the existing
-        plaintext _send_displayed_marker precedent (XEP-0333 markers are
-        standalone metadata too). Rooms are plaintext by default per
-        decision-1 anyway.
+        OMEMO policy (decision-19, accepted — OpenCode PR #15 comment 1690;
+        partially replaces decision-6 items 1-2): a reaction targeting an
+        OMEMO-protected message is REFUSED fail-closed — NO stanza, NO state
+        change, an explicit warning (distinct from the decision-7
+        room-plaintext warning: this is a refusal, not an assumed plaintext
+        choice), and the session/reception of following messages is
+        unaffected. Reaction stanzas carry no message body, and
+        slixmpp-omemo's encrypt_message() returns None for body-less stanzas
+        (oldmemo encrypts only the body; twomemo SCE is not implemented),
+        so the action CANNOT be OMEMO-protected and must never go out
+        plaintext (no cleartext/OMEMO mixing). The refusal fires when the
+        route's ``encrypted`` flag is True (the target stanza carries an
+        OMEMO payload) OR the destination chat is OMEMO-required
+        (_omemo_required: OMEMO-active DM, or a room opted in via
+        XMPP_ROOM_OMEMO=true). Genuinely plaintext targets are unaffected:
+        plaintext rooms (decision-1) and non-OMEMO DMs keep reacting.
         """
         plugin = self._xep_0444_plugin()
         if plugin is None:
@@ -3646,6 +3698,21 @@ class XMPPAdapter(BasePlatformAdapter):
         mtype = route["mtype"]
         recipient = JID(route["to"])
         reaction_target = route["target_id"]
+        # decision-19 fail-closed gate (see docstring): refuse the reaction
+        # when the target message is OMEMO-protected — no stanza, no state
+        # change, explicit warning.
+        recipient_bare = str(recipient.bare)
+        is_room = mtype == "groupchat" and self._is_room(recipient_bare)
+        if route.get("encrypted") or self._omemo_required(recipient_bare, is_room):
+            logger.warning(
+                "XMPP: refusing reaction %r to %s (target %s): the target message is"
+                " OMEMO-protected and body-less reaction stanzas cannot be"
+                " OMEMO-encrypted — no plaintext send (decision-19 fail-closed)",
+                reactions,
+                recipient_bare,
+                reaction_target,
+            )
+            return False
         try:
             msg = self.client.make_message(mto=recipient, mtype=mtype)
             msg["id"] = self.client.new_id()

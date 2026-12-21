@@ -1,7 +1,8 @@
 """GREEN pinning tests for backlog TASK-23 (XEP-0424 message retraction).
 
 Covers the reconciled ``delete_message`` (adapter.py) on the decision-1 /
-decision-6 OMEMO policy, ported from fastfinge@314dde3 (delete_message half)
+decision-19 OMEMO policy (decision-19 partially replaces decision-17 §1 /
+decision-6 item 2), ported from fastfinge@314dde3 (delete_message half)
 and fastfinge@c04530e (MUC guard) — port B3 of the reconciliation program
 (decision-2), re-expressed on our lineage (histories disjoint, decision-4).
 NOTE: fastfinge@d8390a7 (reference clone) contains NO XEP-0424 tests (its
@@ -22,14 +23,16 @@ Pinned contract:
   envelope mentioned ``urn:xmpp:message-retract:0`` (the pre-final draft
   namespace); that is NOT what our slixmpp emits and is flagged in the
   TASK-23 notes;
-* decision-6 / decision-1: the retraction stanza is body-less, so it is
-  sent PLAINTEXT even on OMEMO-active DMs — zero ``encrypt_message`` calls,
-  no OMEMO payload on the wire (nothing to encrypt; slixmpp-omemo cannot
-  encrypt body-less stanzas). decision-6's enumeration names XEP-0444/0333
-  explicitly; its stated rationale (item 2: body-less signaling stanzas are
-  outside decision-1's fail-closed perimeter, which covers BODIES only)
-  covers the retraction — flagged in the TASK-23 notes for owner
-  confirmation;
+* decision-19 (accepted — OpenCode PR #15 comment 1690; partially replaces
+  decision-17 §1 / decision-6 item 2): the retraction stanza is body-less
+  and slixmpp-omemo cannot encrypt body-less stanzas, so a retraction
+  targeting an OMEMO-active DM is REFUSED fail-closed — zero
+  ``encrypt_message`` calls, NOTHING on the wire, an explicit warning, and
+  the id stays in ``_retractable_ids`` (no local modification, retry
+  allowed). No cleartext action is mixed into an OMEMO exchange; retractions
+  in genuinely plaintext DMs (decision-1 / decision-7) are unaffected and go
+  out plaintext, built directly and never routed through the OMEMO
+  encryption path;
 * MUC guard (fastfinge@c04530e kept): a room retraction returns False and
   emits NOTHING, even for an id we sent — XEP-0424 §5.1 requires the
   room-assigned XEP-0359 ``<stanza-id>``, and we track only
@@ -86,6 +89,7 @@ interpreter (e.g. system python3) this module skips cleanly. Async tests use
 """
 
 import asyncio
+import logging
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -121,7 +125,6 @@ OTHER_BARE = "bob@example.com"
 # The pre-final draft used ...:0 — see the module docstring.
 RETRACT_NS = "urn:xmpp:message-retract:1"
 CORRECT_REPLACE = ".//{urn:xmpp:message-correct:0}replace"
-OMEMO2_ENCRYPTED = ".//{urn:xmpp:omemo:2}encrypted"
 
 # Generic outer body the real slixmpp-omemo encrypt_message sets on the
 # encrypted stanza (mirrors tests/test_edit_corrections.py).
@@ -326,8 +329,9 @@ class _FakeMucClient(_FakeClient):
 class _FakeOmemo:
     """Stand-in for the slixmpp-omemo plugin (xep_0384).
 
-    Counts ``encrypt_message`` calls (the decision-6 pin: a retraction must
-    add ZERO) and mirrors the real ``encrypt_message`` for the "encrypted"
+    Counts ``encrypt_message`` calls (the decision-19 pin: a retraction on
+    an OMEMO target is refused before any encryption attempt, so it adds
+    ZERO) and mirrors the real ``encrypt_message`` for the "encrypted"
     case — an independent COPY of the stanza with its payload cleared, a
     generic fallback body, and an OMEMO-2 ``<encrypted/>`` element.
     """
@@ -458,18 +462,24 @@ def test_dm_retraction_sends_retract_stanza(adapter_factory):
     assert retracts[0].get("id") == target_id
     direct = stanza.xml.findall(f"{{{RETRACT_NS}}}retract")
     assert direct == retracts, "the <retract/> must be a direct child of <message>"
-    # Body-less signaling stanza (decision-6): no <body/>, no fallback text.
+    # Body-less signaling stanza: no <body/>, no fallback text (plaintext
+    # DM here — decision-19 refuses OMEMO-active targets).
     assert stanza.xml.find("body") is None
     assert not stanza.fields.get("body")
     # XEP-0334 <store/> hint, best-effort (mirrors slixmpp send_retraction).
     assert "store" in stanza.enabled
 
 
-def test_retraction_in_omemo_dm_is_plaintext_zero_encrypt_calls(adapter_factory):
-    """decision-6 / decision-1 pin: the retraction stanza is body-less, so on
-    an OMEMO-active DM it goes out PLAINTEXT with ZERO encrypt_message calls
-    and no OMEMO payload on the wire — nothing to encrypt, and decision-1's
-    fail-closed gate covers message BODIES only."""
+def test_retraction_in_omemo_dm_refused_fail_closed(adapter_factory, caplog):
+    """decision-19 (accepted — OpenCode PR #15 comment 1690; partially
+    replaces decision-17 §1 / decision-6 item 2): a retraction targeting an
+    OMEMO-active DM is REFUSED fail-closed — returns False, emits NO stanza,
+    makes NO encrypt_message call, and leaves the id in ``_retractable_ids``
+    (no local modification, so a retry can succeed if the chat ever leaves
+    OMEMO). slixmpp-omemo cannot encrypt body-less stanzas, so the action
+    cannot be OMEMO-protected and must never go out plaintext; the refusal
+    logs an explicit warning distinct from the decision-7 room-plaintext
+    warning."""
     omemo = _FakeOmemo()
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
@@ -482,22 +492,20 @@ def test_retraction_in_omemo_dm_is_plaintext_zero_encrypt_calls(adapter_factory)
     target_id = inst._last_sent_id[DM_BARE]
     assert len(omemo.encrypt_calls) == 1, "the send itself must have encrypted"
     omemo.encrypt_calls.clear()
+    sent_before = len(inst.client.sent)
 
-    ok = _run(inst.delete_message(DM_BARE, target_id))
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        ok = _run(inst.delete_message(DM_BARE, target_id))
 
-    assert ok is True
-    assert omemo.encrypt_calls == [], (
-        "decision-6: a body-less retraction must not be routed through OMEMO"
+    assert ok is False, "the retraction on an OMEMO-active DM must be refused"
+    assert omemo.encrypt_calls == [], "no OMEMO attempt on a refused retraction"
+    assert len(inst.client.sent) == sent_before, "nothing may be emitted"
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "the id stays retractable — no local modification on refusal"
     )
-    stanza = inst.client.sent[-1]
-    assert stanza.xml.find(OMEMO2_ENCRYPTED) is None, (
-        "the retraction must not carry an OMEMO payload"
+    assert any("decision-19" in r.getMessage() for r in caplog.records), (
+        "the refusal must log an explicit decision-19 warning"
     )
-    retracts = _retract_elements(stanza)
-    assert len(retracts) == 1 and retracts[0].get("id") == target_id
-    assert stanza.xml.find("body") is None
-    # OMEMO routing: addressed to the bare JID, like the encrypted send.
-    assert stanza.mto == JID(DM_BARE)
 
 
 def test_muc_retraction_returns_false_guard(adapter_factory):
