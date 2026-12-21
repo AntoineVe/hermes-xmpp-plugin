@@ -115,6 +115,38 @@ def test_redact_aesgcm_urls_masks_uppercase_scheme_fully():
     assert "SECRETKEY" not in redacted
 
 
+def test_redact_aesgcm_urls_preserves_trailing_closing_bracket_and_brace():
+    # Trailing closers ] and } are stripped from the match and kept after
+    # the placeholder; the fragment key stays inside the masked token.
+    redacted = adapter._redact_aesgcm_urls("aesgcm://h/p#K]")
+    assert redacted == "[media chiffre]]"
+    assert "#" not in redacted
+    redacted = adapter._redact_aesgcm_urls("aesgcm://h/p#K}")
+    assert redacted == "[media chiffre]}"
+    assert "#" not in redacted
+
+
+def test_redact_aesgcm_urls_preserves_surrounding_quotes():
+    # Quote-wrapped URL: the closing quote stays outside the placeholder,
+    # no key/fragment residue inside the masked token.
+    redacted = adapter._redact_aesgcm_urls('"aesgcm://h/p#K"')
+    assert redacted == '"[media chiffre]"'
+    assert "#" not in redacted
+    redacted = adapter._redact_aesgcm_urls("'aesgcm://h/p#K'")
+    assert redacted == "'[media chiffre]'"
+    assert "#" not in redacted
+
+
+def test_redact_aesgcm_urls_strips_closing_bracket_of_bare_ipv6_host():
+    # Bare bracket host (no path/fragment): the host's closing "]" is
+    # stripped to after the placeholder. Safe because a bare host carries
+    # no fragment/key; pinned as the current (correct) behavior.
+    redacted = adapter._redact_aesgcm_urls("aesgcm://[2001:db8::1]")
+    assert redacted == "[media chiffre]]"
+    assert "#" not in redacted
+    assert "2001" not in redacted
+
+
 # --- _is_blocked_ssrf_url ----------------------------------------------------
 
 
