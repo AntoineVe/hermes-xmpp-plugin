@@ -4,10 +4,10 @@ title: 'port(xep-0461): threaded replies'
 status: In Progress
 assignee: []
 created_date: '2026-12-20T14:09:00Z'
-updated_date: '2026-12-21T18:54:03Z'
+updated_date: '2026-12-21T18:57:13Z'
 field_updated_at:
   status: '2026-12-21T10:15:46.473Z'
-  content: '2026-12-21T18:54:03.344Z'
+  content: '2026-12-21T18:57:13.364Z'
 labels:
   - reconciliation
   - pr-draft
@@ -68,7 +68,7 @@ Source: port/xep-0461-threads (PR #15)
 Body: identical to the live PR #15 body (rewritten in clear synthetic French at e963fd1 per the style rule on main 131c501; see that PR for the current text).
 
 ## Status
-PR #15 OPEN on Gitea: https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/15 (branch port/xep-0461-threads). Current head dc5261f (polish on top of 634c285, which implemented OpenCode PR #15 comments 1701/1702/1703: W1 validated shared fallback span body[start:end] for quote extraction with overlap guard, omit-on-doubt; W2 target/chain-scoped OMEMO protection for edits (XEP-0308) and retractions (XEP-0424) incl. after corrections; W3 thread-break instead of a cleartext <reply/> to an OMEMO-received message). Suite 241 tests passed, ruff clean; reviewer r14 APPROVED 0 blocking; verifier r14 VERIFIED. NO MERGE — owner instruction: deliver without merging into main; merge remains the owner's call.
+PR #15 OPEN on Gitea: https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/15 (branch port/xep-0461-threads). PRE-REBASE HISTORICAL VALUE (superseded by the D20-REBASE RECORD below): at review r14 the head was dc5261f (polish on top of 634c285, which implemented OpenCode PR #15 comments 1701/1702/1703: W1 validated shared fallback span body[start:end] for quote extraction with overlap guard, omit-on-doubt; W2 target/chain-scoped OMEMO protection for edits (XEP-0308) and retractions (XEP-0424) incl. after corrections; W3 thread-break instead of a cleartext <reply/> to an OMEMO-received message) with suite 241 tests passed, ruff clean, reviewer r14 APPROVED 0 blocking, verifier r14 VERIFIED. CURRENT STATE after the d20 rebase: head 72f8165 on the rebased follow-up branch — base ad0c85c (new PR #15 head) with follow-up commits 4b98e04 (aesgcm trailing-delimiter preservation + tests, README decision-20 citation) and 72f8165 (docs/backlog records); suite 300 tests passed, ruff clean. NO MERGE — owner instruction: deliver without merging into main; merge remains the owner's call.
 --- END PR DRAFT ---
 
 REVIEW R11/R12 RECORD (OpenCode comment 1690 on PR #15; corrections on branch port/xep-0461-threads): commit 062d697 implements OpenCode 1690 F1+F2 — OMEMO-payload stanzas never yield a quote because the slixmpp_omemo decrypt_message copy(stanza) keeps the wire <reply/>+<fallback/> unauthenticated, so the TrustLevel.TRUSTED quote gate is withdrawn (reply_to_text is never populated for OMEMO-payload stanzas); aesgcm URLs masked whole-token incl. IPv6 hosts, with a quote-overlap guard. Commits 7a17bfc + the r12 fix commit implement decision-19 fail-closed target-scoped reactions/retractions (XEP-0444/XEP-0424 on an OMEMO-protected target refused: no plaintext stanza, explicit warning, no silent change, reception unaffected; XEP-0308 editions remain OMEMO-encrypted or refused). Reviewer r11 verdict: 1 blocking, fixed in r12. Verifier VERIFIED 223 passed, ruff clean.

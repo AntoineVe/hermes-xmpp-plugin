@@ -1,12 +1,12 @@
 ---
-updated_date: '2026-12-21T18:53:04Z'
+updated_date: '2026-12-21T18:58:58Z'
 id: decision-20
 title: >-
   Addendum (OpenCode PR #15 comment 1690 amendment): TrustLevel.TRUSTED quote
   gate withdrawn for OMEMO-payload stanzas; dedicated aesgcm whole-token
   redaction; target-scoped retraction refusal
 date: '2026-12-21T16:01:24Z'
-status: proposed
+status: accepted
 ---
 ## Context
 
@@ -17,7 +17,7 @@ OpenCode review comment 1690 on Gitea PR #15 (TASK-22, branch port/xep-0461-thre
 ## Decision
 
 <!-- SECTION:DECISION:BEGIN -->
-1. The TrustLevel.TRUSTED quote gate of decision-18 is withdrawn as insufficient: reply_to_text is never populated for OMEMO-payload stanzas (implemented in commit 062d697). 2. The clause of decision-18 reusing the _extract_url regex for aesgcm redaction is replaced by the dedicated full-token redaction pattern aesgcm://\S+ , masking whole tokens incl. IPv6 hosts, with a quote-overlap guard. 3. Per decision-19, retraction refusal is target-scoped (per sent-id protection), not only chat-scoped. 4. Owner clarification (PR #15 comment 1702): "notification côté client" means a WARNING/INFO log entry in the XMPP client software logs, never an XMPP message sent to the sender or recipient. Genuine cleartext remains allowed (decision-1/decision-7); content or actions tied to an OMEMO message are never retransmitted in cleartext — prefer breaking the thread over mixing. 5. W1 (comment 1701): quote extraction uses the validated shared fallback span body[start:end] with an overlap guard, omit-on-doubt. 6. W2 (comment 1703): OMEMO protection is target/chain-scoped for edits (XEP-0308) and retractions (XEP-0424), including after corrections. 7. W3 (comment 1703): use a thread-break instead of a cleartext <reply/> to an OMEMO-received message. References: decision-18, decision-19, decision-1, decision-7, PR #15 comments 1690/1701/1702/1703. STATUS NOTE (rebase onto new PR #15 head ad0c85c, OpenCode commits 6fb5b1c/5d7979a/ad0c85c, 296 tests per comment 1708): this decision stays "proposed" until the merge of PR #15 and flips to "accepted" at that merge, so the ADR never lags the shipped code.
+1. The TrustLevel.TRUSTED quote gate of decision-18 is withdrawn as insufficient: reply_to_text is never populated for OMEMO-payload stanzas (implemented in commit 062d697). 2. The clause of decision-18 reusing the _extract_url regex for aesgcm redaction is replaced by the dedicated full-token redaction pattern aesgcm://\S+ , masking whole tokens incl. IPv6 hosts, with a quote-overlap guard. Trailing-delimiter carve-out: whole-token masking keeps trailing closers ".,;:!?)]}\"'" outside the placeholder, because the XEP-0454 aesgcm fragment is base64url (alphabet A-Z a-z 0-9 - _ and the = padding is not part of the URL fragment) and therefore never contains those characters — so no key character can land outside the mask. Caveat: this guarantee holds only for conforming aesgcm:// URLs; a non-conforming fragment containing a trailing-closer character would have that character left outside the placeholder. 3. Per decision-19, retraction refusal is target-scoped (per sent-id protection), not only chat-scoped. 4. Owner clarification (PR #15 comment 1702): "notification côté client" means a WARNING/INFO log entry in the XMPP client software logs, never an XMPP message sent to the sender or recipient. Genuine cleartext remains allowed (decision-1/decision-7); content or actions tied to an OMEMO message are never retransmitted in cleartext — prefer breaking the thread over mixing. 5. W1 (comment 1701): quote extraction uses the validated shared fallback span body[start:end] with an overlap guard, omit-on-doubt. 6. W2 (comment 1703): OMEMO protection is target/chain-scoped for edits (XEP-0308) and retractions (XEP-0424), including after corrections. 7. W3 (comment 1703): use a thread-break instead of a cleartext <reply/> to an OMEMO-received message. References: decision-18, decision-19, decision-1, decision-7, PR #15 comments 1690/1701/1702/1703. STATUS NOTE (rebase onto new PR #15 head ad0c85c, OpenCode commits 6fb5b1c/5d7979a/ad0c85c, 296 tests per comment 1708): this decision stays "proposed" until the merge of PR #15 and flips to "accepted" at that merge, so the ADR never lags the shipped code.
 <!-- SECTION:DECISION:END -->
 
 ## Consequences
@@ -31,4 +31,6 @@ Quotes can no longer leak from unauthenticated wire citation metadata carried on
 <!-- SECTION:ALTERNATIVES:BEGIN -->
 Keep the TrustLevel.TRUSTED gate and treat decrypted copies as authentic (rejected: wire <reply/>+<fallback/> survive decryption unauthenticated); reuse the _extract_url regex for redaction (rejected: does not mask whole aesgcm tokens incl. IPv6 hosts); keep retraction refusal chat-scoped only (rejected: sent-id protection requires target scope). Considered and deferred (OpenCode PR #15 comment 1708): a typed OMEMOActionRefusedError/callback contract from the Vibe follow-up branch was NOT adopted — do not port without agreement on the contract. Adopted separately on the rebased follow-up: trailing-punctuation preservation for aesgcm whole-token masking.
 <!-- SECTION:ALTERNATIVES:END -->
+
+NOTE (2026-12-21): PR #15 merged into main as 1df6a39 on 2026-12-21; per this clause the addendum is now accepted. The follow-up branch fix/pr15-decision-20-followups (trailing-delimiter preservation for aesgcm masking + doc alignment) is delivered as a separate PR after the merge.
 
