@@ -4,9 +4,13 @@ Covers the reconciled reply threading (adapter.py) ported from
 fastfinge@7e627d9 (inbound extraction + optional first-class plugin
 registration) and the fastfinge@d8390a7 outbound make_reply anchor — port B2
 of the reconciliation program (decision-2), re-expressed on our lineage
-(histories disjoint, decision-4). Upstream tests (fastfinge@eef531c
-tests/test_first_class_features.py) only list xep_0461 in a registration
-test, so these tests are written from the TASK-22 acceptance list in this
+(histories disjoint, decision-4). Upstream fastfinge@eef531c
+tests/test_first_class_features.py has only MagicMock-based reply tests — an
+outbound one via the immediate-send send_reply() (lines 303-316) and an
+inbound one that merely verifies "no crash" with a conditional assertion
+(lines 410-433) — none of which exercise our make_reply() stanza build, the
+PR #9 enqueued-id semantics, or real parsed stanzas, so they are not
+reusable; these tests are written from the TASK-22 acceptance list in this
 repository's own harness style (tests/test_retraction.py /
 tests/test_reactions.py fakes).
 
@@ -85,6 +89,7 @@ reply_stanza.register_plugins()
 if "xmpp" not in Platform._value2member_map_:
     Platform._add_pseudo_member("xmpp")
 
+ROOM = "room@conference.example.com"
 DM_FULL = "alice@example.com/home"
 DM_BARE = "alice@example.com"
 
@@ -176,9 +181,12 @@ class _FakeClient:
         self.boundjid = JID("bot@example.com/resource")
         self.plugin = dict(plugins or {})
 
-    def make_message(self, mto=None, mtype=None):
+    def make_message(self, mto=None, mtype=None, mbody=None):
         self.make_calls += 1
-        return _FakeStanza(self, mto, mtype)
+        stanza = _FakeStanza(self, mto, mtype)
+        if mbody is not None:
+            stanza.fields["body"] = mbody
+        return stanza
 
     def new_id(self):
         self._counter += 1
@@ -204,8 +212,10 @@ class _FakeXep0461:
         self.calls.append(
             {"reply_to": reply_to, "reply_id": reply_id, "kwargs": dict(msg_kwargs)}
         )
-        stanza = _FakeStanza(self._client, msg_kwargs.get("mto"), msg_kwargs.get("mtype"))
-        stanza.fields["body"] = msg_kwargs.get("mbody")
+        # Delegate to the client like real slixmpp make_reply() does
+        # (self.xmpp.make_message(**msg_kwargs)) so the make_calls counter
+        # stays meaningful, then set the <reply/> element.
+        stanza = self._client.make_message(**msg_kwargs)
         stanza.fields["reply"] = {"to": reply_to, "id": reply_id}
         return stanza
 
@@ -317,13 +327,13 @@ def _feed(inst, monkeypatch, msg):
     return recorder.events
 
 
-def _make_inbound(inner_xml: str, stanza_id: str = "s1") -> Message:
+def _make_inbound(inner_xml: str, stanza_id: str = "s1", msg_type: str = "chat", sender: str = DM_FULL) -> Message:
     """Build a real inbound slixmpp Message by parsing XML — the way stanzas
     arrive from the wire, so the stanza plugins bind to their elements."""
     return Message(
         xml=ET.fromstring(
-            '<message xmlns="jabber:client" type="chat" '
-            f'from="{DM_FULL}" to="hermes@example.com" id="{stanza_id}">'
+            f'<message xmlns="jabber:client" type="{msg_type}" '
+            f'from="{sender}" to="hermes@example.com" id="{stanza_id}">'
             f"{inner_xml}</message>"
         )
     )
@@ -530,6 +540,26 @@ def test_inbound_no_reply_element_both_none(adapter_factory, monkeypatch):
     assert ev.reply_to_text is None
 
 
+def test_inbound_groupchat_reply_context_extracted(adapter_factory, monkeypatch):
+    """Inbound groupchat stanza (tracked room, XMPP_ALLOW_BOTS=all so the
+    mention gate is bypassed — tests/test_muc_mentions.py pattern) carrying
+    <reply/> + XEP-0428 markers: the reply context is extracted exactly like
+    in DMs. Rooms are the plaintext default (decision-1) and the path where
+    threading actually fires, so the room case must be pinned too."""
+    inst = adapter_factory({"XMPP_ALLOW_BOTS": "all"})
+    inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
+    quoted = "> Bob:\n> room question\n"
+    body_text = quoted + "room answer"
+    inner = _reply_inner_xml(body_text, "room-orig-1", f"{ROOM}/bob", quoted=quoted)
+    msg = _make_inbound(inner, stanza_id="g1", msg_type="groupchat", sender=f"{ROOM}/alice")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.source.chat_id == ROOM
+    assert ev.reply_to_message_id == "room-orig-1"
+    assert ev.reply_to_text == quoted
+
+
 # ----------------------------------------------------------------------
 # Outbound reply threading
 # ----------------------------------------------------------------------
@@ -559,7 +589,9 @@ def test_outbound_first_chunk_threads_later_chunks_plain(adapter_factory):
     assert first.fields.get("body") == chunk1
     assert "reply" not in second.fields
     assert second.fields.get("body") == chunk2
-    assert inst.client.make_calls == 1  # only chunk 2 went through make_message
+    # make_reply delegates to client.make_message (real slixmpp does too), so
+    # the counter counts both stanza builds: threaded chunk 0 + plain chunk 1.
+    assert inst.client.make_calls == 2
 
     # PR #9: each chunk's id is recorded only after its own send(); the last
     # enqueued chunk wins.
@@ -646,6 +678,41 @@ def test_outbound_omemo_attempt_failed_fallback_threads(adapter_factory):
     assert sent.fields.get("body") == "hello"
     assert inst._last_sent_id[DM_BARE] == sent.fields["id"]
     assert result.message_id == sent.fields["id"]
+
+
+def test_outbound_room_first_chunk_threads_groupchat(adapter_factory):
+    """Room case: rooms are the plaintext default (decision-1) and the path
+    where threading actually fires. An outbound send to a tracked room with
+    reply_to threads the FIRST chunk as a groupchat reply via make_reply
+    (mtype="groupchat", addressed to the room bare JID), later chunks plain."""
+    inst, threads = _make_sending_adapter(adapter_factory)
+    inst._muc_rooms = {ROOM}  # room-tracking contract (tests/test_muc.py)
+    chunk1 = "x" * adapter._WIRE_CHUNK_SIZE
+    chunk2 = "y" * 100
+    result = _run(inst.send(ROOM, chunk1 + chunk2, reply_to="room-msg-1"))
+    assert result.success is True, f"send failed: {result.error}"
+
+    assert len(threads.calls) == 1, "exactly one chunk may thread"
+    call = threads.calls[0]
+    assert call["reply_to"] == ROOM
+    assert call["reply_id"] == "room-msg-1"
+    assert call["kwargs"]["mto"] == ROOM
+    assert call["kwargs"]["mbody"] == chunk1
+    assert call["kwargs"]["mtype"] == "groupchat"
+
+    assert len(inst.client.sent) == 2
+    first, second = inst.client.sent
+    assert first.mtype == "groupchat"
+    assert first.fields.get("reply") == {"to": ROOM, "id": "room-msg-1"}
+    assert first.fields.get("body") == chunk1
+    assert second.mtype == "groupchat"
+    assert "reply" not in second.fields
+    assert second.fields.get("body") == chunk2
+    # make_reply delegates to client.make_message (real slixmpp does too), so
+    # the counter counts both stanza builds: threaded chunk 0 + plain chunk 1.
+    assert inst.client.make_calls == 2
+    assert inst._last_sent_id[ROOM] == second.fields["id"]
+    assert result.message_id == second.fields["id"]
 
 
 # ----------------------------------------------------------------------

@@ -1300,11 +1300,10 @@ class XMPPAdapter(BasePlatformAdapter):
                 #   built as a reply stanza at that emission point below (the
                 #   plain stanza built here fed the attempt and was never
                 #   sent).
-                # make_reply is called WITHOUT fallback/quoted text: the
-                # <reply/> element carries only id/to, no body content
-                # (decision-6 / decision-17). The plugin is accessed through
-                # _xep_0461_plugin() (client.plugin.get) rather than the
-                # deprecated client["xep_0461"] accessor.
+                # The reply stanza itself is built by _make_reply_stanza()
+                # (no fallback argument — see its docstring for the rationale;
+                # decision-6/17 concern body-less signalling stanzas on OMEMO
+                # sessions, not reply payloads, so they are not cited here).
                 thread_plugin = None
                 if i == 0 and reply_to:
                     thread_plugin = self._xep_0461_plugin()
@@ -1313,10 +1312,7 @@ class XMPPAdapter(BasePlatformAdapter):
                             "XMPP: reply_to set but xep_0461 unavailable; chunk 1 sent unthreaded"
                         )
                 if thread_plugin is not None and not omemo_attempt:
-                    msg = thread_plugin.make_reply(
-                        str(recipient), reply_to,
-                        mto=str(recipient), mbody=chunk, mtype=mtype,
-                    )
+                    msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
                 else:
                     msg = self.client.make_message(mto=recipient, mtype=mtype)
                     msg["body"] = chunk
@@ -1406,12 +1402,11 @@ class XMPPAdapter(BasePlatformAdapter):
                     # here. The plain stanza built at the top of the loop fed
                     # the attempt and was never sent; the fresh id below is
                     # recorded only after send() succeeds (PR #9 semantics).
-                    msg = thread_plugin.make_reply(
-                        str(recipient), reply_to,
-                        mto=str(recipient), mbody=chunk, mtype=mtype,
-                    )
-                    msg["id"] = self.client.new_id()
-                    last_msg_id = msg["id"]
+                    reply_msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
+                    if reply_msg is not None:
+                        msg = reply_msg
+                        msg["id"] = self.client.new_id()
+                        last_msg_id = msg["id"]
                 logger.debug("XMPP: sending plaintext chunk %d/%d to %s", i+1, len(chunks), recipient)
                 msg.send()
                 # Record the id only now: the chunk was successfully ENQUEUED.
@@ -1434,6 +1429,28 @@ class XMPPAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.exception("XMPP: failed to send message to %s: %s", recipient.bare, exc)
             return SendResult(success=False, error=str(exc))
+
+    def _make_reply_stanza(self, recipient: JID, reply_to: str, chunk: str, mtype: str):
+        """Build one XEP-0461 reply stanza for ``chunk`` (TASK-22), or None
+        when the xep_0461 plugin is unavailable.
+
+        Wraps the plugin's make_reply(): reply to = the resolved recipient,
+        reply id = ``reply_to``, mto/mbody/mtype passed through, and NO
+        fallback argument — no quoted fallback is prepended to the body,
+        matching the fastfinge reference (which also passes no fallback), so
+        the body stays clean for every client while XEP-0461-capable clients
+        render the thread from the <reply/> element (id/to only). Callers gate
+        on _xep_0461_plugin() first; with no await in between, this lookup
+        returns the same plugin. The caller sets the stanza id and records it
+        only after send() succeeded (PR #9 enqueue-time semantics).
+        """
+        plugin = self._xep_0461_plugin()
+        if plugin is None:
+            return None
+        return plugin.make_reply(
+            str(recipient), reply_to,
+            mto=str(recipient), mbody=chunk, mtype=mtype,
+        )
 
     async def send_voice(
         self,
@@ -3181,14 +3198,14 @@ class XMPPAdapter(BasePlatformAdapter):
                     reply_elem = msg.get("reply")
                     if reply_elem is not None:
                         reply_to_message_id = reply_elem.get("id")
-                        if hasattr(reply_elem, "get_fallback_body"):
-                            quoted = reply_elem.get_fallback_body()
-                            reply_to_text = quoted if quoted else None
+                        quoted = reply_elem.get_fallback_body()
+                        reply_to_text = quoted if quoted else None
             except Exception:
                 pass
             # XEP-0454: an aesgcm:// URL carries its AES-256-GCM key in the URL
             # fragment — never route key-bearing text to the LLM through the
-            # reply context (fastfinge@7e627d9 guard).
+            # reply context (guard entered fastfinge at f5f25fc; the reply
+            # extraction itself is fastfinge@7e627d9).
             if reply_to_text and "aesgcm://" in body.lower():
                 reply_to_text = None
             event = MessageEvent(
