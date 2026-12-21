@@ -605,11 +605,12 @@ def test_inbound_reply_without_fallback_markers_text_none(adapter_factory, monke
 
 
 def test_inbound_reply_aesgcm_guard_nulls_text(adapter_factory, monkeypatch):
-    """XEP-0454 guard: an aesgcm:// URL anywhere in the body carries its
-    AES-256-GCM key in the fragment, so reply_to_text is nulled — key-bearing
-    text must never reach the LLM through the reply context. The replied-to
-    id is still extracted. (The aesgcm fragment here is deliberately invalid
-    so the media download path returns before any network I/O.)"""
+    """XEP-0454 guard: an aesgcm:// URL inside the QUOTED XEP-0428 fallback
+    region carries its AES-256-GCM key in the fragment, so reply_to_text is
+    nulled — key-bearing text must never reach the LLM through the reply
+    context. The replied-to id is still extracted. (The aesgcm fragment here
+    is deliberately invalid so the media download path returns before any
+    network I/O.)"""
     inst = adapter_factory()
     quoted = "> Bob:\n> see aesgcm://example.com/f#abc\n"
     body_text = quoted + "my answer"
