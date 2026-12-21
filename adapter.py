@@ -61,6 +61,17 @@ _WIRE_CHUNK_SIZE = 2000
 # valid retraction targets, so only the per-chat window is bounded.
 _RETRACTABLE_IDS_CAP = 50
 
+# W3 (OpenCode PR #15 comments 1702/1703), review r13: single definition of
+# the WARNING logged on BOTH plaintext break branches of _send_text (the
+# direct plaintext path and the failed-OMEMO-attempt fallback emission) —
+# a cleartext <reply/> is never emitted to an OMEMO-payload target inside
+# the tracked per-chat window; the thread is broken instead of mixed.
+_THREAD_BROKEN_OMEMO_WARNING = (
+    "XMPP: thread broken: target message was OMEMO-protected;"
+    " no cleartext <reply/> to an OMEMO message — chunk 1"
+    " sent unthreaded (OpenCode PR #15 comments 1702/1703)"
+)
+
 
 def _omemo_available() -> bool:
     try:
@@ -1498,11 +1509,7 @@ class XMPPAdapter(BasePlatformAdapter):
                         # W3 (OpenCode PR #15 comments 1702/1703): break the
                         # thread rather than mix a cleartext <reply/> into an
                         # OMEMO exchange — chunk 1 goes out unthreaded.
-                        logger.warning(
-                            "XMPP: thread broken: target message was OMEMO-protected;"
-                            " no cleartext <reply/> to an OMEMO message — chunk 1"
-                            " sent unthreaded (OpenCode PR #15 comments 1702/1703)"
-                        )
+                        logger.warning(_THREAD_BROKEN_OMEMO_WARNING)
                         msg = self.client.make_message(mto=recipient, mtype=mtype)
                         msg["body"] = chunk
                     else:
@@ -1603,11 +1610,7 @@ class XMPPAdapter(BasePlatformAdapter):
                         # W3 (OpenCode PR #15 comments 1702/1703): same break
                         # on the plaintext fallback emission — no cleartext
                         # <reply/> to an OMEMO-payload message.
-                        logger.warning(
-                            "XMPP: thread broken: target message was OMEMO-protected;"
-                            " no cleartext <reply/> to an OMEMO message — chunk 1"
-                            " sent unthreaded (OpenCode PR #15 comments 1702/1703)"
-                        )
+                        logger.warning(_THREAD_BROKEN_OMEMO_WARNING)
                     else:
                         reply_msg = self._make_reply_stanza(recipient, reply_to, chunk, mtype)
                         if reply_msg is not None:
@@ -3630,6 +3633,11 @@ class XMPPAdapter(BasePlatformAdapter):
             # body[start:end] slice silently wraps on a negative start and
             # mis-slices on an oversized end.
             reply_span: Optional[tuple[int, int]] = None
+            # Review r13: read the source body ONCE into a single local
+            # before the guards — the same read feeds BOTH the quote slice
+            # below and the aesgcm overlap scan further down (no divergent
+            # re-reads between the two uses of the validated span).
+            source_body = reply_source.get("body", "") or ""
             try:
                 if reply_source.xml.find("{urn:xmpp:reply:0}reply") is not None:
                     reply_elem = reply_source.get("reply")
@@ -3638,7 +3646,6 @@ class XMPPAdapter(BasePlatformAdapter):
                         reply_span = _reply_fallback_span(reply_source)
                         if reply_span is not None:
                             quote_start, quote_end = reply_span
-                            source_body = reply_source.get("body", "") or ""
                             quoted = source_body[quote_start:quote_end]
                             reply_to_text = quoted if quoted else None
             except Exception:
@@ -3678,9 +3685,9 @@ class XMPPAdapter(BasePlatformAdapter):
                 reply_to_text = None
             elif reply_to_text and reply_span is not None:
                 # W1 (comments 1701/1703): the overlap check uses the SAME
-                # validated (start, end) the quote was sliced from.
+                # validated (start, end) the quote was sliced from, and the
+                # SAME single source_body read (review r13).
                 quote_start, quote_end = reply_span
-                source_body = reply_source.get("body", "") or ""
                 for match in re.finditer(
                     _AESGCM_URL_PATTERN, source_body, flags=re.IGNORECASE
                 ):

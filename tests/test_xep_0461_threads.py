@@ -623,7 +623,8 @@ def test_connect_continues_when_xep_0461_missing(adapter_factory, monkeypatch, c
 def test_inbound_reply_with_fallback_markers(adapter_factory, monkeypatch):
     """A stanza with <reply/> AND XEP-0428 fallback markers puts the
     replied-to message id and the QUOTED text of the replied-to message
-    (get_fallback_body() — the XEP-0428 fallback portion of the body) on the
+    (body[start:end] sliced from the single validated _reply_fallback_span —
+    the XEP-0428 fallback portion of the body) on the
     event, per the hermes contract (reply_to_text = text of the replied-to
     message, rendered by the gateway as a 'Replying to:' pointer)."""
     inst = adapter_factory()
@@ -1777,3 +1778,68 @@ def test_outbound_room_reply_to_inbound_omemo_stanza_id_unthreaded(
     assert "reply" not in sent.fields, "no cleartext <reply/> to an OMEMO message"
     assert sent.fields.get("body") == "room answer"
     assert any("thread broken" in r.getMessage() for r in caplog.records)
+
+
+# ----------------------------------------------------------------------
+# Review r13 follow-ups (non-blocking): the W3 thread break also applies on
+# the failed-OMEMO-attempt plaintext FALLBACK emission, and the
+# _omemo_inbound_ids per-chat window stays bounded like _retractable_ids.
+# ----------------------------------------------------------------------
+
+
+def test_outbound_omemo_attempt_failed_fallback_to_omemo_target_unthreaded(
+    adapter_factory, monkeypatch, caplog
+):
+    """W3 (comments 1702/1703) x plaintext-fallback counterpart (review r13):
+    on a non-forced chat whose opportunistic OMEMO attempt FAILS, chunk 1
+    falls back to the plaintext emission — and when reply_to hits a recorded
+    OMEMO inbound id the break applies AT THAT FALLBACK EMISSION too: the
+    chunk goes out unthreaded (no <reply/> element, make_reply never called)
+    with the "thread broken" WARNING logged."""
+    inst = adapter_factory()  # OMEMO disabled at construction: inbound feed
+    threads = _make_send_capable(inst)
+    wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="omemo-in-fb1")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    assert "omemo-in-fb1" in inst._omemo_inbound_ids.get(DM_BARE, ())
+    assert DM_BARE not in inst._omemo_chats, "the chat stays non-forced"
+
+    # Enable a FAILING opportunistic OMEMO attempt on this non-forced chat.
+    omemo = _FakeOmemoFail()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    inst.omemo_enabled = True
+
+    with caplog.at_level(logging.WARNING, logger="adapter"):
+        result = _run(inst.send(DM_BARE, "answer", reply_to="omemo-in-fb1"))
+
+    assert result.success is True, f"send failed: {result.error}"
+    assert len(omemo.encrypt_calls) == 1, "the OMEMO attempt was made and failed"
+    assert threads.calls == [], "no make_reply call: the thread is broken"
+    assert len(inst.client.sent) == 1
+    sent = inst.client.sent[0]
+    assert "reply" not in sent.fields, (
+        "no cleartext <reply/> on the plaintext fallback emission"
+    )
+    assert sent.fields.get("body") == "answer"
+    assert any("thread broken" in r.getMessage() for r in caplog.records), (
+        "the thread break must be logged as a WARNING on the fallback path"
+    )
+
+
+def test_omemo_inbound_ids_window_bounded_oldest_evicted(adapter_factory):
+    """Review r13: ``_omemo_inbound_ids`` is bounded per chat to the last
+    ``_RETRACTABLE_IDS_CAP`` ids (deque maxlen trims the oldest on insert),
+    mirroring tests/test_retraction.py's
+    test_retractable_ids_window_bounded_oldest_evicted — after CAP+1
+    recorded ids the OLDEST has fallen out of the window while the NEWEST
+    is still tracked."""
+    inst = adapter_factory()
+    cap = adapter._RETRACTABLE_IDS_CAP
+
+    for i in range(cap + 1):
+        inst._record_omemo_inbound_id(DM_BARE, f"omemo-in-{i}")
+
+    window = inst._omemo_inbound_ids[DM_BARE]
+    assert len(window) == cap, "the per-chat window must be capped"
+    assert "omemo-in-0" not in window, "the oldest id must have been evicted"
+    assert f"omemo-in-{cap}" in window, "the newest id must still be tracked"
