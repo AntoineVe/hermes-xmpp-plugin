@@ -70,6 +70,24 @@ def _omemo_available() -> bool:
         return False
 
 
+try:
+    from slixmpp_omemo import TrustLevel
+except Exception:
+    # slixmpp-omemo is an optional dependency (see _omemo_available).
+    TrustLevel = None
+
+# Trust-level name that marks a MANUALLY verified sending device (fingerprint
+# verification). OMEMO decryption success alone (AEAD/GCM) authenticates the
+# payload but does not establish that the sending device is trusted, so only
+# this level counts as a verified origin for a transmitted quote.
+_OMEMO_TRUSTED_NAME = "TRUSTED"
+if TrustLevel is not None:
+    _OMEMO_TRUSTED_NAME = (
+        str(getattr(getattr(TrustLevel, "TRUSTED", None), "value", "") or "")
+        or "TRUSTED"
+    )
+
+
 def _parse_bool(value: Any, default: bool = False) -> bool:
     if value is None:
         return default
@@ -291,6 +309,31 @@ def _log_safe_url(url: str) -> str:
     if parsed.scheme == "aesgcm" and parsed.fragment:
         return parsed._replace(fragment="<redacted>").geturl()
     return url
+
+
+# Same aesgcm:// URL pattern XMPPAdapter._extract_url uses.
+_AESGCM_URL_PATTERN = r"aesgcm://[^\s<>\"')\]}]+"
+
+
+def _redact_aesgcm_urls(text: str) -> str:
+    """Replace every ``aesgcm://`` URL in ``text`` with a neutral placeholder.
+
+    An ``aesgcm://`` URL carries its AES-256-GCM key in the URL fragment
+    (XEP-0454), and that key is the only secret protecting the uploaded
+    ciphertext: it must never reach the model-facing text, in ANY case —
+    including when the media download fails and the raw body would otherwise
+    be delivered unchanged. Trailing sentence punctuation (.,;:!?) is
+    stripped from the match (the same convention as
+    :meth:`XMPPAdapter._extract_url`) and kept after the placeholder.
+    """
+    if not text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        url = match.group(0).rstrip(".,;:!?")
+        return "[media chiffre]" + match.group(0)[len(url):]
+
+    return re.sub(_AESGCM_URL_PATTERN, _replace, text)
 
 
 def _is_blocked_ssrf_url(url: str) -> bool:
@@ -2892,6 +2935,11 @@ class XMPPAdapter(BasePlatformAdapter):
             # stanza by default; switched to the decrypted stanza when OMEMO
             # decryption succeeds below — the two are never mixed.
             reply_source = msg
+            # Verified quote origin: stays False unless OMEMO decryption
+            # succeeds AND the sending device is manually verified (trust
+            # level TRUSTED). Plaintext stanzas (no OMEMO payload) are
+            # exempted at the gate below via has_encrypted.
+            reply_origin_verified = False
 
             # Only attempt OMEMO decryption if the stanza actually contains an
             # OMEMO <encrypted> payload. If OMEMO is enabled but the message is
@@ -2905,12 +2953,19 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.debug("XMPP: _on_message has_encrypted=%s omemo=%s omemo_enabled=%s", has_encrypted, omemo is not None, self.omemo_enabled)
             if omemo is not None and self.omemo_enabled and has_encrypted:
                 try:
-                    decrypted, _device_info = await omemo.decrypt_message(msg)
+                    decrypted, device_info = await omemo.decrypt_message(msg)
                     # Decryption succeeded: the decrypted payload is
                     # AEAD-authenticated (OMEMO), so the reply context is
                     # extracted from the decrypted stanza, never from the
-                    # wire stanza.
+                    # wire stanza. The quote is transmitted only when the
+                    # sending device is manually verified (TRUSTED):
+                    # decryption success alone (GCM) does not establish the
+                    # origin of the stanza.
                     reply_source = decrypted
+                    reply_origin_verified = (
+                        str(getattr(device_info, "trust_level_name", "") or "")
+                        == _OMEMO_TRUSTED_NAME
+                    )
                     body_text = str(decrypted.get("body", "") or "").strip()
                     if body_text and body_text != body:
                         body = body_text
@@ -3198,10 +3253,15 @@ class XMPPAdapter(BasePlatformAdapter):
             # msg["reply"] even when no <reply/> element is on the wire —
             # presence is therefore checked on the raw XML. The extraction
             # source is reply_source: the DECRYPTED stanza when OMEMO
-            # decryption succeeded (AEAD-authenticated payload), the wire
-            # stanza otherwise — never mixed, so an unauthenticated
-            # cleartext <reply/> riding next to an OMEMO payload cannot
-            # inject a quote. The <reply/> element carries no body of its own
+            # decryption succeeded, the wire stanza otherwise — never mixed,
+            # so an unauthenticated cleartext <reply/> riding next to an
+            # OMEMO payload cannot inject a quote. A quote is transmitted
+            # only from a genuinely plaintext wire stanza (no OMEMO payload)
+            # or from the decrypted content of a TRUSTED (manually verified)
+            # sending device; decryption success alone (GCM) does not
+            # establish the origin, and there is never any fallback to the
+            # unverified wire body of an OMEMO stanza (origin gate below).
+            # The <reply/> element carries no body of its own
             # per XEP-0461 (Reply.interfaces == {"id", "to"}); the text is the
             # QUOTED portion of the stanza body — the XEP-0428 fallback body
             # (get_fallback_body()), i.e. the text of the REPLIED-TO message,
@@ -3225,12 +3285,18 @@ class XMPPAdapter(BasePlatformAdapter):
                 pass
             # XEP-0454 §3/§7: an aesgcm:// URL carries its AES-256-GCM key in
             # the URL fragment and must never reach the LLM through the reply
-            # context. The quote is taken only from the wire plaintext body or
-            # from the GCM-authenticated decrypted stanza (OMEMO AEAD
-            # verification), and the guard checks the quote itself — an
-            # aesgcm:// URL in the reply's OWN text (outside the quoted
-            # fallback region) does not null the quote.
+            # context. The guard checks the quote itself — an aesgcm:// URL
+            # in the reply's OWN text (outside the quoted fallback region)
+            # does not null the quote.
             if reply_to_text and "aesgcm://" in reply_to_text.lower():
+                reply_to_text = None
+            # Origin gate: on a stanza carrying an OMEMO payload the quote is
+            # transmitted ONLY when decryption succeeded AND the sending
+            # device is manually verified (TRUSTED). Otherwise — untrusted
+            # device, or no decryption attempted (OMEMO disabled / plugin
+            # missing) — the wire body of an OMEMO stanza is unverified and
+            # must never be cited. reply_to_message_id is kept.
+            if has_encrypted and not reply_origin_verified:
                 reply_to_text = None
             # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
             # room-assigned stanza-id, never on the stanza id attribute;
@@ -3251,6 +3317,14 @@ class XMPPAdapter(BasePlatformAdapter):
                         room_bare,
                         nick,
                     )
+            # XEP-0454: every aesgcm:// URL is redacted from the model-facing
+            # text in ALL cases — the URL fragment is the AES-256-GCM key.
+            # This covers a failed media download (the raw body would
+            # otherwise carry the key-bearing URL), residual occurrences
+            # after a successful download, voice transcripts, and URLs that
+            # only appear in oob. The internal raw body and the logs are not
+            # touched (_log_safe_url already covers URL logs).
+            display_text = _redact_aesgcm_urls(display_text)
             event = MessageEvent(
                 text=display_text,
                 message_type=msg_type,

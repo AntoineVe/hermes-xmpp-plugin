@@ -286,18 +286,32 @@ class _FakeOmemoFail:
         return None, ["no OMEMO devices"]
 
 
+class _FakeDeviceInfo:
+    """Stand-in for the slixmpp_omemo DeviceInformation returned alongside the
+    decrypted stanza by decrypt_message(): carries the sending device's
+    ``trust_level_name`` (TrustLevel values: TRUSTED / BLINDLY_TRUSTED /
+    UNDECIDED / DISTRUSTED). TRUSTED is only assigned after manual fingerprint
+    verification; BLINDLY_TRUSTED is auto-assigned when allow_untrusted=true."""
+
+    def __init__(self, trust_level_name: str):
+        self.device_id = 7
+        self.trust_level_name = trust_level_name
+
+
 class _FakeOmemoDecrypt:
     """Stand-in for the slixmpp-omemo plugin whose decrypt_message SUCCEEDS:
     returns a prebuilt DECRYPTED stanza (independent of the wire stanza, like
-    the installed slixmpp-omemo) plus device info."""
+    the installed slixmpp-omemo) plus device info whose ``trust_level_name``
+    is configurable (default TRUSTED — a manually verified device)."""
 
-    def __init__(self, decrypted):
+    def __init__(self, decrypted, trust_level_name: str = "TRUSTED"):
         self._decrypted = decrypted
+        self._trust_level_name = trust_level_name
         self.decrypt_calls = []
 
     async def decrypt_message(self, msg):
         self.decrypt_calls.append(msg)
-        return self._decrypted, {"device_id": 7}
+        return self._decrypted, _FakeDeviceInfo(self._trust_level_name)
 
 
 class _FakeOmemoDecryptFail:
@@ -993,17 +1007,19 @@ def test_inbound_reply_aesgcm_in_own_text_keeps_quote(adapter_factory, monkeypat
 
 
 def test_inbound_omemo_reply_extracted_from_decrypted_stanza(adapter_factory, monkeypatch):
-    """When OMEMO decryption succeeds, the reply context is extracted from
-    the DECRYPTED stanza (its body + <reply/> live in the AEAD-authenticated
+    """When OMEMO decryption succeeds AND the sending device is manually
+    verified (trust level TRUSTED), the reply context is extracted from the
+    DECRYPTED stanza (its body + <reply/> live in the AEAD-authenticated
     payload), never from the wire stanza — and the wire stanza itself is
-    left unmodified."""
+    left unmodified. Decryption success alone would NOT suffice for the
+    quote (see the BLINDLY_TRUSTED / UNDECIDED tests below)."""
     quoted = "> Bob:\n> secret question\n"
     own_text = "secret answer"
     decrypted = _make_inbound(
         _reply_inner_xml(quoted + own_text, "orig-777", DM_FULL, quoted=quoted),
         stanza_id="dec-1",
     )
-    omemo = _FakeOmemoDecrypt(decrypted)
+    omemo = _FakeOmemoDecrypt(decrypted, trust_level_name="TRUSTED")
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     wire_inner = (
         "<body>This message is OMEMO encrypted.</body>"
@@ -1024,14 +1040,14 @@ def test_inbound_omemo_reply_extracted_from_decrypted_stanza(adapter_factory, mo
 def test_inbound_mixed_stanza_wire_reply_ignored_fail_closed(adapter_factory, monkeypatch):
     """Fail-closed mix: the wire stanza carries BOTH an OMEMO encrypted
     payload AND a cleartext body with <reply/> + fallback whose quoted region
-    contains an aesgcm:// key URL. Decryption succeeds, so the extraction
-    source is the DECRYPTED stanza — the unauthenticated wire reply is
-    ignored: reply_to_text is None and no aesgcm fragment reaches the event
-    text or the reply context."""
+    contains an aesgcm:// key URL. Decryption succeeds (TRUSTED device), so
+    the extraction source is the DECRYPTED stanza — the unauthenticated wire
+    reply is ignored: reply_to_text is None and no aesgcm fragment reaches
+    the event text or the reply context."""
     wire_quoted = "> Bob:\n> see aesgcm://example.com/f#abc\n"
     wire_body = wire_quoted + "wire own text"
     decrypted = _make_inbound("<body>secret decrypted text</body>", stanza_id="dec-2")
-    omemo = _FakeOmemoDecrypt(decrypted)
+    omemo = _FakeOmemoDecrypt(decrypted, trust_level_name="TRUSTED")
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     wire_inner = (
         _reply_inner_xml(wire_body, "wire-reply-1", DM_FULL, quoted=wire_quoted)
@@ -1063,3 +1079,186 @@ def test_inbound_omemo_decrypt_failure_drops_stanza(adapter_factory, monkeypatch
     assert events == [], "no event may be dispatched for an undecryptable stanza"
     assert len(omemo.decrypt_calls) == 1
     assert omemo.recovery_calls == [(DM_BARE, "")]
+
+
+# ----------------------------------------------------------------------
+# PR #15 counter-review (OpenCode comment 1686) blocking findings:
+# (A) verified-origin quote gate — an OMEMO quote is transmitted ONLY when
+#     decryption succeeded AND the sending device is TRUSTED (manually
+#     verified); decryption success alone (GCM) does not establish the
+#     origin, and there is never any fallback to the unverified wire body
+#     of an OMEMO stanza (reply_to_message_id is kept).
+# (B) every aesgcm:// URL is redacted from the model-facing text in ALL
+#     cases, even when the media download fails.
+# ----------------------------------------------------------------------
+
+_OMEMO_WIRE_INNER = (
+    "<body>This message is OMEMO encrypted.</body>"
+    '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+)
+
+
+def test_inbound_omemo_reply_blindly_trusted_device_quote_dropped(adapter_factory, monkeypatch):
+    """(A) Decryption succeeds but the sending device is only
+    BLINDLY_TRUSTED (auto-assigned when allow_untrusted=true — NOT manually
+    verified): decryption success alone (GCM) does not establish the origin,
+    so reply_to_text is None while reply_to_message_id is kept."""
+    quoted = "> Bob:\n> secret question\n"
+    decrypted = _make_inbound(
+        _reply_inner_xml(quoted + "secret answer", "orig-888", DM_FULL, quoted=quoted),
+        stanza_id="dec-3",
+    )
+    omemo = _FakeOmemoDecrypt(decrypted, trust_level_name="BLINDLY_TRUSTED")
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="w4")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-888", "the replied-to id is kept"
+    assert ev.reply_to_text is None, "untrusted device: no quote may be transmitted"
+    assert "secret answer" in ev.text  # the decrypted body still reaches the model
+
+
+def test_inbound_omemo_reply_undecided_device_quote_dropped(adapter_factory, monkeypatch):
+    """(A) Decryption succeeds but the sending device is UNDECIDED (no trust
+    decision made): same gate as BLINDLY_TRUSTED — reply_to_text is None,
+    reply_to_message_id is kept."""
+    quoted = "> Bob:\n> secret question\n"
+    decrypted = _make_inbound(
+        _reply_inner_xml(quoted + "secret answer", "orig-889", DM_FULL, quoted=quoted),
+        stanza_id="dec-4",
+    )
+    omemo = _FakeOmemoDecrypt(decrypted, trust_level_name="UNDECIDED")
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    wire = _make_inbound(_OMEMO_WIRE_INNER, stanza_id="w5")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-889"
+    assert ev.reply_to_text is None
+
+
+def test_inbound_omemo_stanza_no_decrypt_attempt_quote_dropped(adapter_factory, monkeypatch):
+    """(A) The stanza carries an OMEMO payload but NO decryption is attempted
+    (OMEMO disabled / plugin missing): the cleartext body of an OMEMO stanza
+    is unverified, so even a well-formed <reply/> + XEP-0428 fallback riding
+    on it must never be cited — reply_to_text is None (never any fallback to
+    the unverified wire body), reply_to_message_id is kept."""
+    inst = adapter_factory()  # XMPP_OMEMO_ENABLED=false, no omemo plugin
+    quoted = "> Bob:\n> wire question\n"
+    body_text = quoted + "wire answer"
+    inner = (
+        _reply_inner_xml(body_text, "orig-999", DM_FULL, quoted=quoted)
+        + '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+    )
+    wire = _make_inbound(inner, stanza_id="w6")
+    events = _feed(inst, monkeypatch, wire)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-999", "the replied-to id is kept"
+    assert ev.reply_to_text is None, "unverified wire body of an OMEMO stanza is never cited"
+
+
+def test_inbound_aesgcm_download_success_text_has_local_path(adapter_factory, monkeypatch):
+    """(B) aesgcm:// URL in the body + download SUCCEEDS: the event text
+    carries the local media path (extracted URL replaced) and any RESIDUAL
+    aesgcm:// occurrence (a second URL that was not the extracted one) is
+    redacted to the placeholder — no aesgcm:// and no key fragment reach the
+    model-facing text."""
+    inst = adapter_factory()
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    fragment1 = "aa" * 32
+    fragment2 = "bb" * 32
+
+    async def _fake_download(url):
+        return png
+
+    monkeypatch.setattr(inst, "_download_aesgcm", _fake_download)
+    monkeypatch.setattr(
+        inst, "_cache_media", lambda data, kind="image", ext=None: "/cache/xmpp_fake.png"
+    )
+    body = (
+        f"pic aesgcm://example.com/f#{fragment1}"
+        f" and aesgcm://example.com/g#{fragment2}"
+    )
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m10")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "pic /cache/xmpp_fake.png and [media chiffre]"
+    assert "aesgcm://" not in ev.text
+    assert fragment1 not in ev.text
+    assert fragment2 not in ev.text
+    assert ev.media_urls == ["/cache/xmpp_fake.png"]
+
+
+def test_inbound_aesgcm_download_failure_text_redacted(adapter_factory, monkeypatch):
+    """(B) aesgcm:// URL in the body + download FAILS: the raw body would
+    carry the key-bearing URL, so the model-facing text must show the neutral
+    placeholder instead — no aesgcm:// occurrence, no fragment/key."""
+    inst = adapter_factory()
+    fragment = "cd" * 32
+
+    async def _fake_download(url):
+        return None
+
+    monkeypatch.setattr(inst, "_download_aesgcm", _fake_download)
+    body = f"see aesgcm://example.com/f#{fragment} for details"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m11")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "see [media chiffre] for details"
+    assert "aesgcm://" not in ev.text
+    assert fragment not in ev.text
+    assert "#" not in ev.text
+    assert ev.media_urls == []
+
+
+def test_inbound_multiple_aesgcm_urls_all_redacted(adapter_factory, monkeypatch):
+    """(B) Every aesgcm:// URL is redacted, not just the first extracted one:
+    the extracted URL here is a plain https link (not media, so no download
+    is attempted) and TWO aesgcm:// URLs ride later in the body — both become
+    the placeholder, the https link is preserved, and trailing sentence
+    punctuation after a URL is kept."""
+    inst = adapter_factory()
+    fragment1 = "ef" * 32
+    fragment2 = "12" * 32
+    body = (
+        f"see https://example.com/page then aesgcm://example.com/a#{fragment1}"
+        f" and aesgcm://example.com/b#{fragment2}."
+    )
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m12")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text.count("[media chiffre]") == 2
+    assert "aesgcm://" not in ev.text
+    assert fragment1 not in ev.text
+    assert fragment2 not in ev.text
+    assert "https://example.com/page" in ev.text, "plain https links are untouched"
+    assert ev.text.endswith("."), "sentence punctuation after the URL is preserved"
+
+
+def test_inbound_plain_https_media_url_unchanged(adapter_factory, monkeypatch):
+    """(B) No over-redaction: a plaintext https:// media URL keeps the
+    existing behavior (downloaded, replaced by the local media path) — no
+    placeholder appears."""
+    inst = adapter_factory()
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    async def _fake_download(url):
+        return png
+
+    monkeypatch.setattr(inst, "_download_url", _fake_download)
+    monkeypatch.setattr(
+        inst, "_cache_media", lambda data, kind="image", ext=None: "/cache/xmpp_pic.png"
+    )
+    body = "look at https://example.com/pic.jpg please"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m13")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert "[media chiffre]" not in ev.text
+    assert ev.text == "look at /cache/xmpp_pic.png please"
+    assert ev.media_urls == ["/cache/xmpp_pic.png"]
