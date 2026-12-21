@@ -26,16 +26,26 @@ Pinned contract:
   is deliberately not used); presence is checked on the raw XML because
   slixmpp auto-vivifies msg["reply"] even when no <reply/> element is on the
   wire; the quote source is a genuinely plaintext wire stanza (no OMEMO
-  payload), or the decrypted stanza when decryption succeeded AND the
-  sending device trust_level_name == TRUSTED — on any OMEMO stanza without
-  verified origin reply_to_text is None (reply_to_message_id is kept), with
-  never any fallback to the unverified wire body of an OMEMO stanza; a
+  payload) ONLY — slixmpp_omemo's decrypt_message() returns copy(wire
+  stanza) with the body replaced by the plaintext, so the wire <reply/> +
+  <fallback/> metadata is retained UNAUTHENTICATED on the decrypted stanza
+  (OpenCode PR #15 comment 1690, finding 1; decision-19, amending
+  decision-18): on ANY stanza carrying an OMEMO payload reply_to_text is
+  None whatever the sending device's trust level (decryption success +
+  TRUSTED is NOT sufficient), while reply_to_message_id is kept (an id is
+  not content), with never any fallback to the unverified wire body of an
+  OMEMO stanza; a
   stanza whose decryption fails is dropped with NO event dispatched; an
   aesgcm:// URL inside the QUOTED text nulls reply_to_text (XEP-0454: the
-  URL fragment is the AES-256-GCM key — it must never reach the LLM), while
-  one in the reply's own text outside the quoted region does NOT null the
-  quote (the guard scans the exact transmitted quote); every aesgcm:// URL
-  is replaced by the placeholder [media chiffre] in the model-facing event
+  URL fragment is the AES-256-GCM key — it must never reach the LLM), and so
+  does a quote whose XEP-0428 fallback span OVERLAPS an aesgcm:// URL span
+  in the source body (OpenCode PR #15 comment 1690, finding 2: a fallback
+  region that cut mid-URL can carry only the key-bearing URL tail — e.g.
+  "]/img.png#KEY" or "#KEY" — with no scheme left for the scheme guard),
+  while one in the reply's own text outside the quoted region does NOT null
+  the quote; every aesgcm:// URL
+  is replaced IN FULL (the entire URL token, including IPv6 bracket hosts)
+  by the placeholder [media chiffre] in the model-facing event
   text in ALL cases (download success, download failure, multiple
   URLs); no <reply/> element ->
   both fields None; groupchat events additionally carry reply_anchor_override
@@ -318,6 +328,41 @@ class _FakeOmemoDecrypt:
     async def decrypt_message(self, msg):
         self.decrypt_calls.append(msg)
         return self._decrypted, _FakeDeviceInfo(self._trust_level_name)
+
+
+class _FakeOmemoDecryptWireCopy:
+    """Stand-in whose decrypt_message reproduces the REAL slixmpp_omemo
+    2.2.0 xep_0384.decrypt_message() behavior exactly (OpenCode PR #15
+    comment 1690, finding 1): the decrypted stanza is copy(wire stanza) —
+    the body is deleted then set to the decrypted plaintext and the
+    <encrypted/> elements are removed — so the wire <reply/> and <fallback/>
+    elements are RETAINED on the decrypted stanza (they are not part of the
+    authenticated payload; twomemo SCE unpacking is NotImplementedError).
+    The device trust level is configurable (default TRUSTED) and, per
+    decision-19, must NOT license a quote from an OMEMO-carrying stanza."""
+
+    def __init__(self, plaintext: str, trust_level_name: str = "TRUSTED"):
+        self._plaintext = plaintext
+        self._trust_level_name = trust_level_name
+        self.decrypt_calls = []
+
+    async def decrypt_message(self, msg):
+        from copy import copy
+
+        self.decrypt_calls.append(msg)
+        decrypted = copy(msg)
+        # Remove the fallback body, then the OMEMO elements (library order).
+        del decrypted["body"]
+        for ns in (
+            "{eu.siacs.conversations.axolotl}encrypted",
+            "{urn:xmpp:omemo:2}encrypted",
+        ):
+            for elt in decrypted.xml.findall(ns):
+                decrypted.xml.remove(elt)
+        # oldmemo: set the body to the decrypted plaintext. The wire
+        # <reply/> + <fallback/> elements ride along on the copy.
+        decrypted["body"] = self._plaintext
+        return decrypted, _FakeDeviceInfo(self._trust_level_name)
 
 
 class _FakeOmemoDecryptFail:
@@ -1012,13 +1057,17 @@ def test_inbound_reply_aesgcm_in_own_text_keeps_quote(adapter_factory, monkeypat
     assert ev.reply_to_text == quoted
 
 
-def test_inbound_omemo_reply_extracted_from_decrypted_stanza(adapter_factory, monkeypatch):
-    """When OMEMO decryption succeeds AND the sending device is manually
-    verified (trust level TRUSTED), the reply context is extracted from the
-    DECRYPTED stanza (its body + <reply/> live in the AEAD-authenticated
-    payload), never from the wire stanza — and the wire stanza itself is
-    left unmodified. Decryption success alone would NOT suffice for the
-    quote (see the BLINDLY_TRUSTED / UNDECIDED tests below)."""
+def test_inbound_omemo_reply_trusted_device_quote_dropped(adapter_factory, monkeypatch):
+    """(OpenCode PR #15 comment 1690, finding 1; decision-19, amending
+    decision-18): even when OMEMO decryption succeeds AND the sending device
+    is manually verified (trust level TRUSTED), NO quote is transmitted from
+    a stanza carrying an OMEMO payload — slixmpp_omemo's decrypt_message()
+    returns copy(wire stanza) with the body replaced, so the <reply/> +
+    <fallback/> metadata on the decrypted stanza is still unauthenticated
+    wire metadata (the quoted text and its designating metadata are never
+    both authenticated). reply_to_text is None; reply_to_message_id is kept
+    (an id is not content); the decrypted body still reaches the model as
+    the event text, and the wire stanza is left unmodified."""
     quoted = "> Bob:\n> secret question\n"
     own_text = "secret answer"
     decrypted = _make_inbound(
@@ -1035,9 +1084,9 @@ def test_inbound_omemo_reply_extracted_from_decrypted_stanza(adapter_factory, mo
     events = _feed(inst, monkeypatch, wire)
     assert len(events) == 1
     ev = events[0]
-    assert ev.reply_to_message_id == "orig-777"
-    assert ev.reply_to_text == quoted
-    assert own_text in ev.text  # the event text is the decrypted body
+    assert ev.reply_to_message_id == "orig-777", "the replied-to id is kept"
+    assert ev.reply_to_text is None, "no quote from any OMEMO-carrying stanza"
+    assert own_text in ev.text  # the decrypted body still reaches the model
     # The wire stanza is NOT modified by the extraction.
     assert wire.xml.find(f"{{{REPLY_NS}}}reply") is None
     assert wire.get("body") == "This message is OMEMO encrypted."
@@ -1088,14 +1137,20 @@ def test_inbound_omemo_decrypt_failure_drops_stanza(adapter_factory, monkeypatch
 
 
 # ----------------------------------------------------------------------
-# PR #15 counter-review (OpenCode comment 1686) blocking findings:
-# (A) verified-origin quote gate — an OMEMO quote is transmitted ONLY when
-#     decryption succeeded AND the sending device is TRUSTED (manually
-#     verified); decryption success alone (GCM) does not establish the
-#     origin, and there is never any fallback to the unverified wire body
-#     of an OMEMO stanza (reply_to_message_id is kept).
-# (B) every aesgcm:// URL is redacted from the model-facing text in ALL
-#     cases, even when the media download fails.
+# PR #15 counter-review blocking findings on the inbound quote gate:
+# - OpenCode comment 1686 (superseded in its gate form by comment 1690):
+#   (A) verified-origin quote gate, (B) aesgcm redaction in ALL cases.
+# - OpenCode comment 1690 (current, decision-19 amending decision-18):
+#   (A) the quote gate is PAYLOAD-based — on ANY stanza carrying an OMEMO
+#       payload reply_to_text is None whatever the device trust level,
+#       because slixmpp_omemo's decrypt_message() retains the
+#       UNAUTHENTICATED wire <reply/> + <fallback/> metadata on the
+#       decrypted copy (decryption success + TRUSTED is NOT sufficient);
+#       reply_to_message_id is kept (an id is not content), and there is
+#       never any fallback to the unverified wire body of an OMEMO stanza.
+#   (B) every aesgcm:// URL is redacted IN FULL (entire token, IPv6 bracket
+#       hosts included) from the model-facing text in ALL cases, and any
+#       quote whose fallback span overlaps an aesgcm:// URL is omitted.
 # ----------------------------------------------------------------------
 
 _OMEMO_WIRE_INNER = (
@@ -1107,8 +1162,9 @@ _OMEMO_WIRE_INNER = (
 def test_inbound_omemo_reply_blindly_trusted_device_quote_dropped(adapter_factory, monkeypatch):
     """(A) Decryption succeeds but the sending device is only
     BLINDLY_TRUSTED (auto-assigned when allow_untrusted=true — NOT manually
-    verified): decryption success alone (GCM) does not establish the origin,
-    so reply_to_text is None while reply_to_message_id is kept."""
+    verified): pinned a fortiori under the comment-1690 payload-based gate —
+    no quote from ANY OMEMO-carrying stanza whatever the trust level, so
+    reply_to_text is None while reply_to_message_id is kept."""
     quoted = "> Bob:\n> secret question\n"
     decrypted = _make_inbound(
         _reply_inner_xml(quoted + "secret answer", "orig-888", DM_FULL, quoted=quoted),
@@ -1127,8 +1183,8 @@ def test_inbound_omemo_reply_blindly_trusted_device_quote_dropped(adapter_factor
 
 def test_inbound_omemo_reply_undecided_device_quote_dropped(adapter_factory, monkeypatch):
     """(A) Decryption succeeds but the sending device is UNDECIDED (no trust
-    decision made): same gate as BLINDLY_TRUSTED — reply_to_text is None,
-    reply_to_message_id is kept."""
+    decision made): same payload-based gate as BLINDLY_TRUSTED (comment
+    1690) — reply_to_text is None, reply_to_message_id is kept."""
     quoted = "> Bob:\n> secret question\n"
     decrypted = _make_inbound(
         _reply_inner_xml(quoted + "secret answer", "orig-889", DM_FULL, quoted=quoted),
@@ -1163,6 +1219,46 @@ def test_inbound_omemo_stanza_no_decrypt_attempt_quote_dropped(adapter_factory, 
     ev = events[0]
     assert ev.reply_to_message_id == "orig-999", "the replied-to id is kept"
     assert ev.reply_to_text is None, "unverified wire body of an OMEMO stanza is never cited"
+
+
+def test_inbound_omemo_reply_wire_metadata_retained_quote_dropped(
+    adapter_factory, monkeypatch
+):
+    """REGRESSION (OpenCode PR #15 comment 1690, finding 1; decision-19):
+    reproduces the REAL slixmpp_omemo decrypt_message() behavior — the
+    decrypted stanza is copy(wire stanza) with the body deleted then set to
+    the decrypted plaintext and the <encrypted/> elements removed, so the
+    wire <reply/> + <fallback/> elements are RETAINED on the decrypted
+    stanza (unauthenticated wire metadata). Even with a TRUSTED device,
+    reply_to_text must be None on any stanza carrying an OMEMO payload;
+    reply_to_message_id (the wire <reply/> id) is kept — an id is not
+    content."""
+    quoted = "> Bob:\n> wire question\n"
+    wire_body = quoted + "wire answer"
+    wire_inner = (
+        _reply_inner_xml(wire_body, "orig-wire-1", DM_FULL, quoted=quoted)
+        + '<encrypted xmlns="eu.siacs.conversations.axolotl"><header sid="123"/></encrypted>'
+    )
+    wire = _make_inbound(wire_inner, stanza_id="w7")
+    omemo = _FakeOmemoDecryptWireCopy(
+        "decrypted plaintext answer", trust_level_name="TRUSTED"
+    )
+    inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+
+    events = _feed(inst, monkeypatch, wire)
+
+    assert len(events) == 1
+    ev = events[0]
+    # The fake mirrors the library: the decrypted copy retains the wire
+    # <reply/> element, so the id extraction sees it — and the gate still
+    # drops the quote.
+    assert len(omemo.decrypt_calls) == 1
+    assert ev.reply_to_message_id == "orig-wire-1", "the replied-to id is kept"
+    assert ev.reply_to_text is None, (
+        "wire reply/fallback metadata retained on the decrypted copy is "
+        "unauthenticated — no quote from an OMEMO-carrying stanza"
+    )
+    assert "decrypted plaintext answer" in ev.text  # the decrypted body reaches the model
 
 
 def test_inbound_aesgcm_download_success_text_has_local_path(adapter_factory, monkeypatch):
@@ -1291,4 +1387,178 @@ def test_inbound_uppercase_aesgcm_url_redacted(adapter_factory, monkeypatch):
     assert "aesgcm" not in ev.text.lower()
     assert fragment not in ev.text
     assert "#" not in ev.text
+    assert ev.media_urls == []
+
+
+# ----------------------------------------------------------------------
+# OpenCode PR #15 comment 1690, finding 2 (decision-18 hardening): the
+# aesgcm:// redaction pattern matches the ENTIRE URL token — IPv6 bracket
+# hosts included — and any quote whose XEP-0428 fallback span overlaps an
+# aesgcm:// URL span in the source body is omitted (a fallback region that
+# cut mid-URL can carry only the key-bearing URL tail, no scheme left).
+# NOTE: _extract_url() and the case-sensitive download path are deliberately
+# UNCHANGED (decision-18), so a body-extracted IPv6 URL is truncated at "]"
+# for the download; the full-token masking below pins the model-facing text
+# on every path that can carry the URL (download failure, residual after a
+# successful download, case-variant bypass, plain body).
+# ----------------------------------------------------------------------
+
+_IPV6_AESGCM_URL = "aesgcm://[2001:db8::1]/img.png#SECRETKEY"
+
+
+def test_inbound_aesgcm_ipv6_download_failure_text_fully_masked(adapter_factory, monkeypatch):
+    """(1) Body carrying aesgcm://[2001:db8::1]/img.png#SECRETKEY + download
+    FAILURE: the model-facing text shows the placeholder and NEITHER the key
+    fragment NOR the URL tail "]/img.png" survives — the old pattern stopped
+    at "]" and left "]/img.png#SECRETKEY" in the text."""
+    inst = adapter_factory()
+
+    async def _fake_download(url):
+        return None
+
+    monkeypatch.setattr(inst, "_download_aesgcm", _fake_download)
+    body = f"see {_IPV6_AESGCM_URL} now"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m20")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "see [media chiffre] now"
+    assert "[media chiffre]" in ev.text
+    assert "SECRETKEY" not in ev.text
+    assert "]/img.png" not in ev.text
+    assert "aesgcm" not in ev.text.lower()
+    assert "#" not in ev.text
+    assert ev.media_urls == []
+
+
+def test_inbound_aesgcm_ipv6_residual_after_download_success_fully_masked(
+    adapter_factory, monkeypatch
+):
+    """(2) Download SUCCESS path: the extracted URL is a plain https media
+    link (downloaded and replaced by the local path) and the IPv6 aesgcm://
+    URL rides as a RESIDUAL occurrence in the body — the redaction must mask
+    the ENTIRE token: placeholder present, no key fragment, no "]/img.png"
+    tail. (A body-extracted IPv6 URL itself is truncated at "]" by
+    _extract_url — unchanged per decision-18 — so the success path reaches
+    the model-facing text through residual occurrences like this one.)"""
+    inst = adapter_factory()
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    async def _fake_download(url):
+        return png
+
+    monkeypatch.setattr(inst, "_download_url", _fake_download)
+    monkeypatch.setattr(
+        inst, "_cache_media", lambda data, kind="image", ext=None: "/cache/xmpp_fake.png"
+    )
+    body = f"pic https://example.com/p.png and {_IPV6_AESGCM_URL}"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m21")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "pic /cache/xmpp_fake.png and [media chiffre]"
+    assert "SECRETKEY" not in ev.text
+    assert "]/img.png" not in ev.text
+    assert "aesgcm" not in ev.text.lower()
+    assert ev.media_urls == ["/cache/xmpp_fake.png"]
+
+
+def test_inbound_uppercase_aesgcm_ipv6_url_fully_masked(adapter_factory, monkeypatch):
+    """(3) UPPERCASE AESGCM:// variant with an IPv6 bracket host: the
+    case-sensitive download path is bypassed (no download is attempted —
+    pre-existing, out of scope), but the case-insensitive redaction must
+    still mask the ENTIRE URL token including the brackets."""
+    inst = adapter_factory()
+    body = f"see {_IPV6_AESGCM_URL.upper()} now"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m22")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "see [media chiffre] now"
+    assert "SECRETKEY" not in ev.text
+    assert "]/IMG.PNG" not in ev.text
+    assert "AESGCM" not in ev.text
+    assert "aesgcm" not in ev.text.lower()
+    assert "#" not in ev.text
+    assert ev.media_urls == []
+
+
+def test_inbound_reply_quote_overlapping_aesgcm_url_dropped(adapter_factory, monkeypatch):
+    """(4) The XEP-0428 fallback span cuts MID-URL: the quoted region carries
+    only the URL TAIL "]/img.png#SECRETKEY" — no aesgcm:// scheme left, so
+    the scheme guard cannot see it — but the quote span overlaps the aesgcm://
+    URL span in the source body, so reply_to_text is None (the key-bearing
+    tail must never reach the LLM through the reply context).
+    reply_to_message_id is kept."""
+    inst = adapter_factory()
+
+    async def _fake_download(url):
+        return None
+
+    monkeypatch.setattr(inst, "_download_aesgcm", _fake_download)
+    full_url = _IPV6_AESGCM_URL
+    body_text = f"see {full_url} now"
+    url_start = body_text.index(full_url)
+    url_end = url_start + len(full_url)
+    # Quote span = the URL tail starting at the "]" (mid-URL, past the scheme).
+    quote_start = body_text.index("]")
+    quote_end = url_end
+    quoted_tail = body_text[quote_start:quote_end]
+    assert quoted_tail == "]/img.png#SECRETKEY"
+    assert "aesgcm://" not in quoted_tail.lower()
+    inner = (
+        f"<body>{_xml_escape(body_text)}</body>"
+        f'<reply xmlns="{REPLY_NS}" to="{DM_FULL}" id="orig-ov1"/>'
+        f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+        f'<body start="{quote_start}" end="{quote_end}"/></fallback>'
+    )
+    msg = _make_inbound(inner, stanza_id="m23")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-ov1", "the replied-to id is kept"
+    assert ev.reply_to_text is None, "a quote overlapping an aesgcm URL is omitted"
+
+
+def test_inbound_reply_quote_adjacent_to_aesgcm_url_kept(adapter_factory, monkeypatch):
+    """(5) No over-blocking: a quote whose fallback span is DISJOINT from the
+    aesgcm:// URL span (here strictly adjacent — the quote ends exactly where
+    the URL begins) is still kept; the URL in the reply's own text does not
+    null the quote. (The fragment is deliberately invalid so the media
+    download path returns before any network I/O.)"""
+    inst = adapter_factory()
+    quoted = "> Bob:\n> original question\n"
+    own_text = "aesgcm://example.com/f#abc"  # invalid fragment: no network I/O
+    body_text = quoted + own_text
+    quote_end = len(quoted)
+    inner = (
+        f"<body>{_xml_escape(body_text)}</body>"
+        f'<reply xmlns="{REPLY_NS}" to="{DM_FULL}" id="orig-ov2"/>'
+        f'<fallback xmlns="{FALLBACK_NS}" for="{REPLY_NS}">'
+        f'<body start="0" end="{quote_end}"/></fallback>'
+    )
+    msg = _make_inbound(inner, stanza_id="m24")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.reply_to_message_id == "orig-ov2"
+    assert ev.reply_to_text == quoted, "a non-overlapping quote is kept"
+
+
+def test_inbound_aesgcm_ipv6_plain_body_fully_masked(adapter_factory, monkeypatch):
+    """(6) Plain body (no media download: the extracted URL is a plain https
+    hyperlink, not media) carrying an IPv6 aesgcm:// URL — the model-facing
+    redaction masks the ENTIRE token: placeholder present, no key fragment,
+    no "]/img.png" tail, and the plain https link is preserved."""
+    inst = adapter_factory()
+    body = f"see https://example.com/page then {_IPV6_AESGCM_URL}"
+    msg = _make_inbound(f"<body>{_xml_escape(body)}</body>", stanza_id="m25")
+    events = _feed(inst, monkeypatch, msg)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.text == "see https://example.com/page then [media chiffre]"
+    assert "SECRETKEY" not in ev.text
+    assert "]/img.png" not in ev.text
+    assert "aesgcm" not in ev.text.lower()
+    assert "https://example.com/page" in ev.text, "plain https links are untouched"
     assert ev.media_urls == []

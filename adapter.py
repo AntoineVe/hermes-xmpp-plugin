@@ -70,24 +70,6 @@ def _omemo_available() -> bool:
         return False
 
 
-try:
-    from slixmpp_omemo import TrustLevel
-except Exception:
-    # slixmpp-omemo is an optional dependency (see _omemo_available).
-    TrustLevel = None
-
-# Trust-level name that marks a MANUALLY verified sending device (fingerprint
-# verification). OMEMO decryption success alone (AEAD/GCM) authenticates the
-# payload but does not establish that the sending device is trusted, so only
-# this level counts as a verified origin for a transmitted quote.
-_OMEMO_TRUSTED_NAME = "TRUSTED"
-if TrustLevel is not None:
-    _OMEMO_TRUSTED_NAME = (
-        str(getattr(getattr(TrustLevel, "TRUSTED", None), "value", "") or "")
-        or "TRUSTED"
-    )
-
-
 def _parse_bool(value: Any, default: bool = False) -> bool:
     if value is None:
         return default
@@ -311,8 +293,12 @@ def _log_safe_url(url: str) -> str:
     return url
 
 
-# Same aesgcm:// URL pattern XMPPAdapter._extract_url uses.
-_AESGCM_URL_PATTERN = r"aesgcm://[^\s<>\"')\]}]+"
+# Redaction-only aesgcm:// URL pattern (OpenCode PR #15 comment 1690,
+# finding 2): matches the ENTIRE URL token, including IPv6 bracket hosts —
+# the previous pattern stopped at "]" and left the key-bearing tail
+# ("]/img.png#KEY") in the text. Deliberately NOT the _extract_url pattern:
+# the case-sensitive download path is unchanged (decision-18).
+_AESGCM_URL_PATTERN = r"aesgcm://\S+"
 
 
 def _redact_aesgcm_urls(text: str) -> str:
@@ -326,7 +312,10 @@ def _redact_aesgcm_urls(text: str) -> str:
     schemes are case-insensitive): an "AESGCM://" variant bypasses the
     case-sensitive download path (``url.startswith("aesgcm://")`` /
     :meth:`XMPPAdapter._extract_url`, pre-existing) but must still be redacted
-    here. Trailing sentence punctuation (.,;:!?) is stripped from the match
+    here. The match covers the ENTIRE URL token (OpenCode PR #15 comment
+    1690, finding 2) — including IPv6 bracket hosts, which the old pattern
+    truncated at "]", leaving the key-bearing tail in the text. Trailing
+    sentence punctuation (.,;:!?) is stripped from the match
     (the same convention as :meth:`XMPPAdapter._extract_url`) and kept after
     the placeholder.
     """
@@ -338,6 +327,32 @@ def _redact_aesgcm_urls(text: str) -> str:
         return "[media chiffre]" + match.group(0)[len(url):]
 
     return re.sub(_AESGCM_URL_PATTERN, _replace, text, flags=re.IGNORECASE)
+
+
+def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
+    """The XEP-0428 ``<fallback for="urn:xmpp:reply:0">`` body start/end span
+    of ``stanza``, or None when absent or malformed.
+
+    Read from the raw XML (direct children of the message only) so the check
+    does not depend on the optional xep_0428 stanza plugin being registered.
+    The span indexes the stanza's RAW body — the same string
+    ``Reply.get_fallback_body()`` slices — and is used by _on_message() to
+    detect a quoted region that overlaps an aesgcm:// URL (OpenCode PR #15
+    comment 1690, finding 2: a fallback region that cut mid-URL can carry
+    only the key-bearing URL tail, with no scheme left for the scheme
+    guard to see).
+    """
+    for fallback in stanza.xml.findall("{urn:xmpp:fallback:0}fallback"):
+        if (fallback.get("for") or "") != "urn:xmpp:reply:0":
+            continue
+        body_el = fallback.find("{urn:xmpp:fallback:0}body")
+        if body_el is None:
+            return None
+        try:
+            return int(body_el.get("start") or 0), int(body_el.get("end") or 0)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _is_blocked_ssrf_url(url: str) -> bool:
@@ -2937,13 +2952,18 @@ class XMPPAdapter(BasePlatformAdapter):
             encrypted = False
             # Reply-context extraction source (XEP-0461 + OMEMO): the wire
             # stanza by default; switched to the decrypted stanza when OMEMO
-            # decryption succeeds below — the two are never mixed.
+            # decryption succeeds below. NOTE (OpenCode PR #15 comment 1690,
+            # finding 1; decision-19, amending decision-18): slixmpp_omemo's
+            # decrypt_message() builds the decrypted stanza as
+            # copy(wire stanza) — it deletes the body and the <encrypted/>
+            # elements and sets the body to the decrypted plaintext, but it
+            # RETAINS the wire <reply/> and <fallback/> elements (they are
+            # not part of the authenticated payload; twomemo SCE unpacking
+            # is NotImplementedError). The reply metadata on the decrypted
+            # stanza is therefore still UNAUTHENTICATED wire metadata, so no
+            # quote is ever taken from an OMEMO-carrying stanza (gate below);
+            # only the replied-to id (an id is not content) is kept.
             reply_source = msg
-            # Verified quote origin: stays False unless OMEMO decryption
-            # succeeds AND the sending device is manually verified (trust
-            # level TRUSTED). Plaintext stanzas (no OMEMO payload) are
-            # exempted at the gate below via has_encrypted.
-            reply_origin_verified = False
 
             # Only attempt OMEMO decryption if the stanza actually contains an
             # OMEMO <encrypted> payload. If OMEMO is enabled but the message is
@@ -2958,18 +2978,17 @@ class XMPPAdapter(BasePlatformAdapter):
             if omemo is not None and self.omemo_enabled and has_encrypted:
                 try:
                     decrypted, device_info = await omemo.decrypt_message(msg)
-                    # Decryption succeeded: the decrypted payload is
-                    # AEAD-authenticated (OMEMO), so the reply context is
-                    # extracted from the decrypted stanza, never from the
-                    # wire stanza. The quote is transmitted only when the
-                    # sending device is manually verified (TRUSTED):
-                    # decryption success alone (GCM) does not establish the
-                    # origin of the stanza.
+                    # Decryption succeeded: the decrypted BODY is
+                    # AEAD-authenticated (OMEMO). The reply METADATA is not:
+                    # decrypt_message() returns copy(wire stanza) with the
+                    # body replaced by the plaintext, so the wire <reply/>
+                    # and <fallback/> elements ride along UNAUTHENTICATED
+                    # (OpenCode PR #15 comment 1690, finding 1; decision-19).
+                    # The quote gate below therefore drops reply_to_text on
+                    # ANY stanza carrying an OMEMO payload, whatever the
+                    # sending device's trust level; only
+                    # reply_to_message_id is kept.
                     reply_source = decrypted
-                    reply_origin_verified = (
-                        str(getattr(device_info, "trust_level_name", "") or "")
-                        == _OMEMO_TRUSTED_NAME
-                    )
                     body_text = str(decrypted.get("body", "") or "").strip()
                     if body_text and body_text != body:
                         body = body_text
@@ -3257,14 +3276,19 @@ class XMPPAdapter(BasePlatformAdapter):
             # msg["reply"] even when no <reply/> element is on the wire —
             # presence is therefore checked on the raw XML. The extraction
             # source is reply_source: the DECRYPTED stanza when OMEMO
-            # decryption succeeded, the wire stanza otherwise — never mixed,
-            # so an unauthenticated cleartext <reply/> riding next to an
-            # OMEMO payload cannot inject a quote. A quote is transmitted
-            # only from a genuinely plaintext wire stanza (no OMEMO payload)
-            # or from the decrypted content of a TRUSTED (manually verified)
-            # sending device; decryption success alone (GCM) does not
-            # establish the origin, and there is never any fallback to the
-            # unverified wire body of an OMEMO stanza (origin gate below).
+            # decryption succeeded, the wire stanza otherwise. NOTE (OpenCode
+            # PR #15 comment 1690, finding 1; decision-19, amending
+            # decision-18): slixmpp_omemo's decrypt_message() returns
+            # copy(wire stanza) with the body replaced by the plaintext, so
+            # the wire <reply/> + <fallback/> elements are RETAINED on the
+            # decrypted stanza — they are unauthenticated wire metadata, and
+            # neither decryption success nor a TRUSTED (manually verified)
+            # device authenticates them. A quote is therefore transmitted
+            # ONLY from a genuinely plaintext stanza (no OMEMO payload); on
+            # any stanza carrying an OMEMO payload reply_to_text is None
+            # (origin gate below) while reply_to_message_id is kept (an id
+            # is not content), and there is never any fallback to the
+            # unverified wire body of an OMEMO stanza.
             # The <reply/> element carries no body of its own
             # per XEP-0461 (Reply.interfaces == {"id", "to"}); the text is the
             # QUOTED portion of the stanza body — the XEP-0428 fallback body
@@ -3289,18 +3313,39 @@ class XMPPAdapter(BasePlatformAdapter):
                 pass
             # XEP-0454 §3/§7: an aesgcm:// URL carries its AES-256-GCM key in
             # the URL fragment and must never reach the LLM through the reply
-            # context. The guard checks the quote itself — an aesgcm:// URL
-            # in the reply's OWN text (outside the quoted fallback region)
-            # does not null the quote.
+            # context. Two fail-closed guards (OpenCode PR #15 comment 1690,
+            # finding 2):
+            # (1) the quote itself contains the aesgcm:// scheme — an
+            #     aesgcm:// URL in the reply's OWN text (outside the quoted
+            #     fallback region) does not null the quote;
+            # (2) the quoted fallback span OVERLAPS an aesgcm:// URL span in
+            #     the source body — a fallback region that cut mid-URL can
+            #     carry only the key-bearing URL TAIL (e.g. "]/img.png#KEY"
+            #     or "#KEY", no scheme left), which guard (1) cannot see.
             if reply_to_text and "aesgcm://" in reply_to_text.lower():
                 reply_to_text = None
-            # Origin gate: on a stanza carrying an OMEMO payload the quote is
-            # transmitted ONLY when decryption succeeded AND the sending
-            # device is manually verified (TRUSTED). Otherwise — untrusted
-            # device, or no decryption attempted (OMEMO disabled / plugin
-            # missing) — the wire body of an OMEMO stanza is unverified and
-            # must never be cited. reply_to_message_id is kept.
-            if has_encrypted and not reply_origin_verified:
+            elif reply_to_text:
+                span = _reply_fallback_span(reply_source)
+                if span is not None:
+                    quote_start, quote_end = span
+                    source_body = reply_source.get("body", "") or ""
+                    for match in re.finditer(
+                        _AESGCM_URL_PATTERN, source_body, flags=re.IGNORECASE
+                    ):
+                        if quote_start < match.end() and match.start() < quote_end:
+                            reply_to_text = None
+                            break
+            # Origin gate (OpenCode PR #15 comment 1690, finding 1;
+            # decision-19, amending decision-18): on ANY stanza carrying an
+            # OMEMO payload the quote is dropped — after decryption the
+            # library retains the wire (unauthenticated) <reply/> +
+            # <fallback/> metadata, so the quoted text and its designating
+            # metadata are never both authenticated, whatever the sending
+            # device's trust level (decryption success + TRUSTED is NOT
+            # sufficient). Plaintext stanzas (no OMEMO payload) keep the
+            # quote extracted above. reply_to_message_id is kept (an id is
+            # not content).
+            if has_encrypted:
                 reply_to_text = None
             # XEP-0461 §4.1 + XEP-0359: a groupchat reply MUST anchor on the
             # room-assigned stanza-id, never on the stanza id attribute;
