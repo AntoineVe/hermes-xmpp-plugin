@@ -37,7 +37,9 @@ Pinned contract:
   captured for INBOUND messages only, via ``_room_assigned_stanza_id``);
 * refusal semantics: an unknown / foreign message id (never sent by this
   adapter, or sent in a different chat) is refused with NOTHING on the
-  wire; so are a not-connected client and a missing xep_0424 plugin;
+  wire; so are a client whose session is not ready (PR #12 comment 1649,
+  B3 — client presence is not session readiness) and a missing xep_0424
+  plugin;
 * double-emission guard: a successfully retracted id is discarded from
   ``_retractable_ids``, so duplicate ``delete_message`` calls emit nothing;
 * failure semantics (reviewer task23 F4): a stanza whose ``send()`` raised
@@ -57,6 +59,15 @@ Pinned contract:
   send final reply, retract stale preview, keep editing the final reply);
 * ``edit_message`` records its correction stanza's fresh id as retractable
   (the gateway may hold it via ``SendResult.message_id`` chaining).
+* review round 2 (PR #12 comment 1649): a retraction emits the ORIGINAL
+  message id (XEP-0424 §5) — a correction fresh id resolves to its chain
+  root, even after a more recent send (per-id ``_correction_root_of``
+  mapping, which survives the singleton chain state a fresh send pops); on
+  success ALL ids of the retracted message (original + correction fresh
+  ids) are invalidated and only that message's chain is closed, on failure
+  everything is preserved; and the retraction is refused while the session
+  is not ready (slixmpp would park the stanza on a client that a reconnect
+  replaces), WITHOUT consuming the id so the caller's retry can succeed.
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
 Hermes core source onto sys.path only for that interpreter). Under any other
@@ -266,6 +277,10 @@ class _FakeClient:
         self.fail_send = False  # F4 seam: when True, stanza.send() raises
         self.boundjid = JID("bot@example.com/resource")
         self.plugin = {}
+        # Mirrors slixmpp XMLStream._session_started (False until the
+        # session_start event) — read by the adapter's _session_ready()
+        # gate (PR #12 comment 1649, B3).
+        self._session_started = False
 
     def make_message(self, mto=None, mtype=None):
         self.make_calls += 1
@@ -367,6 +382,15 @@ def _enable_retraction(inst):
     inst.client.plugin["xep_0424"] = object()
 
 
+def _mark_session_ready(inst):
+    """Simulate a fully established XMPP session (PR #12 comment 1649, B3):
+    the adapter's connected state, the session_start event for the current
+    client, and slixmpp's own session flag on the fake client."""
+    inst._running = True
+    inst._session_started_event.set()
+    inst.client._session_started = True
+
+
 def _retract_elements(stanza):
     """All ``<retract/>`` elements of a fake stanza, in document order."""
     return stanza.xml.findall(f".//{{{RETRACT_NS}}}retract")
@@ -403,6 +427,7 @@ def test_dm_retraction_sends_retract_stanza(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     result = _run(inst.send(DM_BARE, "hello"))
     assert result.success is True, f"initial send failed: {result.error}"
@@ -439,6 +464,7 @@ def test_retraction_in_omemo_dm_is_plaintext_zero_encrypt_calls(adapter_factory)
     inst = adapter_factory({"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
     inst._omemo_chats.add(DM_BARE)
 
     result = _run(inst.send(DM_BARE, "secret preview"))
@@ -472,6 +498,7 @@ def test_muc_retraction_returns_false_guard(adapter_factory):
     captured for INBOUND messages only)."""
     inst = _make_joined(adapter_factory)
     _enable_retraction(inst)
+    _mark_session_ready(inst)
     # Even a KNOWN id (one we sent) must be refused in a room, so the only
     # possible refusal reason is the MUC guard itself.
     inst._retractable_ids[ROOM] = {"room-msg-1"}
@@ -490,6 +517,7 @@ def test_unknown_or_foreign_id_refused_nothing_on_wire(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     result = _run(inst.send(DM_BARE, "hello"))
     assert result.success is True, f"initial send failed: {result.error}"
@@ -508,6 +536,7 @@ def test_double_emission_guard(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     _run(inst.send(DM_BARE, "hello"))
     target_id = inst._last_sent_id[DM_BARE]
@@ -527,6 +556,7 @@ def test_retraction_does_not_break_following_edit_chain(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     r1 = _run(inst.send(DM_BARE, "still working"))
     assert r1.success is True, f"preview send failed: {r1.error}"
@@ -561,6 +591,7 @@ def test_retracting_last_sent_message_kills_its_correction_chain(adapter_factory
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     _run(inst.send(DM_BARE, "hello"))
     target_id = inst._last_sent_id[DM_BARE]
@@ -577,10 +608,16 @@ def test_retracting_last_sent_message_kills_its_correction_chain(adapter_factory
 def test_correction_fresh_id_is_retractable(adapter_factory):
     """``edit_message`` records its correction stanza's fresh id as
     retractable (the gateway may hold it via ``SendResult.message_id``
-    chaining), so the correction itself can be retracted."""
+    chaining), so the correction itself can be retracted.
+
+    PR #12 comment 1649 (B1/B2): the retraction emits the ORIGINAL id
+    (XEP-0424 §5), not the correction's fresh id; on success the whole
+    chain is invalidated and closed — the original id is no longer
+    retractable and a following edit of the message is refused."""
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     _run(inst.send(DM_BARE, "hello"))
     original_id = inst._last_sent_id[DM_BARE]
@@ -589,10 +626,20 @@ def test_correction_fresh_id_is_retractable(adapter_factory):
     fresh_id = result.message_id
     assert fresh_id and fresh_id != original_id
 
+    # B1: retracting the correction's fresh id emits the ORIGINAL id.
     assert _run(inst.delete_message(DM_BARE, fresh_id)) is True
     stanza = inst.client.sent[-1]
     retracts = _retract_elements(stanza)
-    assert len(retracts) == 1 and retracts[0].get("id") == fresh_id
+    assert len(retracts) == 1 and retracts[0].get("id") == original_id
+
+    # B2: the whole chain is invalidated and closed — the original id is
+    # no longer retractable and an edit of the retracted message is refused.
+    sent_before = len(inst.client.sent)
+    assert _run(inst.delete_message(DM_BARE, original_id)) is False
+    result = _run(inst.edit_message(DM_BARE, original_id, "too late"))
+    assert result.success is False
+    assert result.error == "not the last message"
+    assert len(inst.client.sent) == sent_before, "refusals must emit nothing"
 
 
 def test_delete_message_refused_when_not_connected_or_plugin_missing(adapter_factory):
@@ -602,6 +649,7 @@ def test_delete_message_refused_when_not_connected_or_plugin_missing(adapter_fac
     assert _run(inst.delete_message(DM_BARE, "x")) is False
 
     inst.client = _FakeClient()  # plugin dict has no xep_0424
+    _mark_session_ready(inst)
     inst._retractable_ids[DM_BARE] = {"known-id"}
     assert _run(inst.delete_message(DM_BARE, "known-id")) is False
     assert inst.client.sent == []
@@ -616,6 +664,7 @@ def test_send_failure_before_enqueue_leaves_id_non_retractable(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
     inst.client.fail_send = True
 
     result = _run(inst.send(DM_BARE, "hello"))
@@ -639,6 +688,7 @@ def test_failed_retraction_send_keeps_id_retractable(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
 
     result = _run(inst.send(DM_BARE, "hello"))
     assert result.success is True, f"initial send failed: {result.error}"
@@ -666,6 +716,7 @@ def test_retractable_ids_window_bounded_oldest_evicted(adapter_factory):
     inst = adapter_factory()
     inst.client = _FakeClient()
     _enable_retraction(inst)
+    _mark_session_ready(inst)
     cap = adapter._RETRACTABLE_IDS_CAP
 
     ids = []
@@ -684,3 +735,191 @@ def test_retractable_ids_window_bounded_oldest_evicted(adapter_factory):
     assert _run(inst.delete_message(DM_BARE, oldest_id)) is False
     assert len(inst.client.sent) == sent_before, "evicted-id refusal emits nothing"
     assert _run(inst.delete_message(DM_BARE, newest_id)) is True
+
+
+def test_retract_correction_fresh_id_after_newer_send_emits_original(adapter_factory):
+    """PR #12 comment 1649 (B1): resolving a correction fresh id to its
+    ORIGINAL id must survive a more recent send — the fresh send pops the
+    singleton ``_correction_root``/``_correction_fresh_id`` chain state, so
+    the resolution relies on the per-id ``_correction_root_of`` mapping."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    _run(inst.send(DM_BARE, "hello"))
+    original_id = inst._last_sent_id[DM_BARE]
+    result = _run(inst.edit_message(DM_BARE, original_id, "edited"))
+    assert result.success is True, f"correction failed: {result.error}"
+    fresh_id = result.message_id
+    # A newer, unrelated send pops the singleton correction-chain state.
+    r2 = _run(inst.send(DM_BARE, "unrelated newer message"))
+    assert r2.success is True, f"newer send failed: {r2.error}"
+    assert DM_BARE not in inst._correction_root
+
+    assert _run(inst.delete_message(DM_BARE, fresh_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == original_id
+
+
+def test_retract_original_after_newer_unrelated_send_emits_original(adapter_factory):
+    """PR #12 comment 1649 (B1/B2): retracting the ORIGINAL id after a
+    newer unrelated send still emits the original id on the wire, and only
+    the retracted message's chain is closed — the newer message's edit
+    chain stays intact."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    _run(inst.send(DM_BARE, "hello"))
+    original_id = inst._last_sent_id[DM_BARE]
+    result = _run(inst.edit_message(DM_BARE, original_id, "edited"))
+    assert result.success is True, f"correction failed: {result.error}"
+    r2 = _run(inst.send(DM_BARE, "unrelated newer message"))
+    assert r2.success is True, f"newer send failed: {r2.error}"
+    newer_id = inst._last_sent_id[DM_BARE]
+
+    assert _run(inst.delete_message(DM_BARE, original_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == original_id
+
+    # B2: only the retracted message's chain is closed — the newer
+    # message's edit chain is fully intact.
+    assert inst._last_sent_id[DM_BARE] == newer_id
+    r3 = _run(inst.edit_message(DM_BARE, newer_id, "newer message (edited)"))
+    assert r3.success is True, f"edit of the newer message failed: {r3.error}"
+
+
+def test_retract_original_invalidates_correction_ids(adapter_factory):
+    """PR #12 comment 1649 (B2): after retracting the ORIGINAL id, its
+    correction fresh ids are no longer retractable and an edit must not
+    target the message — the whole chain is invalidated and closed."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    _run(inst.send(DM_BARE, "hello"))
+    original_id = inst._last_sent_id[DM_BARE]
+    result = _run(inst.edit_message(DM_BARE, original_id, "edited"))
+    assert result.success is True, f"correction failed: {result.error}"
+    fresh_id = result.message_id
+
+    assert _run(inst.delete_message(DM_BARE, original_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == original_id
+
+    sent_before = len(inst.client.sent)
+    # The correction fresh id is no longer retractable.
+    assert _run(inst.delete_message(DM_BARE, fresh_id)) is False
+    # An edit must not target the retracted message (either id).
+    result = _run(inst.edit_message(DM_BARE, original_id, "too late"))
+    assert result.success is False
+    assert result.error == "not the last message"
+    result = _run(inst.edit_message(DM_BARE, fresh_id, "too late"))
+    assert result.success is False
+    assert result.error == "not the last message"
+    assert len(inst.client.sent) == sent_before, "refusals must emit nothing"
+
+
+def test_failed_retraction_preserves_full_chain(adapter_factory):
+    """PR #12 comment 1649 (B2): on FAILURE everything is preserved — the
+    original id AND its correction fresh ids stay retractable and the
+    correction chain stays open, so a retry can succeed."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    _run(inst.send(DM_BARE, "hello"))
+    original_id = inst._last_sent_id[DM_BARE]
+    result = _run(inst.edit_message(DM_BARE, original_id, "edited"))
+    assert result.success is True, f"correction failed: {result.error}"
+    fresh_id = result.message_id
+
+    inst.client.fail_send = True
+    assert _run(inst.delete_message(DM_BARE, original_id)) is False
+    assert len(inst.client.sent) == 2, "the failed retraction emits nothing"
+    window = inst._retractable_ids[DM_BARE]
+    assert original_id in window and fresh_id in window, (
+        "a failed retraction must keep every id of the message retractable"
+    )
+    assert inst._last_sent_id[DM_BARE] == fresh_id
+    assert inst._correction_root.get(DM_BARE) == original_id
+    assert inst._correction_fresh_id.get(DM_BARE) == fresh_id
+
+    # Retry once the send path works again: the retraction goes out,
+    # emitting the ORIGINAL id.
+    inst.client.fail_send = False
+    assert _run(inst.delete_message(DM_BARE, fresh_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == original_id
+
+
+def test_retraction_refused_while_session_not_ready_keeps_id_retractable(adapter_factory):
+    """PR #12 comment 1649 (B3): client presence is not session readiness.
+    With the client installed but the session not established, the
+    retraction is refused (False), NOTHING is emitted, and the id stays
+    retractable; once the session is ready the retry goes out."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    # NOT marked ready: the adapter has never connected (not _running, no
+    # session_start event for this client).
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+
+    assert _run(inst.delete_message(DM_BARE, target_id)) is False
+    assert len(inst.client.sent) == 1, "the not-ready refusal must emit nothing"
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "a not-ready refusal must not consume the id (retry allowed)"
+    )
+
+    # Session established: the retry succeeds and the retract hits the wire.
+    _mark_session_ready(inst)
+    assert _run(inst.delete_message(DM_BARE, target_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == target_id
+
+
+def test_retraction_refused_mid_reconnect_id_preserved(adapter_factory):
+    """PR #12 comment 1649 (B3): mid-reconnect (the client object exists
+    but the session is not started — slixmpp would PARK the stanza on a
+    client that a further reconnect replaces), the retraction is refused
+    and the id preserved; after the reconnect completes, the retry goes
+    out."""
+    inst = adapter_factory()
+    inst.client = _FakeClient()
+    _enable_retraction(inst)
+    _mark_session_ready(inst)
+
+    result = _run(inst.send(DM_BARE, "hello"))
+    assert result.success is True, f"initial send failed: {result.error}"
+    target_id = inst._last_sent_id[DM_BARE]
+
+    # Simulate a reconnect in flight: the client object exists but the
+    # adapter is not marked connected, the session_start event was cleared
+    # at the top of connect(), and slixmpp's own session flag is down.
+    inst._running = False
+    inst._session_started_event.clear()
+    inst.client._session_started = False
+
+    assert _run(inst.delete_message(DM_BARE, target_id)) is False
+    assert len(inst.client.sent) == 1, "the mid-reconnect refusal must emit nothing"
+    assert target_id in inst._retractable_ids[DM_BARE], (
+        "a mid-reconnect refusal must not consume the id (retry allowed)"
+    )
+
+    # Reconnect completed: session ready again — the retry hits the wire.
+    _mark_session_ready(inst)
+    assert _run(inst.delete_message(DM_BARE, target_id)) is True
+    stanza = inst.client.sent[-1]
+    retracts = _retract_elements(stanza)
+    assert len(retracts) == 1 and retracts[0].get("id") == target_id

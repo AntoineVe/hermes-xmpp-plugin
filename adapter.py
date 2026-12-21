@@ -536,6 +536,18 @@ class XMPPAdapter(BasePlatformAdapter):
         # _resolve_correction_target.
         self._correction_root: Dict[str, str] = {}
         self._correction_fresh_id: Dict[str, str] = {}
+        # TASK-23 (PR #12 review comment 1649, B1/B2): per-id mapping of each
+        # correction stanza's FRESH id to its chain's ORIGINAL id. Unlike the
+        # singleton ``_correction_root`` / ``_correction_fresh_id`` above —
+        # which a fresh send pops at the post-enqueue recording point — this
+        # mapping SURVIVES newer sends, so a retraction can still resolve a
+        # correction fresh id to the original id XEP-0424 §5 requires and
+        # invalidate the whole chain on success. Written only by
+        # ``edit_message`` at its post-enqueue recording point; pruned when
+        # the id leaves the bounded ``_retractable_ids`` window (see
+        # ``_record_retractable_id``) or is retracted, so it stays bounded by
+        # the window.
+        self._correction_root_of: Dict[str, str] = {}
         # XEP-0424 retraction state (TASK-23): per bare JID, the ids of the
         # stanzas THIS adapter sent that may still be retracted. Filled only
         # at the post-enqueue recording points (_record_enqueued_id for
@@ -1175,6 +1187,13 @@ class XMPPAdapter(BasePlatformAdapter):
             # injected directly by a test fake) with a capped window.
             ids = deque(maxlen=_RETRACTABLE_IDS_CAP)
             self._retractable_ids[recipient_bare] = ids
+        # TASK-23 (PR #12 comment 1649, B1): when the window is full, the
+        # append below evicts the OLDEST id — drop its correction-root
+        # mapping at the same point so ``_correction_root_of`` stays bounded
+        # by the window (a no-op when the evicted id is not a correction
+        # fresh id).
+        if ids.maxlen is not None and len(ids) >= ids.maxlen:
+            self._correction_root_of.pop(ids[0], None)
         ids.append(stanza_id)
 
     def _record_enqueued_id(self, recipient_bare: str, stanza: Any) -> None:
@@ -2080,6 +2099,11 @@ class XMPPAdapter(BasePlatformAdapter):
             # passes the original id or this correction's fresh id.
             self._correction_root[recipient_bare] = target_id
             self._correction_fresh_id[recipient_bare] = new_id
+            # TASK-23 (PR #12 comment 1649, B1/B2): per-id root mapping — a
+            # retraction of this correction's fresh id must emit the ORIGINAL
+            # id (XEP-0424 §5) and invalidate the whole chain, even after a
+            # newer send popped the singleton chain state above.
+            self._correction_root_of[new_id] = target_id
             return SendResult(success=True, message_id=new_id)
         except Exception as exc:
             logger.warning("XMPP: edit_message failed for %s: %s", recipient_bare, exc)
@@ -2088,6 +2112,58 @@ class XMPPAdapter(BasePlatformAdapter):
     # -----------------------------------------------------------------
     # XEP-0424 Message Retraction (delete_message) — TASK-23
     # -----------------------------------------------------------------
+
+    def _session_ready(self) -> bool:
+        """True when the XMPP session can emit stanzas on the wire NOW.
+
+        PR #12 review comment 1649 (blocking B3): client PRESENCE is not
+        session READINESS. While a (re)connect is in flight ``self.client``
+        already exists but its XMPP session is not started yet, and
+        slixmpp's ``XMLStream.send()`` PARKS outgoing stanzas until the next
+        ``session_start`` (xmlstream.py: ``if not self._always_send_everything
+        and not self._session_started`` -> ``__queued_stanzas``, flushed by
+        ``_set_session_start``) — on a client that a further reconnect
+        replaces, a parked retraction is lost while ``delete_message`` would
+        still return True, so the gateway never retries. Readiness therefore
+        requires the adapter's own connected state (``is_connected`` — only
+        True after ``connect()`` awaited ``session_start``, False again on
+        every disconnect) AND the ``session_start`` event to have fired for
+        the CURRENT client (``_session_started_event``, cleared at the top of
+        every ``connect()``), plus — when the client exposes it — slixmpp's
+        own ``_session_started`` flag that gates ``XMLStream.send()``.
+        slixmpp binds that flag on ``session_start`` before the adapter's own
+        handler runs, so the adapter event already implies it; the flag is
+        honored as defense-in-depth when present.
+        """
+        client = self.client
+        if client is None:
+            return False
+        if not self.is_connected or not self._session_started_event.is_set():
+            return False
+        return bool(getattr(client, "_session_started", True))
+
+    def _resolve_retraction_target(self, recipient_bare: str, message_id: str) -> str:
+        """Resolve the id a retraction must emit (XEP-0424 §5: the ORIGINAL id).
+
+        PR #12 review comment 1649 (blocking B1): a correction stanza carries
+        a FRESH id while every ``<replace/>`` keeps targeting the original,
+        so retracting a correction's fresh id must emit the ORIGINAL message
+        id. Resolution uses the per-id ``_correction_root_of`` mapping
+        (written by ``edit_message`` at its post-enqueue recording point) so
+        it still works after a more recent send popped the singleton
+        ``_correction_root`` / ``_correction_fresh_id`` chain state; the
+        singleton mapping serves as a fallback for chain state recorded
+        before the per-id mapping existed. Ids that are not correction fresh
+        ids resolve to themselves.
+        """
+        root = self._correction_root_of.get(message_id)
+        if root is not None:
+            return root
+        if message_id == self._correction_fresh_id.get(recipient_bare):
+            root = self._correction_root.get(recipient_bare)
+            if root is not None:
+                return root
+        return message_id
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a previously sent message via XEP-0424 Message Retraction.
@@ -2116,32 +2192,57 @@ class XMPPAdapter(BasePlatformAdapter):
           until that mapping exists (fastfinge@c04530e guard kept —
           ``_last_sent_id`` / ``_retractable_ids`` track client-generated
           ids only, which is NOT sufficient for XEP-0424 in MUC);
-        * xep_0424 plugin unavailable or client not connected.
+        * xep_0424 plugin unavailable;
+        * session not ready (PR #12 comment 1649, B3): client presence is
+          not session readiness — while a (re)connect is in flight slixmpp
+          would PARK the retraction on a client that a further reconnect
+          replaces (a lost retraction reported as success). The refusal
+          returns False WITHOUT consuming the id: it stays in
+          ``_retractable_ids`` so the caller's retry can succeed once the
+          session is back (see ``_session_ready``).
 
-        OMEMO policy (decision-6 / decision-1): the retraction stanza is
-        BODY-LESS (no ``<body/>``, no fallback text), so it is sent
-        PLAINTEXT even on OMEMO-active DMs — there is nothing to encrypt
-        and slixmpp-omemo cannot encrypt body-less stanzas
-        (``encrypt_message()`` returns None for them). decision-1's
-        fail-closed gate covers message BODIES only; body-less signaling
-        stanzas are outside its perimeter (decision-6, item 2). NOTE:
-        decision-6's enumeration names XEP-0444/0333 explicitly; its stated
-        rationale covers body-less signaling stanzas generally — flagged
-        in the TASK-23 notes for owner confirmation. The stanza is built
-        directly and never routed through the OMEMO encryption path.
+        Target id (PR #12 comment 1649, B1): XEP-0424 §5 requires the
+        ORIGINAL message id. A correction stanza carries a fresh id, so the
+        given id is resolved through ``_resolve_retraction_target`` — a
+        correction fresh id retracts its chain root, even after a more
+        recent send; any other id is emitted as given.
 
-        On success the retracted id is dropped from ``_retractable_ids``
-        (a duplicate call is then refused — double-emission guard). When
-        the retracted id was the chat's last-sent id, ``_last_sent_id``
-        and the XEP-0308 correction-chain state are cleared so a following
-        ``edit_message`` of the retracted message is refused (the gateway
-        falls back to a fresh send) instead of correcting a message that
-        no longer exists. The retraction stanza itself NEVER becomes the
-        last-sent id: it is not a correctable message, and pointing
-        ``_last_sent_id`` at it would break the edit chain of the message
-        that follows it.
+        OMEMO policy (decision-17, accepted — addendum to decision-6 /
+        decision-1): the retraction stanza is BODY-LESS (no ``<body/>``, no
+        fallback text), so it is sent PLAINTEXT even on OMEMO-active DMs —
+        there is nothing to encrypt and slixmpp-omemo cannot encrypt
+        body-less stanzas (``encrypt_message()`` returns None for them).
+        decision-17 settles explicitly what decision-6's item 2 states
+        generally: decision-1's fail-closed gate covers message BODIES
+        only; body-less signaling stanzas are outside its perimeter. The
+        stanza is built directly and never routed through the OMEMO
+        encryption path.
+
+        On success (PR #12 comment 1649, B2) ALL ids associated with the
+        retracted message are invalidated — the original AND every
+        correction fresh id that resolves to it (a duplicate call on any of
+        them is then refused — double-emission guard) — and only that
+        message's chain is closed: when the chat's last-sent id or the
+        active XEP-0308 correction chain belongs to the retracted message,
+        ``_last_sent_id`` / ``_correction_root`` / ``_correction_fresh_id``
+        are cleared so a following ``edit_message`` of the retracted message
+        is refused (the gateway falls back to a fresh send) instead of
+        correcting a message that no longer exists; other messages' chains
+        stay intact. On FAILURE (the retraction stanza's ``send()`` raising)
+        the state is preserved — every id stays retractable (retry allowed).
+        The retraction stanza itself NEVER becomes the last-sent id: it is
+        not a correctable message, and pointing ``_last_sent_id`` at it would
+        break the edit chain of the message that follows it.
         """
-        if self.client is None:
+        if not self._session_ready():
+            # B3: refuse WITHOUT consuming the id — it stays in
+            # ``_retractable_ids`` so the caller's retry can succeed once
+            # the session is back.
+            logger.debug(
+                "XMPP: refusing retraction of id %s in %s (session not ready)",
+                message_id,
+                chat_id,
+            )
             return False
 
         try:
@@ -2177,12 +2278,17 @@ class XMPPAdapter(BasePlatformAdapter):
             logger.warning("XMPP: xep_0424 plugin not available; retraction disabled")
             return False
 
+        # B1: emit the ORIGINAL id (XEP-0424 §5) — a correction fresh id
+        # resolves to its chain root, even after a more recent send.
+        retract_target = self._resolve_retraction_target(recipient_bare, message_id)
+
         try:
-            # Body-less signaling stanza (decision-6): built directly, sent
-            # PLAINTEXT even on OMEMO-active DMs (nothing to encrypt).
+            # Body-less signaling stanza (decision-17 / decision-6): built
+            # directly, sent PLAINTEXT even on OMEMO-active DMs (nothing to
+            # encrypt).
             msg = self.client.make_message(mto=recipient, mtype="chat")
             msg["id"] = self.client.new_id()
-            msg["retract"]["id"] = message_id
+            msg["retract"]["id"] = retract_target
             try:
                 # XEP-0334 <store/> hint (urn:xmpp:hints; slixmpp's
                 # send_retraction sets it): asks the server to archive the
@@ -2193,25 +2299,45 @@ class XMPPAdapter(BasePlatformAdapter):
             msg.send()
         except Exception as exc:
             logger.warning("XMPP: delete_message failed for %s: %s", recipient_bare, exc)
+            # Failure: state preserved — every id of the message stays
+            # retractable (retry allowed).
             return False
 
         # State update — no await between send() and here, so the critical
         # section is atomic on the event loop.
+        # B2: invalidate ALL ids associated with the retracted message (the
+        # original AND every correction fresh id that resolves to it), not
+        # just the provided id.
         retractable = self._retractable_ids.get(recipient_bare)
+        doomed = []
         if retractable is not None:
-            # Tolerant drop: deque.remove raises ValueError and set.remove
-            # raises KeyError when the id is absent (test fakes may inject
-            # a plain set). The id was membership-checked above with no
-            # await in between, so it is present on the production path.
-            try:
-                retractable.remove(message_id)
-            except (ValueError, KeyError):
-                pass
-        if self._last_sent_id.get(recipient_bare) == message_id:
-            # The retracted message was the last stanza we sent: it no
-            # longer exists on the wire, so the correction chain targeting
-            # it is dead — clear the state so a following edit_message is
-            # refused and the gateway falls back to a fresh send.
+            for tracked_id in list(retractable):
+                if tracked_id == retract_target or (
+                    self._resolve_retraction_target(recipient_bare, tracked_id)
+                    == retract_target
+                ):
+                    doomed.append(tracked_id)
+            for tracked_id in doomed:
+                # Tolerant drop: deque.remove raises ValueError and
+                # set.remove raises KeyError when the id is absent (test
+                # fakes may inject a plain set). The ids were
+                # membership-checked above with no await in between, so they
+                # are present on the production path.
+                try:
+                    retractable.remove(tracked_id)
+                except (ValueError, KeyError):
+                    pass
+                self._correction_root_of.pop(tracked_id, None)
+        # Close ONLY the retracted message's chain: clear the last-sent id
+        # and the XEP-0308 correction-chain state when they belong to the
+        # retracted message, so a following edit_message is refused (the
+        # gateway falls back to a fresh send); other messages' chains stay
+        # intact.
+        if (
+            self._last_sent_id.get(recipient_bare) in doomed
+            or self._correction_root.get(recipient_bare) == retract_target
+            or self._correction_fresh_id.get(recipient_bare) in doomed
+        ):
             self._last_sent_id.pop(recipient_bare, None)
             self._correction_root.pop(recipient_bare, None)
             self._correction_fresh_id.pop(recipient_bare, None)
