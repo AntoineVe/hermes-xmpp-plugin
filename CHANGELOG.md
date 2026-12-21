@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.1.0] - 2026-12-21
+
+### Added
+- **XEP-0444 message reactions (PR #1).** The adapter sends reactions while
+  processing (👀 on start, ✅/❌ on completion), ported from the fastfinge
+  lineage (TASK-21); `XMPP_REACTIONS=false` disables them.
+- **XEP-0308 message editing (PR #9).** `edit_message` emits a Last Message
+  Correction targeting the original message id, emitted only on recorded
+  plaintext chains, and refused fail-closed on protected, unknown, or
+  OMEMO-required targets (decision-19).
+- **XEP-0424 message retraction (PR #12).** `delete_message` retracts the
+  original id and closes the full correction chain, refusing while the OMEMO
+  session is not ready (TASK-23, decision-17; §1 superseded on OMEMO targets
+  by decision-19).
+- **XEP-0461 threaded replies (PR #15).** Inbound replies carry a thread
+  anchor and `reply_to_text` is the quoted fallback text per the Hermes
+  contract, ported from the fastfinge lineage (TASK-22).
+- **TASK-34 provenance tracking (backlog task opened only).** PR #19 opened
+  the still-To-Do backlog task for tracking the Hermes provenance of each
+  ported lineage; no code or docs for it shipped in this release.
+
+### Fixed
+- **OMEMO confidentiality hardening (decisions 18/19/20).** No quote is
+  extracted from OMEMO-payload stanzas (wire reply/fallback metadata is
+  unauthenticated after decryption); citations come only from genuinely
+  plaintext stanzas; `aesgcm://` URLs are whole-token masked.
+- **Whole-token `aesgcm://` masking.** Redaction masks the entire URL token,
+  including bare IPv6 bracket hosts, and preserves trailing delimiters so
+  surrounding closers are not swallowed.
+- **Target-scoped fail-closed refusals on OMEMO targets.** Reactions, edits,
+  and retractions aimed at an OMEMO-active target are refused instead of
+  downgrading to plaintext; a threaded reply breaks the thread rather than
+  emitting a cleartext reply link.
+- **PR #20 follow-up (decision-20 accepted).** Trailing closers are preserved
+  in the aesgcm redaction and the README decision citation is fixed.
+
+### Changed
+- **Refusals are log-only.** OMEMO policy refusals are recorded at
+  WARNING/INFO level only; no user-facing error stanza is sent.
+
 ## [2.0.0] - 2026-09-20
 
 This public release bundles the private-forge 1.4.0 through 1.12.1 iterations
