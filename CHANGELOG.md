@@ -1,5 +1,41 @@
 # Changelog
 
+## [2.1.0] - 2026-12-21
+
+### Added
+- **XEP-0444 message reactions (PR #1).** The adapter sends reactions while
+  processing (👀 on start, ✅/❌ on completion), ported from the fastfinge
+  lineage (TASK-21); `XMPP_REACTIONS=false` disables them.
+- **XEP-0308 message editing (PR #9).** `edit_message` emits a Last Message
+  Correction against the adapter's own last-sent stanza id per chat, with the
+  correction marker verified in encrypted XML (TASK-24).
+- **XEP-0424 message retraction (PR #12).** `delete_message` retracts the
+  original id and closes the full correction chain, refusing while the OMEMO
+  session is not ready (TASK-23, decision-17).
+- **XEP-0461 threaded replies (PR #15).** Inbound replies carry a thread
+  anchor and `reply_to_text` is the quoted fallback text per the Hermes
+  contract, ported from the fastfinge lineage (TASK-22).
+- **TASK-34 provenance tracking docs.** Backlog tracking of the Hermes
+  provenance for each ported lineage (merged via PR #19).
+
+### Fixed
+- **OMEMO confidentiality hardening (decisions 18/19/20).** Quotes and
+  citations are now taken only from plaintext (trusted, decrypted) stanzas,
+  never from ciphertext bodies.
+- **Whole-token `aesgcm://` masking.** Redaction masks the entire URL token,
+  including bare IPv6 bracket hosts, and preserves trailing delimiters so
+  surrounding closers are not swallowed.
+- **Target-scoped fail-closed refusals on OMEMO targets.** Reactions, edits,
+  and retractions aimed at an OMEMO-active target are refused instead of
+  downgrading to plaintext; a threaded reply breaks the thread rather than
+  emitting a cleartext reply link.
+- **PR #20 follow-up (decision-20 accepted).** Trailing closers are preserved
+  in the aesgcm redaction and the README decision citation is fixed.
+
+### Changed
+- **Refusals are log-only.** OMEMO policy refusals are recorded at
+  WARNING/INFO level only; no user-facing error stanza is sent.
+
 ## [2.0.0] - 2026-09-20
 
 This public release bundles the private-forge 1.4.0 through 1.12.1 iterations
