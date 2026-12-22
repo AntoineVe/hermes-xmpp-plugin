@@ -305,9 +305,15 @@ class HermesOMEMO(XEP_0384):
           - session keys /{ns}/{jid}/{id}/... are NOT deleted here: they are
             pruned by prune_stale_sessions now that the ID is no longer
             listed;
-          - no exception ever propagates: startup must never crash on cleanup.
+          - no exception ever propagates: startup must never crash on cleanup;
+          - the kept list is assigned BEFORE the per-device subkeys are
+            deleted, so a mid-pass exception cannot leave the list pointing
+            at IDs whose active record is already gone (review P3.6, ticket
+            #23; the __init__ sanitize remains the repair net for orphans).
 
-        Returns the number of device IDs removed from peer lists.
+        Returns the number of device IDs removed from peer lists. Returns 0
+        (with a distinct WARNING) when the removals were computed but the
+        storage save failed (review P3.5, ticket #23).
         """
         storage = self._storage
         removed = 0
@@ -342,6 +348,7 @@ class HermesOMEMO(XEP_0384):
                     continue
                 current = list(storage._data.get(key, []) or [])
                 kept = []
+                dropped = []
                 for device_id in current:
                     active = storage._data.get(f"/devices/{jid}/{device_id}/active")
                     if (
@@ -350,13 +357,11 @@ class HermesOMEMO(XEP_0384):
                         and all(value is False for value in active.values())
                     ):
                         # Explicitly inactive in every namespace: drop the ID
-                        # from the list and delete its per-device keys.
+                        # from the list; its per-device keys are deleted AFTER
+                        # the kept list is assigned (review P3.6, ticket #23).
                         removed += 1
-                        prefix = f"/devices/{jid}/{device_id}/"
-                        for sub_key in list(storage._data.keys()):
-                            if sub_key.startswith(prefix):
-                                del storage._data[sub_key]
-                        logger.warning(
+                        dropped.append(device_id)
+                        logger.info(
                             "OMEMO: reconcile removed device %s/%s from the "
                             "device list (inactive in all namespaces)",
                             jid, device_id,
@@ -372,9 +377,30 @@ class HermesOMEMO(XEP_0384):
                                 jid, device_id,
                             )
                 if len(kept) != len(current):
+                    # Review P3.6 (ticket #23): assign the kept list BEFORE
+                    # deleting the per-device subkeys, so an exception during
+                    # the deletion cannot leave the list pointing at IDs whose
+                    # active record is already gone (fail-closed ordering; the
+                    # __init__ sanitize remains the repair net for orphans).
                     storage._data[key] = kept
+                    for device_id in dropped:
+                        prefix = f"/devices/{jid}/{device_id}/"
+                        for sub_key in list(storage._data.keys()):
+                            if sub_key.startswith(prefix):
+                                del storage._data[sub_key]
             if removed:
-                await storage._save()
+                try:
+                    await storage._save()
+                except Exception as exc:
+                    # Review P3.5 (ticket #23): the removals were computed but
+                    # not persisted — distinct WARNING and report 0 so callers
+                    # do not log a false success.
+                    logger.warning(
+                        "OMEMO: reconcile computed %d removals but they were "
+                        "not persisted (storage save failed): %s",
+                        removed, exc,
+                    )
+                    return 0
                 logger.info(
                     "OMEMO: reconciled device lists, removed %d inactive device IDs",
                     removed,

@@ -21,6 +21,7 @@ only pytest/ruff/pyyaml) this module skips cleanly.
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -93,9 +94,10 @@ def test_allow_untrusted_default_and_config(tmp_path, storage_stub):
 
 
 # ---------------------------------------------------------------------------
-# TASK-38 / Gitea ticket #23 — RED pins for the decision-22 fix ("deleted
-# OMEMO device id resurfacing in startup logs"): bugfix of the prune peer
-# loop (device id at parts[3], both namespaces) + NEW
+# TASK-38 / Gitea ticket #23 — pins for the decision-22 fix ("deleted
+# OMEMO device id resurfacing in startup logs"), GREEN on HEAD
+# (provenance ticket #23 / decision-22): bugfix of the prune peer
+# loop (device id at parts[3], both namespaces) +
 # HermesOMEMO.reconcile_device_lists() called from adapter._finish_setup.
 #
 # Store key layouts (vendored library, read-only):
@@ -171,6 +173,9 @@ def test_sanitize_device_lists_keeps_namespaced_ids_and_drops_orphans(tmp_path):
         # 333 is in no list -> orphaned per-device keys.
         f"/devices/{PEER_JID}/333/namespaces": [_OLD_NS],
         f"/devices/{PEER_JID}/333/active": {_OLD_NS: False},
+        # Malformed key with len(parts) < 5 (no <attr> component): the
+        # orphan sweep must SKIP it without raising (review P3.9b, ticket #23).
+        f"/devices/{PEER_JID}/999": "malformed",
     })
     store = plugin._storage._data
     assert store[f"/devices/{PEER_JID}/list"] == [111]
@@ -179,6 +184,9 @@ def test_sanitize_device_lists_keeps_namespaced_ids_and_drops_orphans(tmp_path):
     assert f"/devices/{PEER_JID}/222/label" not in store
     assert f"/devices/{PEER_JID}/333/namespaces" not in store
     assert f"/devices/{PEER_JID}/333/active" not in store
+    # P3.9b: the malformed len(parts)<5 key is skipped (left untouched)
+    # and construction did not raise.
+    assert store[f"/devices/{PEER_JID}/999"] == "malformed"
 
 
 def test_prune_stale_sessions_prunes_unlisted_device_in_both_namespaces(tmp_path):
@@ -190,7 +198,8 @@ def test_prune_stale_sessions_prunes_unlisted_device_in_both_namespaces(tmp_path
     int("session") ValueError -> no-op, and only iterates the oldmemo
     namespace. After the decision-22 fix, sessions of a device NOT in the
     current list are deleted under BOTH namespaces while sessions of a
-    LISTED device are kept. RED on the current code.
+    LISTED device are kept. Pin GREEN on HEAD (provenance ticket #23 /
+    decision-22).
     """
     plugin = _make_plugin(tmp_path, {
         f"/devices/{PEER_JID}/list": [111],
@@ -218,12 +227,12 @@ def test_prune_stale_sessions_prunes_unlisted_device_in_both_namespaces(tmp_path
         assert key not in store, f"stale session key survived prune: {key}"
 
 
-def test_reconcile_device_lists_removes_fully_inactive_peer_device(tmp_path):
+def test_reconcile_device_lists_removes_fully_inactive_peer_device(tmp_path, caplog):
     """C3a (TASK-38): reconcile_device_lists (NEW, decision-22) removes a
     peer device whose explicit /devices/{jid}/{id}/active record is a dict
     with ALL its namespaces False: the id leaves /devices/{jid}/list and
-    its per-device keys /devices/{jid}/{id}/* are deleted. RED until the
-    method exists.
+    its per-device keys /devices/{jid}/{id}/* are deleted. Pin GREEN on
+    HEAD (provenance ticket #23 / decision-22).
     """
     plugin = _make_plugin(tmp_path, {
         "/own_device_id": 999,
@@ -237,8 +246,26 @@ def test_reconcile_device_lists_removes_fully_inactive_peer_device(tmp_path):
         f"/devices/{PEER_JID}/222/active": {_OLD_NS: False, _NEW_NS: False},
         f"/devices/{PEER_JID}/222/label": "gone from server",
     })
-    _run(plugin.reconcile_device_lists())
+    with caplog.at_level(logging.INFO, logger="omemo_plugin"):
+        removed = _run(plugin.reconcile_device_lists())
     store = plugin._storage._data
+    # P3.9a (ticket #23): the returned count is the number of device IDs
+    # removed from peer lists (1 id here), NOT the number of deleted keys
+    # (3 keys here: namespaces, active, label).
+    assert removed == 1
+    # P3.11 (ticket #23): the routine removal is logged at INFO, never at
+    # WARNING (WARNING is reserved for the fail-closed keep on a malformed
+    # active record).
+    assert any(
+        record.levelno == logging.INFO
+        and "reconcile removed device" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelno == logging.WARNING
+        and "reconcile removed device" in record.getMessage()
+        for record in caplog.records
+    )
     assert store[f"/devices/{PEER_JID}/list"] == [111]
     assert not any(key.startswith(f"/devices/{PEER_JID}/222/") for key in store)
     assert f"/devices/{PEER_JID}/111/namespaces" in store
@@ -249,8 +276,8 @@ def test_reconcile_device_lists_removes_fully_inactive_peer_device(tmp_path):
 
 def test_reconcile_device_lists_keeps_device_with_one_active_namespace(tmp_path):
     """C3b (TASK-38): a multi-namespace peer device with one namespace
-    still active is KEPT (fail-closed on any doubt). RED until
-    reconcile_device_lists exists.
+    still active is KEPT (fail-closed on any doubt). Pin GREEN on HEAD
+    (provenance ticket #23 / decision-22).
     """
     plugin = _make_plugin(tmp_path, {
         "/own_device_id": 999,
@@ -272,15 +299,16 @@ def test_reconcile_device_lists_keeps_device_with_one_active_namespace(tmp_path)
 
 
 def test_reconcile_device_lists_fail_closed_on_missing_or_malformed_active(tmp_path):
-    """C3c (TASK-38): fail-closed — a peer id whose active record is absent
-    or not a dict is KEPT, and no exception propagates out of
-    reconcile_device_lists. RED until the method exists.
+    """C3c (TASK-38): fail-closed — a peer id whose active record is absent,
+    not a dict, or an EMPTY dict is KEPT, and no exception propagates out of
+    reconcile_device_lists. Pin GREEN on HEAD (provenance ticket #23 /
+    decision-22).
     """
     plugin = _make_plugin(tmp_path, {
         "/own_device_id": 999,
         f"/devices/{OWN_JID}/list": [999],
         f"/devices/{OWN_JID}/999/namespaces": [_OLD_NS],
-        f"/devices/{PEER_JID}/list": [111, 222, 223],
+        f"/devices/{PEER_JID}/list": [111, 222, 223, 224],
         f"/devices/{PEER_JID}/111/namespaces": [_OLD_NS],
         f"/devices/{PEER_JID}/111/active": {_OLD_NS: True},
         # 222: no active record at all -> doubt -> keep
@@ -288,13 +316,52 @@ def test_reconcile_device_lists_fail_closed_on_missing_or_malformed_active(tmp_p
         # 223: active record is not a dict -> doubt -> keep
         f"/devices/{PEER_JID}/223/namespaces": [_OLD_NS, _NEW_NS],
         f"/devices/{PEER_JID}/223/active": "yes",
+        # 224: active record is an EMPTY dict -> doubt -> keep (P3.9c,
+        # ticket #23: the all-False check requires a non-empty dict)
+        f"/devices/{PEER_JID}/224/namespaces": [_OLD_NS],
+        f"/devices/{PEER_JID}/224/active": {},
     })
     _run(plugin.reconcile_device_lists())  # must not raise
     store = plugin._storage._data
-    assert store[f"/devices/{PEER_JID}/list"] == [111, 222, 223]
+    assert store[f"/devices/{PEER_JID}/list"] == [111, 222, 223, 224]
     assert f"/devices/{PEER_JID}/222/namespaces" in store
     assert f"/devices/{PEER_JID}/223/namespaces" in store
     assert f"/devices/{PEER_JID}/223/active" in store
+    # P3.9c: active == {} (empty dict) -> keep fail-closed.
+    assert f"/devices/{PEER_JID}/224/namespaces" in store
+    assert f"/devices/{PEER_JID}/224/active" in store
+
+
+def test_reconcile_device_lists_save_failure_returns_zero_and_warns(
+    tmp_path, monkeypatch, caplog
+):
+    """P3.5 (review, ticket #23): when ``storage._save()`` raises, reconcile
+    logs a distinct WARNING (N removals computed but not persisted) and
+    returns 0, so callers do not log a false success.
+    """
+    plugin = _make_plugin(tmp_path, {
+        "/own_device_id": 999,
+        f"/devices/{OWN_JID}/list": [999],
+        f"/devices/{OWN_JID}/999/namespaces": [_OLD_NS],
+        f"/devices/{PEER_JID}/list": [111, 222],
+        f"/devices/{PEER_JID}/111/namespaces": [_OLD_NS],
+        f"/devices/{PEER_JID}/111/active": {_OLD_NS: True},
+        f"/devices/{PEER_JID}/222/namespaces": [_OLD_NS],
+        f"/devices/{PEER_JID}/222/active": {_OLD_NS: False},
+    })
+
+    async def _raising_save():
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(plugin._storage, "_save", _raising_save)
+    with caplog.at_level(logging.WARNING, logger="omemo_plugin"):
+        removed = _run(plugin.reconcile_device_lists())
+    assert removed == 0
+    assert any(
+        record.levelno == logging.WARNING
+        and "not persisted" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_prune_stale_sessions_own_branch_keeps_only_active_own_device(tmp_path):
@@ -323,7 +390,7 @@ def test_reconcile_device_lists_never_touches_own_jid_list(tmp_path):
     """C4b (TASK-38): reconcile NEVER touches the bot's own JID list — not
     even a fully-inactive own id, and not the own active id even when it
     carries an inactive flag. Peer lists are still reconciled in the same
-    run. RED until reconcile_device_lists exists.
+    run. Pin GREEN on HEAD (provenance ticket #23 / decision-22).
     """
     plugin = _make_plugin(tmp_path, {
         "/own_device_id": 999,
@@ -373,8 +440,8 @@ def test_startup_union_resurfaced_device_is_reconciled_then_pruned(tmp_path):
     pinned here is reached once the fixed prune runs with the id no
     longer listed (this test composes reconcile -> prune; at the real
     second boot the same end state is reached).
-    RED until reconcile_device_lists exists and the prune peer loop is
-    fixed.
+    Pin GREEN on HEAD (provenance ticket #23 / decision-22):
+    reconcile_device_lists exists and the prune peer loop is fixed.
     """
     deleted_id = 222
     plugin = _make_plugin(tmp_path, {

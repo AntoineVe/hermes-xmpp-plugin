@@ -8,9 +8,9 @@ Covers, with a fake client and no network:
 * ``send()`` wire chunking: a 4500-char text is split into 3 stanzas of at
   most ``_WIRE_CHUNK_SIZE`` (2000) chars each;
 * TASK-38 / ticket #23 (bottom of file): ``_finish_setup`` fail-closed
-  startup pins — the OMEMO prune/reconcile pass runs inside the
-  adapter.py:1052-1058 try/except so a store error never crashes startup,
-  and ``reconcile_device_lists`` is called immediately after
+  startup pins — the OMEMO prune/reconcile passes run inside the
+  adapter.py:1057-1073 try/except blocks so a store error never crashes
+  startup, and ``reconcile_device_lists`` is called immediately after
   ``prune_stale_sessions`` (decision-22).
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
@@ -207,11 +207,11 @@ def test_send_short_text_single_stanza(monkeypatch, make_adapter):
 
 # ---------------------------------------------------------------------------
 # TASK-38 / Gitea ticket #23 — C6 fail-closed startup pins for
-# ``XMPPAdapter._finish_setup`` (adapter.py:1042-1058). The OMEMO
-# prune/reconcile pass runs inside a try/except so a store corruption can
-# never crash the startup; decision-22 wires the NEW
-# ``reconcile_device_lists()`` immediately AFTER ``prune_stale_sessions``
-# inside the SAME try/except.
+# ``XMPPAdapter._finish_setup`` (adapter.py:1057-1073). The OMEMO
+# prune/reconcile passes each run inside their OWN try/except (review P3.8,
+# ticket #23) so a store corruption can never crash the startup; decision-22
+# wires the NEW ``reconcile_device_lists()`` immediately AFTER
+# ``prune_stale_sessions``.
 # ---------------------------------------------------------------------------
 
 
@@ -251,8 +251,11 @@ def _adapter_with_omemo(monkeypatch, make_adapter, omemo):
 
 def test_finish_setup_absorbs_prune_failure(monkeypatch, make_adapter):
     """C6a (TASK-38): an exception raised inside prune_stale_sessions is
-    absorbed by the adapter.py:1052-1058 try/except — _finish_setup never
-    propagates it (fail-closed startup). Pins existing behavior.
+    absorbed by its own try/except (adapter.py:1057-1073) — _finish_setup
+    never propagates it (fail-closed startup). Review P3.8 (ticket #23):
+    each pass has its OWN try/except, so the reconcile pass IS still
+    attempted after a prune failure (both failures absorbed independently,
+    order prune -> reconcile preserved).
     """
     calls = []
     inst = _adapter_with_omemo(
@@ -260,17 +263,18 @@ def test_finish_setup_absorbs_prune_failure(monkeypatch, make_adapter):
         _FakeOmemoPlugin(calls, prune_error=RuntimeError("boom")),
     )
     _run(inst._finish_setup())  # must not raise
-    assert calls == ["prune_stale_sessions"]
+    assert calls == ["prune_stale_sessions", "reconcile_device_lists"]
 
 
 def test_finish_setup_calls_reconcile_after_prune_and_absorbs_its_failure(
     monkeypatch, make_adapter
 ):
     """C6b (TASK-38): _finish_setup must call reconcile_device_lists()
-    immediately AFTER prune_stale_sessions, inside the SAME try/except
-    (adapter.py:1052-1058): an exception in either pass is absorbed and
-    the startup continues. RED until HermesOMEMO.reconcile_device_lists
-    exists and is wired into _finish_setup (decision-22).
+    immediately AFTER prune_stale_sessions, each pass inside its OWN
+    try/except (adapter.py:1057-1073): an exception in either pass is
+    absorbed and the startup continues. Pin GREEN on HEAD (provenance
+    ticket #23 / decision-22): HermesOMEMO.reconcile_device_lists exists
+    and is wired into _finish_setup.
     """
     calls = []
     inst = _adapter_with_omemo(
