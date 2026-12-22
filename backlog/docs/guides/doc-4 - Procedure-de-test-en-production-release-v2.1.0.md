@@ -2,7 +2,7 @@
 id: doc-4
 title: Procédure de test en production — release v2.1.0
 created_date: '2026-12-21T21:02:59Z'
-updated_date: '2026-12-22T14:49:46Z'
+updated_date: '2026-12-22T15:06:16Z'
 labels:
   - smoke-test
   - production
@@ -16,6 +16,8 @@ type: guide
 Runbook de test de fumée (smoke test) à exécuter manuellement en production par le propriétaire (AntoineVe) **après** la publication du tag signé `v2.1.0`. Ce document ne modifie aucun code et n'accorde aucune autorisation : il décrit uniquement des vérifications en lecture seule contre le serveur XMPP réel.
 
 Références de comportement : `README.md` (section OMEMO, XEP-0461, table des variables d'environnement). Décisions applicables : decision-14 (miroir wiki — ce document sera synchronisé), decision-18/19/20 (comportements à vérifier), decision-21 (gate de mention OMEMO en salon, étape 11), decision-7 (avertissement cleartext). Source d'installation canonique : `README.md` (section Installation) — `hermes plugins install rebelcommand/hermes-xmpp-plugin --enable`.
+
+Note de scope : les étapes ou notes ajoutées après la publication du tag v2.1.0 s'appliquent à la version embarquant la décision citée (decision-21 / decision-22). Sur le tag v2.1.0 lui-même, marquer ces étapes « N/A — version postérieure ».
 
 ## 1. Prérequis
 
