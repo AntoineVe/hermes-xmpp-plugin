@@ -1059,7 +1059,8 @@ class XMPPAdapter(BasePlatformAdapter):
             # omemo = None, the pre-P3.8 behavior (both hasattr guards skip).
             try:
                 omemo = self._omemo_plugin()
-            except Exception:
+            except Exception as exc:
+                logger.warning("XMPP: OMEMO plugin lookup failed: %s", exc)
                 omemo = None
             if omemo is not None and hasattr(omemo, "prune_stale_sessions"):
                 try:
