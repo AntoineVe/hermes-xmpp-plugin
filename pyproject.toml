@@ -38,8 +38,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/NousResearch/hermes-agent"
 Documentation = "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/"
-Repository = "https://github.com/rebelcommand/hermes-xmpp-plugin"
-Issues = "https://github.com/rebelcommand/hermes-xmpp-plugin/issues"
+Repository = "https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin"
+Issues = "https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/issues"
 
 [project.scripts]
 hermes-xmpp-post-install = "post_install:main"

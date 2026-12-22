@@ -15,13 +15,13 @@ type: guide
 
 Runbook de test de fumée (smoke test) à exécuter manuellement en production par le propriétaire (AntoineVe) **après** la publication du tag signé `v2.1.0`. Ce document ne modifie aucun code et n'accorde aucune autorisation : il décrit uniquement des vérifications en lecture seule contre le serveur XMPP réel.
 
-Références de comportement : `README.md` (section OMEMO, XEP-0461, table des variables d'environnement). Décisions applicables : decision-14 (miroir wiki — ce document sera synchronisé), decision-18/19/20 (comportements à vérifier), decision-7 (avertissement cleartext). Source d'installation canonique : `README.md` (section Installation) — `hermes plugins install rebelcommand/hermes-xmpp-plugin --enable`.
+Références de comportement : `README.md` (section OMEMO, XEP-0461, table des variables d'environnement). Décisions applicables : decision-14 (miroir wiki — ce document sera synchronisé), decision-18/19/20 (comportements à vérifier), decision-7 (avertissement cleartext). Source d'installation canonique : `README.md` (section Installation) — `hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --enable`.
 
 ## 1. Prérequis
 
 - [ ] Le tag signé `v2.1.0` est poussé sur la forge canonique.
 - [ ] Installer le plugin depuis le tag signé (le SHA complet à 40 caractères est obtenu **après** l'existence du tag via `git rev-parse v2.1.0^{commit}`) :
-  - `hermes plugins install rebelcommand/hermes-xmpp-plugin --ref <sha-40-complet-du-commit-tague-v2.1.0> --force --yes-deps --enable`.
+  - `hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --ref <sha-40-complet-du-commit-tague-v2.1.0> --force --yes-deps --enable`.
 - [ ] Vérifier la signature du tag avant de résoudre le SHA (l'installeur ne vérifie pas les signatures de tags) : `git verify-tag v2.1.0` réussit, puis `git rev-parse v2.1.0^{commit}`.
 - [ ] `hermes plugins doctor xmpp-platform` réussit (contrat d'exécution du plugin installé).
 - [ ] `hermes doctor` réussit (aucun diagnostic bloquant).
@@ -52,7 +52,7 @@ Chaque étape a un résultat attendu et un critère succès/échec. Noter ✅ ou
 
 ## 4. Procédure de rollback
 
-1. Réinstaller le tag précédent : `hermes plugins install rebelcommand/hermes-xmpp-plugin --ref 5343f221cffb9317503feacff205fa2f9d9735d6 --force --yes-deps --enable` (le tag `v2.0.0` existe déjà ; son SHA complet est `5343f221cffb9317503feacff205fa2f9d9735d6`).
+1. Réinstaller le tag précédent : `hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --ref 5343f221cffb9317503feacff205fa2f9d9735d6 --force --yes-deps --enable` (le tag `v2.0.0` existe déjà ; son SHA complet est `5343f221cffb9317503feacff205fa2f9d9735d6`).
 2. Relancer `hermes plugins doctor xmpp-platform` et `hermes doctor`.
 3. Refaire les étapes 1–2 de la checklist pour confirmer le retour à la normale.
 
