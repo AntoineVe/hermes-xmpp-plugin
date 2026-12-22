@@ -4,16 +4,18 @@ title: 'fix(omemo): stop deleted device id resurfacing in startup logs (ticket #
 status: In Progress
 assignee: []
 created_date: '2026-12-22T13:36:34Z'
-updated_date: '2026-12-22T14:51:41Z'
+updated_date: '2026-12-22T15:01:41Z'
 field_updated_at:
   status: '2026-12-22T14:51:41.629Z'
-  content: '2026-12-22T14:51:41.629Z'
+  content: '2026-12-22T15:01:41.864Z'
 labels:
   - backend
   - bug
 dependencies: []
 references:
   - https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/issues/23
+decisions:
+  - decision-22
 priority: high
 type: bug
 ordinal: 29000
@@ -40,6 +42,7 @@ Note : locus définitif = arbitrage @architect Q4 ; l'orchestrateur mettra à jo
 - [ ] #3 Invariants : ne jamais retirer le device propre du bot, gérer le multi-namespace, fail-closed
 - [ ] #4 Tests comportementaux sanitize/prune ajoutés (aucun test existant ne couvre ces chemins)
 - [ ] #5 Les 304 tests existants sont verts
+- [ ] #6 ADR decision-22 enregistrée (statut proposed)
 <!-- AC:END -->
 
 ## Implementation Notes
