@@ -2,7 +2,7 @@
 id: doc-4
 title: Procédure de test en production — release v2.1.0
 created_date: '2026-12-21T21:02:59Z'
-updated_date: '2026-12-21T21:06:50Z'
+updated_date: '2026-12-22T15:18:18Z'
 labels:
   - smoke-test
   - production

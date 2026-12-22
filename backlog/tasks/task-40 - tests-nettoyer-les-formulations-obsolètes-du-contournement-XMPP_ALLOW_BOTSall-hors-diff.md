@@ -6,9 +6,9 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-22T15:01:26Z'
-updated_date: '2026-12-22T15:16:33Z'
+updated_date: '2026-12-22T15:18:28Z'
 field_updated_at:
-  content: '2026-12-22T15:16:33.589Z'
+  content: '2026-12-22T15:18:28.543Z'
 labels:
   - backend
   - test
@@ -26,7 +26,7 @@ workflow_history:
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Constat reviewer PR-2 (P2.4) : affirmations pré-existantes obsolètes hors diff — tests/test_muc_omemo.py:257-261 et :378-381, tests/test_muc_mentions.py:27-30 affirment qu'une stanza chiffrée de salon ne peut pas mentionner le bot et doit contourner le gate via XMPP_ALLOW_BOTS=all ; les 7 pins decrypt_before_gate (branche fix/issue-23-muc-omemo-gate) disprouvent cela. Hors diff = non éligible decision-8.
+Constat reviewer PR-2 (P2.4) : affirmations pré-existantes obsolètes hors diff — tests/test_muc_omemo.py:257-261 et :382-384, tests/test_muc_mentions.py:27-30 affirment qu'une stanza chiffrée de salon ne peut pas mentionner le bot et doit contourner le gate via XMPP_ALLOW_BOTS=all ; les 7 pins decrypt_before_gate (branche fix/issue-23-muc-omemo-gate) disprouvent cela. Hors diff = non éligible decision-8. Réf : ticket #23.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
