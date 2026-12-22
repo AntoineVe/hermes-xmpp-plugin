@@ -9,7 +9,7 @@ Covers, with a fake client and no network:
   most ``_WIRE_CHUNK_SIZE`` (2000) chars each;
 * TASK-38 / ticket #23 (bottom of file): ``_finish_setup`` fail-closed
   startup pins — the OMEMO prune/reconcile passes run inside the
-  adapter.py:1057-1073 try/except blocks so a store error never crashes
+  adapter.py ``_finish_setup`` try/except blocks (one per pass) so a store error never crashes
   startup, and ``reconcile_device_lists`` is called immediately after
   ``prune_stale_sessions`` (decision-22).
 
@@ -207,7 +207,7 @@ def test_send_short_text_single_stanza(monkeypatch, make_adapter):
 
 # ---------------------------------------------------------------------------
 # TASK-38 / Gitea ticket #23 — C6 fail-closed startup pins for
-# ``XMPPAdapter._finish_setup`` (adapter.py:1057-1073). The OMEMO
+# ``XMPPAdapter._finish_setup`` (adapter.py, prune then reconcile passes). The OMEMO
 # prune/reconcile passes each run inside their OWN try/except (review P3.8,
 # ticket #23) so a store corruption can never crash the startup; decision-22
 # wires the NEW ``reconcile_device_lists()`` immediately AFTER
@@ -251,7 +251,7 @@ def _adapter_with_omemo(monkeypatch, make_adapter, omemo):
 
 def test_finish_setup_absorbs_prune_failure(monkeypatch, make_adapter):
     """C6a (TASK-38): an exception raised inside prune_stale_sessions is
-    absorbed by its own try/except (adapter.py:1057-1073) — _finish_setup
+    absorbed by its own try/except (adapter.py ``_finish_setup`` prune pass), which
     never propagates it (fail-closed startup). Review P3.8 (ticket #23):
     each pass has its OWN try/except, so the reconcile pass IS still
     attempted after a prune failure (both failures absorbed independently,
@@ -271,7 +271,7 @@ def test_finish_setup_calls_reconcile_after_prune_and_absorbs_its_failure(
 ):
     """C6b (TASK-38): _finish_setup must call reconcile_device_lists()
     immediately AFTER prune_stale_sessions, each pass inside its OWN
-    try/except (adapter.py:1057-1073): an exception in either pass is
+    try/except (adapter.py ``_finish_setup``): an exception in either pass is
     absorbed and the startup continues. Pin GREEN on HEAD (provenance
     ticket #23 / decision-22): HermesOMEMO.reconcile_device_lists exists
     and is wired into _finish_setup.
