@@ -1053,7 +1053,14 @@ class XMPPAdapter(BasePlatformAdapter):
             # startup logs. Each pass runs in its OWN try/except (review P3.8,
             # ticket #23): a prune failure must not skip the reconcile pass;
             # startup must never crash on cleanup (fail-closed).
-            omemo = self._omemo_plugin()
+            # Review W5, ticket #23: guard the lookup itself so a hypothetical
+            # _omemo_plugin() failure cannot crash startup. It never raises
+            # today (internal try/except); on exception we fall back to
+            # omemo = None, the pre-P3.8 behavior (both hasattr guards skip).
+            try:
+                omemo = self._omemo_plugin()
+            except Exception:
+                omemo = None
             if omemo is not None and hasattr(omemo, "prune_stale_sessions"):
                 try:
                     removed = await omemo.prune_stale_sessions()

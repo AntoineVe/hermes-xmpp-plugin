@@ -297,8 +297,8 @@ class HermesOMEMO(XEP_0384):
         Invariants (fail-closed):
           - the bot's own JID list is NEVER touched (own JID detected via the
             /own_device_id storage key, like prune_stale_sessions' own branch);
-          - an ID is kept on any doubt: active record absent, not a dict, or
-            any namespace still True;
+          - an ID is kept on any doubt: active record absent, not a dict, an
+            EMPTY dict, or any namespace still True;
           - /trust/... keys are never touched (trust is keyed by identity
             key, not device ID);
           - local store only, no re-publication to the server;
