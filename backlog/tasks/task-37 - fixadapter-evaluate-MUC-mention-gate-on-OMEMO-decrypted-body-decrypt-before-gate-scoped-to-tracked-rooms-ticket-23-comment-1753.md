@@ -3,9 +3,13 @@ id: TASK-37
 title: >-
   fix(adapter): evaluate MUC mention gate on OMEMO-decrypted body,
   decrypt-before-gate scoped to tracked rooms (ticket #23 comment 1753)
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-22T13:36:30Z'
+updated_date: '2026-12-22T14:51:41Z'
+field_updated_at:
+  status: '2026-12-22T14:51:41.571Z'
+  content: '2026-12-22T14:51:41.571Z'
 labels:
   - backend
   - bug
@@ -24,6 +28,9 @@ ordinal: 28000
 workflow_history:
   - at: '2026-12-22T13:36:31Z'
     status: To Do
+  - at: '2026-12-22T14:51:41Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
@@ -43,3 +50,9 @@ Référence code : adapter.py:4000-4035 (gate actuel) vs 4083-4085 (decrypt actu
 - [ ] #3 doc-4 : ajout d'une étape de smoke « mention OMEMO en salon → réponse »
 - [ ] #4 ADR decision-21 enregistrée (par @tech-writer, statut proposed)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Implémenté sur fix/issue-23-muc-omemo-gate (PR OMEMO MUC gate : decision-21 + pins + fix adapter.py + doc-4), revues en cours, fusion propriétaire requise
+<!-- SECTION:NOTES:END -->

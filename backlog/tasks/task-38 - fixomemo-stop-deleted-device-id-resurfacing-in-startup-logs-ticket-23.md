@@ -1,9 +1,13 @@
 ---
 id: TASK-38
 title: 'fix(omemo): stop deleted device id resurfacing in startup logs (ticket #23)'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-22T13:36:34Z'
+updated_date: '2026-12-22T14:51:41Z'
+field_updated_at:
+  status: '2026-12-22T14:51:41.629Z'
+  content: '2026-12-22T14:51:41.629Z'
 labels:
   - backend
   - bug
@@ -16,6 +20,9 @@ ordinal: 29000
 workflow_history:
   - at: '2026-12-22T13:36:35Z'
     status: To Do
+  - at: '2026-12-22T14:51:41Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
@@ -34,3 +41,9 @@ Note : locus définitif = arbitrage @architect Q4 ; l'orchestrateur mettra à jo
 - [ ] #4 Tests comportementaux sanitize/prune ajoutés (aucun test existant ne couvre ces chemins)
 - [ ] #5 Les 304 tests existants sont verts
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Implémenté sur fix/issue-23-device-id-logs (PR device-id : decision-22 + pins + fix omemo_plugin.py/adapter.py + doc-4), revues en cours, fusion propriétaire requise
+<!-- SECTION:NOTES:END -->

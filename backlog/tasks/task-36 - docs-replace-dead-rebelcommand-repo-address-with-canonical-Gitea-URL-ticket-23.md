@@ -3,9 +3,13 @@ id: TASK-36
 title: >-
   docs: replace dead rebelcommand repo address with canonical Gitea URL (ticket
   #23)
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-22T13:36:25Z'
+updated_date: '2026-12-22T14:51:37Z'
+field_updated_at:
+  status: '2026-12-22T14:51:37.178Z'
+  content: '2026-12-22T14:51:37.178Z'
 labels:
   - docs
 dependencies: []
@@ -21,6 +25,9 @@ ordinal: 27000
 workflow_history:
   - at: '2026-12-22T13:36:26Z'
     status: To Do
+  - at: '2026-12-22T14:51:37Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
@@ -43,3 +50,9 @@ Hors périmètre explicite (ne pas modifier) : LICENSE:3, README.md:296, pyproje
 - [ ] #3 Aucune occurrence d'attribution modifiée : LICENSE:3, README.md:296, pyproject.toml:12/15, plugin.yaml:10 inchangés
 - [ ] #4 grep rebelcommand ne renvoie plus que les occurrences hors périmètre listées (CHANGELOG.md:194/235/346, attribution, backlog/decisions/decision-2 et decision-3)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Implémenté sur fix/issue-23-docs-url (PR docs-URL), revues en cours, fusion propriétaire requise (fusions interdites pour l'agent)
+<!-- SECTION:NOTES:END -->
