@@ -2,7 +2,7 @@
 id: doc-4
 title: Procédure de test en production — release v2.1.0
 created_date: '2026-12-21T21:02:59Z'
-updated_date: '2026-12-21T21:06:50Z'
+updated_date: '2026-12-22T14:49:46Z'
 labels:
   - smoke-test
   - production
@@ -15,7 +15,7 @@ type: guide
 
 Runbook de test de fumée (smoke test) à exécuter manuellement en production par le propriétaire (AntoineVe) **après** la publication du tag signé `v2.1.0`. Ce document ne modifie aucun code et n'accorde aucune autorisation : il décrit uniquement des vérifications en lecture seule contre le serveur XMPP réel.
 
-Références de comportement : `README.md` (section OMEMO, XEP-0461, table des variables d'environnement). Décisions applicables : decision-14 (miroir wiki — ce document sera synchronisé), decision-18/19/20 (comportements à vérifier), decision-7 (avertissement cleartext). Source d'installation canonique : `README.md` (section Installation) — `hermes plugins install rebelcommand/hermes-xmpp-plugin --enable`.
+Références de comportement : `README.md` (section OMEMO, XEP-0461, table des variables d'environnement). Décisions applicables : decision-14 (miroir wiki — ce document sera synchronisé), decision-18/19/20 (comportements à vérifier), decision-21 (gate de mention OMEMO en salon, étape 11), decision-7 (avertissement cleartext). Source d'installation canonique : `README.md` (section Installation) — `hermes plugins install rebelcommand/hermes-xmpp-plugin --enable`.
 
 ## 1. Prérequis
 
@@ -43,6 +43,7 @@ Chaque étape a un résultat attendu et un critère succès/échec. Noter ✅ ou
 | 8 | XEP-0424 rétraction (DM) | Message supprimé côté destinataire ; sur cible envoyée en OMEMO : **refusée** (pas de stanza claire) | ✅ si rétraction OK en DM clair, refusée sur cible OMEMO |
 | 9 | Média OMEMO entrant (`aesgcm://`) | Téléchargement HTTPS + déchiffrement AES-256-GCM ; le modèle reçoit un **placeholder**, jamais la clé | ✅ si le média est mis en cache et passé comme `media_urls`, la clé n'apparaît nulle part dans les logs |
 | 10 | Citation de réponse entrante | Les citations (`reply_to_text`) ne sont extraites **que** de stanzas réellement en clair (aucune charge utile OMEMO) | ✅ si aucune citation extraite d'un message OMEMO |
+| 11 | Mention OMEMO en salon | Un message OMEMO de salon dont le payload **déchiffré** mentionne @nick (sans body clair) déclenche une réponse du bot — le gate de mention évalue le texte déchiffré authentifié (decision-21) | ✅ si la réponse du bot est observée |
 
 ## 3. Ce qu'il faut capturer
 
