@@ -501,24 +501,29 @@ def test_dm_omemo_fail_closed_unchanged(adapter_factory):
 # run only POST-gate (never an XMPP message to an unmentioned occupant).
 # XMPP_ALLOW_BOTS=all remains the single bypass and is used ONLY by P5.
 #
-# RED/GREEN expectation on the current adapter (v2.1.0 + docs commit):
-# * P1 RED   — OMEMO stanza mentioned in the DECRYPTED body is dropped at
-#   the gate (wire body "" -> no mention) before any decryption: the
-#   ticket-1753 bug (adapter.py:4000-4003 gate vs 4083-4085 first decrypt).
-# * P2 RED   — stanza NOT mentioned in the decrypted body is dropped at the
-#   gate with ZERO decrypt attempts (decrypt-before-gate violated).
-# * P3 RED   — mixed stanza (wire body mentions @hermes, decrypted body does
-#   not) is DISPATCHED: the unauthenticated wire body wrongly authorizes.
-# * P4 RED   — decrypt-failing unmentioned stanza is dropped at the gate
-#   with ZERO decrypt attempts (recovery flow never reached).
-# * P5 GREEN — decrypt failure with XMPP_ALLOW_BOTS=all already runs the
-#   recovery notice flow; non-regression pin.
-# * P6 GREEN — log hygiene on the dispatch path: the mixed stanza is
-#   dispatched pre-fix via its wire-body mention, so the path is genuinely
-#   exercised; pins that no raw decrypted body / aesgcm key reaches the logs
-#   and that the model-facing text is whole-token redacted (decision-20).
-# * P7 GREEN — dedup already runs before decrypt for a stanza that passes
-#   the gate; pins that an OMEMO replay is not decrypted a second time.
+# Pin provenance: P1-P4 were RED on the pre-fix baseline 4cc3064 (ticket
+# #23 comment 1753) and are GREEN on the current HEAD; P5-P7 were already
+# GREEN on 4cc3064 (non-regression pins):
+# * P1 — on 4cc3064 an OMEMO stanza mentioned in the DECRYPTED body was
+#   dropped at the gate (wire body "" -> no mention) before any decryption:
+#   the ticket-1753 bug (adapter.py:4000-4003 gate vs 4083-4085 first
+#   decrypt). On HEAD it passes the gate on the decrypted body.
+# * P2 — on 4cc3064 a stanza NOT mentioned in the decrypted body was
+#   dropped at the gate with ZERO decrypt attempts (decrypt-before-gate
+#   violated). On HEAD the decrypt attempt runs before the gate.
+# * P3 — on 4cc3064 a mixed stanza (wire body mentions @hermes, decrypted
+#   body does not) was DISPATCHED: the unauthenticated wire body wrongly
+#   authorized. On HEAD it is dropped at the gate (fail-closed).
+# * P4 — on 4cc3064 a decrypt-failing unmentioned stanza was dropped at
+#   the gate with ZERO decrypt attempts (recovery flow never reached).
+#   On HEAD the recovery flow runs post-gate.
+# * P5 — decrypt failure with XMPP_ALLOW_BOTS=all runs the recovery
+#   notice flow; non-regression pin (GREEN on 4cc3064 and on HEAD).
+# * P6 — log hygiene on the dispatch path: pins that no raw decrypted
+#   body / aesgcm key reaches the logs and that the model-facing text is
+#   whole-token redacted (decision-20).
+# * P7 — dedup runs before decrypt for a stanza that passes the gate;
+#   pins that an OMEMO replay is not decrypted a second time.
 #
 # All pins avoid XMPP_ALLOW_BOTS=all except P5 (architect rule). The 304
 # pre-existing tests are untouched.

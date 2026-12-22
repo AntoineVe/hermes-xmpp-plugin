@@ -3973,7 +3973,11 @@ class XMPPAdapter(BasePlatformAdapter):
                 self._last_resources[sender_bare] = str(sender_full)
                 chat_id = sender_bare
                 user_id = sender_bare
-            if is_groupchat and self._is_room(room_bare):
+            # Review P2.1 (ticket #23): compute the tracked-room check ONCE
+            # and reuse it at both gate sites (here and at the mention gate
+            # after decryption) — behavior-preserving refactor.
+            tracked_room = is_groupchat and self._is_room(room_bare)
+            if tracked_room:
                 # TASK-8: bot-loop prevention + mention gate. Applies to the
                 # rooms this adapter joined (tracked in _muc_rooms by
                 # _join_muc_rooms); groupchat stanzas from untracked rooms
@@ -4116,7 +4120,7 @@ class XMPPAdapter(BasePlatformAdapter):
             # no decrypted body, so the gate fails closed). For a genuinely
             # plaintext stanza (no OMEMO payload) the gate keeps reading the
             # wire body. XMPP_ALLOW_BOTS=all remains the single bypass.
-            if is_groupchat and self._is_room(room_bare) and allow_bots != "all":
+            if tracked_room and allow_bots != "all":
                 gate_body = decrypted_body_text if has_encrypted else wire_body
                 if not _is_mentioned(gate_body, our_nick):
                     logger.debug(
