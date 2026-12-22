@@ -1047,15 +1047,26 @@ class XMPPAdapter(BasePlatformAdapter):
             except asyncio.TimeoutError:
                 logger.warning("XMPP: OMEMO did not signal readiness within 30s")
             # Prune stale OMEMO sessions/devices so the store does not balloon
-            # and desynced ratchets do not accumulate.
+            # and desynced ratchets do not accumulate, then reconcile peer
+            # device lists (decision-22): drop server-deleted device IDs that
+            # are inactive in every namespace so they stop resurfacing in the
+            # startup logs. Both passes stay inside the SAME try/except:
+            # startup must never crash on cleanup (fail-closed).
             try:
                 omemo = self._omemo_plugin()
                 if omemo is not None and hasattr(omemo, "prune_stale_sessions"):
                     removed = await omemo.prune_stale_sessions()
                     if removed:
                         logger.info("XMPP: pruned %d stale OMEMO session/device keys", removed)
+                    if hasattr(omemo, "reconcile_device_lists"):
+                        reconciled = await omemo.reconcile_device_lists()
+                        if reconciled:
+                            logger.info(
+                                "XMPP: reconciled %d inactive OMEMO device-list entries",
+                                reconciled,
+                            )
             except Exception as exc:
-                logger.warning("XMPP: OMEMO session pruning failed: %s", exc)
+                logger.warning("XMPP: OMEMO startup cleanup failed: %s", exc)
         if self.avatar_path:
             logger.info("XMPP: publishing avatar from %s", self.avatar_path)
             await self._publish_avatar()

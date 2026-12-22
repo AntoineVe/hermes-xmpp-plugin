@@ -195,7 +195,8 @@ class HermesOMEMO(XEP_0384):
         can leave a desynced ratchet that fails to decrypt.
 
         This prunes, for every peer we have a device list for:
-          - double-ratchet session keys for device IDs no longer in the list
+          - double-ratchet session keys for device IDs no longer in the list,
+            under both the oldmemo and newmemo namespaces
           - the bot's own stale device entries (keep only the active device)
 
         Returns the number of keys removed.
@@ -216,22 +217,25 @@ class HermesOMEMO(XEP_0384):
 
         for jid in jids:
             current = set(storage._data.get(f"/devices/{jid}/list", []) or [])
-            # Prune double-ratchet sessions for devices no longer in the list.
-            prefix = f"/eu.siacs.conversations.axolotl/{jid}/"
-            for key in list(storage._data.keys()):
-                if not key.startswith(prefix):
-                    continue
-                parts = key.split("/")
-                if len(parts) < 5:
-                    continue
-                device_id = parts[4]
-                try:
-                    device_id = int(device_id)
-                except ValueError:
-                    continue
-                if device_id not in current:
-                    del storage._data[key]
-                    removed += 1
+            # Prune double-ratchet sessions for devices no longer in the list,
+            # under BOTH namespaces (oldmemo and newmemo). Session keys live
+            # under /{namespace}/{jid}/{device_id}/{attr}, so the device id is
+            # parts[3] of the split key (parts[4] is the attribute name).
+            for namespace in ("eu.siacs.conversations.axolotl", "urn:xmpp:omemo:2"):
+                prefix = f"/{namespace}/{jid}/"
+                for key in list(storage._data.keys()):
+                    if not key.startswith(prefix):
+                        continue
+                    parts = key.split("/")
+                    if len(parts) < 5:
+                        continue
+                    try:
+                        device_id = int(parts[3])
+                    except ValueError:
+                        continue
+                    if device_id not in current:
+                        del storage._data[key]
+                        removed += 1
 
         # Prune the bot's own stale device entries, keeping only the active one.
         # IMPORTANT: the device ID must also be removed from the device list,
@@ -276,6 +280,107 @@ class HermesOMEMO(XEP_0384):
         if removed:
             await storage._save()
             logger.info("OMEMO: pruned %d stale session/device keys", removed)
+        return removed
+
+    async def reconcile_device_lists(self) -> int:
+        """Drop peer device IDs that are inactive in every namespace (decision-22).
+
+        The OMEMO library stores /devices/<jid>/list as an append-only union
+        (new + old, omemo/session_manager.py:1115) and only marks a
+        server-deleted device as active[namespace]=False (:1109), so a deleted
+        device ID keeps resurfacing in the startup WARNINGs of
+        get_device_information(). This pass removes, for PEER device lists
+        only, any listed ID whose explicit /devices/<jid>/<id>/active record
+        is a dict with ALL its namespaces False, together with its per-device
+        keys /devices/<jid>/<id>/*.
+
+        Invariants (fail-closed):
+          - the bot's own JID list is NEVER touched (own JID detected via the
+            /own_device_id storage key, like prune_stale_sessions' own branch);
+          - an ID is kept on any doubt: active record absent, not a dict, or
+            any namespace still True;
+          - /trust/... keys are never touched (trust is keyed by identity
+            key, not device ID);
+          - local store only, no re-publication to the server;
+          - session keys /{ns}/{jid}/{id}/... are NOT deleted here: they are
+            pruned by prune_stale_sessions now that the ID is no longer
+            listed;
+          - no exception ever propagates: startup must never crash on cleanup.
+
+        Returns the number of device IDs removed from peer lists.
+        """
+        storage = self._storage
+        removed = 0
+        try:
+            try:
+                own_device_id = (
+                    await storage.load_primitive("/own_device_id", int)
+                ).from_just()
+            except Exception:
+                own_device_id = None
+
+            # Detect the bot's own JID(s): any device list containing the own
+            # device ID, plus the client's bound JID when available. These
+            # lists are never reconciled.
+            own_jids = set()
+            if own_device_id is not None:
+                for key in list(storage._data.keys()):
+                    if key.startswith("/devices/") and key.endswith("/list"):
+                        if own_device_id in (storage._data.get(key, []) or []):
+                            own_jids.add(key.split("/")[2])
+            try:
+                if self.xmpp is not None and self.xmpp.boundjid:
+                    own_jids.add(str(self.xmpp.boundjid.bare))
+            except Exception:
+                pass
+
+            for key in list(storage._data.keys()):
+                if not (key.startswith("/devices/") and key.endswith("/list")):
+                    continue
+                jid = key.split("/")[2]
+                if jid in own_jids:
+                    continue
+                current = list(storage._data.get(key, []) or [])
+                kept = []
+                for device_id in current:
+                    active = storage._data.get(f"/devices/{jid}/{device_id}/active")
+                    if (
+                        isinstance(active, dict)
+                        and active
+                        and all(value is False for value in active.values())
+                    ):
+                        # Explicitly inactive in every namespace: drop the ID
+                        # from the list and delete its per-device keys.
+                        removed += 1
+                        prefix = f"/devices/{jid}/{device_id}/"
+                        for sub_key in list(storage._data.keys()):
+                            if sub_key.startswith(prefix):
+                                del storage._data[sub_key]
+                        logger.warning(
+                            "OMEMO: reconcile removed device %s/%s from the "
+                            "device list (inactive in all namespaces)",
+                            jid, device_id,
+                        )
+                    else:
+                        # Fail-closed keep on any doubt (active record absent,
+                        # malformed, or any namespace still active).
+                        kept.append(device_id)
+                        if active is not None and not isinstance(active, dict):
+                            logger.warning(
+                                "OMEMO: reconcile kept device %s/%s despite a "
+                                "malformed active record (fail-closed)",
+                                jid, device_id,
+                            )
+                if len(kept) != len(current):
+                    storage._data[key] = kept
+            if removed:
+                await storage._save()
+                logger.info(
+                    "OMEMO: reconciled device lists, removed %d inactive device IDs",
+                    removed,
+                )
+        except Exception:
+            logger.exception("OMEMO: device-list reconciliation failed (absorbed)")
         return removed
 
     async def recover_stale_session(
