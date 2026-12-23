@@ -1,9 +1,12 @@
 ---
 id: TASK-26
 title: 'feat: opportunistic OMEMO for standalone XMPP sends with accepted TLS fallback'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-20T14:49:00Z'
+updated_date: '2026-12-23T20:45:51Z'
+field_updated_at:
+  status: '2026-12-23T20:45:51.398Z'
 labels:
   - omemo
   - standalone
@@ -12,6 +15,10 @@ dependencies: []
 priority: low
 type: enhancement
 ordinal: 18000
+workflow_history:
+  - at: '2026-12-23T20:45:51Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
