@@ -1,4 +1,6 @@
 import asyncio
+import errno
+import fcntl
 import hashlib
 import io
 import ipaddress
@@ -5144,6 +5146,188 @@ def _env_enablement() -> Optional[dict]:
     return extra
 
 
+# TASK-26 / Gitea ticket #28 (decision-23, addendum to decision-1):
+# standalone sends use opportunistic OMEMO with a dedicated per-account store
+# and a cross-process fence. Lock acquisition and OMEMO plugin initialization
+# are bounded; a pre-send failure logs the TLS-only fallback explicitly.
+_STANDALONE_OMEMO_LOCK_TIMEOUT = 30.0
+_STANDALONE_OMEMO_INIT_TIMEOUT = 30.0
+
+
+def _hermes_omemo_class():
+    """Return the HermesOMEMO plugin class, flat-import aware for tests."""
+    try:
+        from .omemo_plugin import HermesOMEMO
+    except ImportError:
+        from omemo_plugin import HermesOMEMO
+    return HermesOMEMO
+
+
+def _standalone_omemo_store_path(user_jid: str) -> Path:
+    """Dedicated per-account OMEMO store for standalone sends (decision-23).
+
+    The path is derived from the lowercased bare JID hash and lives beside,
+    never aliases, the gateway's ``omemo.json``: the standalone process and the
+    live gateway are separate processes and must not share ratchet state.
+    """
+    try:
+        bare = str(JID(user_jid).bare).lower()
+    except Exception:
+        bare = str(user_jid).lower()
+    digest = hashlib.sha256(bare.encode("utf-8")).hexdigest()[:16]
+    return plugin_data_dir("xmpp-platform") / f"omemo-standalone-{digest}.json"
+
+
+def _ensure_private_file(path: Path) -> None:
+    """Create or repair ``path`` with owner-only (0o600) permissions (best effort)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+    except Exception as exc:
+        logger.debug(
+            "XMPP: could not secure standalone OMEMO store permissions: %s", exc
+        )
+
+
+def _standalone_is_room(recipient_bare: str, extra: dict) -> bool:
+    """True when a standalone recipient is a MUC room (decision-1: rooms plaintext).
+
+    The standalone sender has no adapter instance (no joined-room set), so a
+    recipient is treated as a room when its bare JID is listed in
+    ``XMPP_ALLOWED_ROOMS`` (or ``extra["allowed_rooms"]``), or when the
+    leftmost domain label is a conventional MUC subdomain (``conference`` or
+    ``muc``).
+    """
+    configured = _get_scoped_secret("XMPP_ALLOWED_ROOMS", "") or extra.get(
+        "allowed_rooms", ""
+    )
+    rooms = {part.strip() for part in str(configured).split(",") if part.strip()}
+    if recipient_bare in rooms:
+        return True
+    try:
+        domain = JID(recipient_bare).domain
+    except Exception:
+        return False
+    return domain.split(".", 1)[0].lower() in ("conference", "muc")
+
+
+async def _acquire_file_lock(lock_path: Path, timeout: float):
+    """Acquire an exclusive cross-process ``flock`` on ``lock_path``.
+
+    Polls non-blocking up to ``timeout`` seconds and returns an open file
+    handle holding the lock, or ``None`` when the lock could not be taken in
+    time. The lock is released on close or process exit.
+    """
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+")
+    try:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise
+                if asyncio.get_running_loop().time() >= deadline:
+                    handle.close()
+                    return None
+                await asyncio.sleep(0.1)
+    except BaseException:
+        try:
+            handle.close()
+        except Exception:
+            pass
+        raise
+
+
+def _release_file_lock(handle) -> None:
+    """Release and close a handle returned by ``_acquire_file_lock``."""
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def _standalone_register_omemo(client, storage_path: Path, allow_untrusted: bool):
+    """Register HermesOMEMO on a standalone client and return the plugin instance."""
+    register_plugin(_hermes_omemo_class(), name="xep_0384")
+    client.register_plugin(
+        "xep_0384",
+        pconfig={
+            "allow_untrusted": allow_untrusted,
+            "storage_path": str(storage_path),
+        },
+    )
+    return client["xep_0384"]
+
+
+def _tag_omemo_eme(stanza) -> None:
+    """Tag an encrypted stanza with XEP-0380 EME OMEMO metadata (best effort)."""
+    try:
+        if hasattr(stanza, "xml"):
+            ns_eme = "urn:xmpp:eme:0"
+            eme_el = ET.Element("{" + ns_eme + "}encryption")
+            eme_el.set("namespace", "eu.siacs.conversations.axolotl")
+            eme_el.set("name", "OMEMO")
+            stanza.xml.append(eme_el)
+        else:
+            stanza["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
+            stanza["eme"]["name"] = "OMEMO"
+    except Exception:
+        logger.debug("XMPP: failed to set EME namespace on standalone OMEMO stanza")
+
+
+async def _standalone_omemo_final_save(omemo) -> None:
+    """Flush the standalone OMEMO store before releasing the cross-process lock."""
+    try:
+        storage = getattr(omemo, "storage", None)
+        if storage is not None and hasattr(storage, "_save"):
+            await storage._save()
+    except Exception as exc:
+        logger.warning("XMPP: standalone OMEMO final save failed: %s", exc)
+
+
+def _classify_omemo_encrypt_error(exc: Exception) -> str:
+    """Map an OMEMO encryption failure to a normalized fallback reason code."""
+    try:
+        from omemo.session_manager import NoEligibleDevices, StillUndecided
+    except Exception:
+        NoEligibleDevices = None  # type: ignore[assignment]
+        StillUndecided = None  # type: ignore[assignment]
+    if StillUndecided is not None and isinstance(exc, StillUndecided):
+        return "untrusted_device"
+    if NoEligibleDevices is not None and isinstance(exc, NoEligibleDevices):
+        return "no_recipient_bundles"
+    return "encrypt_failed"
+
+
+def _classify_omemo_none_result(errors) -> str:
+    """Pick a fallback reason when encrypt_message produced no encrypted stanza."""
+    try:
+        from omemo.session_manager import BundleDownloadFailed, BundleNotFound
+    except Exception:
+        return "no_recipient_bundles" if errors else "encrypt_failed"
+    for error in errors or ():
+        exc = getattr(error, "exception", error)
+        if isinstance(exc, (BundleDownloadFailed, BundleNotFound)):
+            return "no_recipient_bundles"
+    return "encrypt_failed"
+
+
 async def _standalone_send(
     pconfig,
     chat_id: str,
@@ -5153,13 +5337,56 @@ async def _standalone_send(
     media_files=None,
     force_document=False,
 ) -> dict:
+    """Send one message outside the gateway process (cron / CLI delivery).
+
+    TASK-26 / decision-23: DM recipients get opportunistic OMEMO using a
+    dedicated per-account store fenced by a cross-process ``flock``; a
+    pre-send failure falls back to the TLS-only transport (explicitly labeled,
+    never claimed as end-to-end encrypted). MUC rooms stay plaintext
+    (decision-1). If the outcome is unknown after an encrypted stanza was
+    handed to the wire, plaintext is NEVER resent (XEP-0384) and the result is
+    reported as uncertain.
+    """
     extra = getattr(pconfig, "extra", {}) or {}
     user_jid = _get_scoped_secret("XMPP_USER_JID") or extra.get("user_jid", "")
     password = _get_scoped_secret("XMPP_PASSWORD") or extra.get("password", "")
     server = _get_scoped_secret("XMPP_SERVER") or extra.get("server", "")
     if not user_jid or not password:
-        return {"error": "XMPP_USER_JID and XMPP_PASSWORD must be configured"}
+        return {
+            "success": False,
+            "error": "XMPP_USER_JID and XMPP_PASSWORD must be configured",
+        }
 
+    omemo_enabled = _parse_bool(
+        _get_scoped_secret("XMPP_OMEMO_ENABLED") or extra.get("omemo_enabled"),
+        True,
+    )
+    allow_untrusted = _parse_bool(
+        _get_scoped_secret("XMPP_OMEMO_ALLOW_UNTRUSTED")
+        or extra.get("omemo_allow_untrusted")
+        or _get_scoped_secret("XMPP_OTR_ALLOW_UNTRUSTED"),
+        True,
+    )
+    try:
+        recipient = JID(chat_id)
+        recipient_bare = str(recipient.bare)
+    except Exception:
+        recipient = None
+        recipient_bare = chat_id
+
+    is_room = _standalone_is_room(recipient_bare, extra)
+    fallback_reason = None
+    if not omemo_enabled:
+        logger.debug("XMPP: standalone send OMEMO disabled; TLS-only transport")
+        fallback_reason = "omemo_disabled"
+    elif is_room:
+        logger.debug(
+            "XMPP: standalone send to MUC room %s keeps plaintext (decision-1)",
+            recipient_bare,
+        )
+        fallback_reason = "omemo_disabled"
+
+    lock_handle = None
     client = None
     try:
         raw_port = (_get_scoped_secret("XMPP_PORT", "") or "").strip()
@@ -5167,26 +5394,150 @@ async def _standalone_send(
             port = int(raw_port) if raw_port else 5222
         except ValueError:
             port = 5222
-        client = ClientXMPP(user_jid, password)
+        # decision-23: connect with a resource distinct from the live
+        # gateway's /Hermes so the standalone session never evicts it.
+        try:
+            connect_jid = (
+                f"{JID(user_jid).bare}/standalone-{uuid.uuid4().hex[:12]}"
+            )
+        except Exception:
+            connect_jid = f"{user_jid}/standalone-{uuid.uuid4().hex[:12]}"
+        client = ClientXMPP(connect_jid, password)
         client.use_message_ids = True
         session_started = asyncio.Event()
         client.add_event_handler("session_start", lambda _: session_started.set())
+
+        omemo = None
+        omemo_ready = asyncio.Event()
+        if fallback_reason is None:
+            if not _omemo_available():
+                fallback_reason = "omemo_unavailable"
+            else:
+                store_path = _standalone_omemo_store_path(user_jid)
+                lock_handle = await _acquire_file_lock(
+                    Path(str(store_path) + ".lock"),
+                    _STANDALONE_OMEMO_LOCK_TIMEOUT,
+                )
+                if lock_handle is None:
+                    fallback_reason = "lock_timeout"
+                else:
+                    try:
+                        _ensure_private_file(store_path)
+                        omemo = _standalone_register_omemo(
+                            client, store_path, allow_untrusted
+                        )
+                        if omemo is None:
+                            raise RuntimeError("OMEMO plugin registration failed")
+                        client.add_event_handler(
+                            "omemo_initialized", lambda _: omemo_ready.set()
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "XMPP: failed to initialize OMEMO for standalone "
+                            "send to %s: %s",
+                            recipient_bare,
+                            exc,
+                        )
+                        omemo = None
+                        fallback_reason = "init_failed"
+
         client.connect(host=server or None, port=port)
         await asyncio.wait_for(session_started.wait(), timeout=30.0)
-        msg = client.make_message(mto=JID(chat_id), mtype="chat")
+
+        if fallback_reason is None and omemo is not None:
+            try:
+                await asyncio.wait_for(
+                    omemo_ready.wait(), timeout=_STANDALONE_OMEMO_INIT_TIMEOUT
+                )
+            except Exception as exc:
+                logger.warning(
+                    "XMPP: OMEMO did not initialize for standalone send to %s: %s",
+                    recipient_bare,
+                    exc,
+                )
+                fallback_reason = "init_failed"
+
+        msg = client.make_message(
+            mto=recipient if recipient is not None else JID(chat_id),
+            mtype="chat",
+        )
         msg["id"] = client.new_id()
         msg["body"] = message
+
+        encrypted = None
+        if fallback_reason is None and omemo is not None:
+            errors = ()
+            try:
+                msg.set_to(recipient)
+                msg.set_from(client.boundjid)
+                encrypted, errors = await omemo.encrypt_message(
+                    msg,
+                    recipient_jids={recipient},
+                    identifier=str(recipient.bare),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "XMPP: OMEMO encryption failed for standalone send to %s: %s",
+                    recipient_bare,
+                    exc,
+                )
+                encrypted = None
+                fallback_reason = _classify_omemo_encrypt_error(exc)
+            if encrypted is None and fallback_reason is None:
+                fallback_reason = _classify_omemo_none_result(errors)
+
+        if encrypted is not None:
+            _tag_omemo_eme(encrypted)
+            try:
+                encrypted.send()
+            except Exception as exc:
+                logger.warning(
+                    "XMPP: standalone OMEMO send to %s result uncertain after "
+                    "encrypted stanza handoff; NOT resending plaintext: %s",
+                    recipient_bare,
+                    exc,
+                )
+                return {
+                    "success": False,
+                    "encryption": "omemo",
+                    "uncertain": True,
+                    "error": (
+                        "XMPP standalone send result uncertain after OMEMO "
+                        "encryption; message may have been delivered encrypted"
+                    ),
+                }
+            await _standalone_omemo_final_save(omemo)
+            _ensure_private_file(_standalone_omemo_store_path(user_jid))
+            try:
+                await client.disconnect(wait=True)
+            except Exception:
+                pass
+            return {"success": True, "encryption": "omemo"}
+
+        if fallback_reason is None:
+            fallback_reason = "encrypt_failed"
+        logger.warning(
+            "XMPP: repli transport TLS seul, pas de chiffrement de bout en "
+            "bout pour l'envoi autonome vers %s (raison: %s)",
+            recipient_bare,
+            fallback_reason,
+        )
         msg.send()
         await client.disconnect(wait=True)
-        return {"success": True}
+        return {
+            "success": True,
+            "encryption": "tls-only",
+            "fallback_reason": fallback_reason,
+        }
     except Exception as e:
-        return {"error": f"XMPP standalone send failed: {e}"}
+        return {"success": False, "error": f"XMPP standalone send failed: {e}"}
     finally:
         if client:
             try:
                 await client.disconnect(wait=True)
             except Exception:
                 pass
+        _release_file_lock(lock_handle)
 
 
 _XMPP_YAML_KEYS = (
