@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.2.1] - 2026-12-23
+
+### Fixed
+- **Version alignment (ticket #41, TASK-52).** In release v2.2.0,
+  `pyproject.toml` announced 2.2.0 while `plugin.yaml` and `__init__.py`
+  still exposed 2.1.1, so Hermes displayed the wrong plugin version after
+  install. The three version sources are now aligned on 2.2.1.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added
