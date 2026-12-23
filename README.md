@@ -57,7 +57,7 @@ Installation is three steps: install the plugin, run post-install, then restart 
 ### 1. Install the plugin
 
 ```bash
-hermes plugins install rebelcommand/hermes-xmpp-plugin --enable
+hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --enable
 hermes plugins enable xmpp-platform   # only if you installed without --enable
 ```
 
@@ -86,7 +86,7 @@ hermes gateway restart
 Hermes profiles are independent. Install into the profile you want the bot in, running post-install against that profile before restarting:
 
 ```bash
-hermes -p my-bot plugins install rebelcommand/hermes-xmpp-plugin --enable
+hermes -p my-bot plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --enable
 python3 ~/.hermes/plugins/xmpp-platform/post_install.py --profile my-bot
 hermes -p my-bot gateway restart
 ```

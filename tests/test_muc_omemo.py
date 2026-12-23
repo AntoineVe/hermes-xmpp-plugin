@@ -485,3 +485,409 @@ def test_dm_omemo_fail_closed_unchanged(adapter_factory):
         "fail-closed violation: a DM stanza was emitted in clear after the "
         f"OMEMO failure: {[(s.mtype, s.fields.get('body')) for s in inst.client.sent]}"
     )
+
+
+# ----------------------------------------------------------------------
+# TASK-37 / decision-21 (Gitea ticket #23, comment 1753): decrypt-before-gate
+# pins for the MUC mention gate on OMEMO room stanzas.
+#
+# Normative spec: backlog/decisions/decision-21 — required reordering of
+# _on_message: self-echo -> self-message -> has_encrypted + known_protected
+# recording -> dedup -> OMEMO decrypt -> mention gate -> rest. The gate
+# evaluates _is_mentioned on the DECRYPTED authenticated body for
+# OMEMO-payload stanzas, on the wire body for genuinely cleartext stanzas,
+# and NEVER falls back to the wire body of an OMEMO stanza (decision-19/20:
+# no cleartext/OMEMO mixing). The recovery notice and recover_stale_session
+# run only POST-gate (never an XMPP message to an unmentioned occupant).
+# XMPP_ALLOW_BOTS=all remains the single bypass and is used ONLY by P5.
+#
+# Pin provenance: P1-P4 were RED on the pre-fix baseline 4cc3064 (ticket
+# #23 comment 1753) and are GREEN on the current HEAD; P5-P7 were already
+# GREEN on 4cc3064 (non-regression pins):
+# * P1 — on 4cc3064 an OMEMO stanza mentioned in the DECRYPTED body was
+#   dropped at the gate (wire body "" -> no mention) before any decryption:
+#   the ticket-1753 bug (adapter.py:4000-4003 gate vs 4083-4085 first
+#   decrypt). On HEAD it passes the gate on the decrypted body.
+# * P2 — on 4cc3064 a stanza NOT mentioned in the decrypted body was
+#   dropped at the gate with ZERO decrypt attempts (decrypt-before-gate
+#   violated). On HEAD the decrypt attempt runs before the gate.
+# * P3 — on 4cc3064 a mixed stanza (wire body mentions @hermes, decrypted
+#   body does not) was DISPATCHED: the unauthenticated wire body wrongly
+#   authorized. On HEAD it is dropped at the gate (fail-closed).
+# * P4 — on 4cc3064 a decrypt-failing unmentioned stanza was dropped at
+#   the gate with ZERO decrypt attempts (recovery flow never reached).
+#   On HEAD the recovery flow runs post-gate.
+# * P5 — decrypt failure with XMPP_ALLOW_BOTS=all runs the recovery
+#   notice flow; non-regression pin (GREEN on 4cc3064 and on HEAD).
+# * P6 — log hygiene on the dispatch path: pins that no raw decrypted
+#   body / aesgcm key reaches the logs and that the model-facing text is
+#   whole-token redacted (decision-20).
+# * P7 — dedup runs before decrypt for a stanza that passes the gate;
+#   pins that an OMEMO replay is not decrypted a second time.
+#
+# All pins avoid XMPP_ALLOW_BOTS=all except P5 (architect rule). The 304
+# pre-existing tests are untouched.
+# ----------------------------------------------------------------------
+
+
+class _FakeOmemoDecryptFail(_FakeOmemo):
+    """``_FakeOmemo`` whose ``decrypt_message`` RAISES (undecryptable stanza).
+
+    Adds recording seams for the recovery flow (``recover_stale_session`` /
+    ``build_recovery_message``) so the pins can assert whether that flow ran
+    at all. Outbound ``encrypt_message`` keeps the parent behavior (success)
+    so the recovery notice emission path is exercised for real.
+    """
+
+    def __init__(self, encrypt_result="encrypted"):
+        super().__init__(encrypt_result=encrypt_result)
+        self.recover_calls = []
+        self.recovery_message_calls = []
+
+    async def decrypt_message(self, msg):
+        self.decrypt_calls.append(msg)
+        raise RuntimeError("omemo decrypt boom (simulated undecryptable stanza)")
+
+    async def recover_stale_session(self, sender_bare, device_id):
+        self.recover_calls.append((str(sender_bare), device_id))
+
+    async def build_recovery_message(self, sender_bare, text):
+        self.recovery_message_calls.append((str(sender_bare), text))
+
+
+def _make_mixed_groupchat(stanza_id, wire_body, nick="alice", room=ROOM):
+    """Groupchat stanza carrying BOTH an OMEMO-2 ``<encrypted/>`` payload AND
+    a wire cleartext body — the "mixed" stanza of decision-19/20: the wire
+    body is unauthenticated and must never authorize anything for an
+    OMEMO-payload stanza."""
+    msg = _make_encrypted_groupchat(stanza_id, nick=nick, room=room)
+    msg["body"] = wire_body
+    return msg
+
+
+def _make_encrypted_groupchat_with_sid(stanza_id, sid="123", nick="alice", room=ROOM):
+    """OMEMO groupchat stanza whose ``<encrypted/>`` carries a
+    ``<header sid="..."/>`` — the element the adapter reads to target
+    ``recover_stale_session`` on decryption failure."""
+    msg = _make_encrypted_groupchat(stanza_id, nick=nick, room=room)
+    encrypted = msg.xml.find("{urn:xmpp:omemo:2}encrypted")
+    header = ET.SubElement(encrypted, "{urn:xmpp:omemo:2}header")
+    header.set("sid", sid)
+    return msg
+
+
+def _is_known_protected(inst, stanza_id):
+    """True when ``stanza_id`` was recorded as known_protected for ROOM."""
+    return (
+        inst._get_inbound_reply_target_state(ROOM, stanza_id)
+        == adapter._REPLY_TARGET_PROTECTED
+    )
+
+
+def test_decrypt_before_gate_p1_omemo_mention_in_decrypted_body_dispatched(
+    adapter_factory, monkeypatch
+):
+    """P1 (decision-21, ticket #23 comment 1753) — BUG PIN.
+
+    An OMEMO groupchat stanza in a tracked room whose DECRYPTED body mentions
+    @hermes must be dispatched (the event reaches handle_message): the mention
+    gate runs on the authenticated decrypted body, not on the wire body.
+
+    RED on current code: the gate reads the wire body ("" -> no mention)
+    BEFORE the first decrypt_message, so the stanza is dropped with no
+    decryption attempt and no dispatch.
+    """
+    omemo = _FakeOmemo(decrypt_body="hey @hermes look")
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    _run(inst._on_message(_make_encrypted_groupchat("p1", nick="alice")))
+
+    assert len(recorder.events) == 1, (
+        "OMEMO room stanza whose decrypted body mentions @hermes was not "
+        "dispatched (ticket #23 comment 1753): the mention gate must run on "
+        "the DECRYPTED body (decrypt-before-gate, decision-21), got "
+        f"{len(recorder.events)} event(s)"
+    )
+    assert len(omemo.decrypt_calls) == 1, (
+        "decrypt_message must be called exactly once for the stanza, got "
+        f"{len(omemo.decrypt_calls)}"
+    )
+    event = recorder.events[0]
+    assert "hey @hermes look" in event.text, (
+        f"the dispatched event must carry the decrypted body, got {event.text!r}"
+    )
+    assert event.source.chat_type == "group"
+    assert event.source.chat_id == ROOM
+    assert event.source.user_id == "alice"
+    assert _is_known_protected(inst, "p1"), (
+        "the OMEMO stanza id must be recorded as known_protected"
+    )
+
+
+def test_decrypt_before_gate_p2_decrypted_unmentioned_dropped_after_decrypt(
+    adapter_factory, monkeypatch
+):
+    """P2 (decision-21) — an OMEMO room stanza whose decrypted body does NOT
+    mention @hermes is dropped, known_protected is still recorded, and NO
+    event is dispatched — WITHOUT XMPP_ALLOW_BOTS=all. Because the gate runs
+    on the decrypted body, decryption MUST happen first (decrypt-before-gate):
+    decrypt_message is called exactly once even though the stanza is
+    ultimately dropped.
+
+    RED on current code: the stanza is dropped at the gate on the empty wire
+    body before any decryption attempt (0 decrypt_calls).
+    """
+    omemo = _FakeOmemo(decrypt_body="hello all")
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    _run(inst._on_message(_make_encrypted_groupchat("p2", nick="alice")))
+
+    assert len(omemo.decrypt_calls) == 1, (
+        "decrypt-before-gate (decision-21): the mention gate must be evaluated "
+        "on the DECRYPTED body, so decrypt_message must run before the gate "
+        "even for a stanza that is ultimately dropped; got "
+        f"{len(omemo.decrypt_calls)} decrypt call(s) — the stanza was dropped "
+        "at the gate on the wire body before any decryption attempt"
+    )
+    assert len(recorder.events) == 0, (
+        "a decrypted body that does not mention @hermes must not be dispatched "
+        "(without XMPP_ALLOW_BOTS=all), got "
+        f"{len(recorder.events)} event(s)"
+    )
+    assert _is_known_protected(inst, "p2"), (
+        "known_protected must still be recorded for the dropped OMEMO stanza"
+    )
+
+
+def test_decrypt_before_gate_p3_wire_body_of_omemo_stanza_never_authorizes(
+    adapter_factory, monkeypatch
+):
+    """P3 (decision-19/20 + decision-21) — MIXED stanza: OMEMO payload AND a
+    wire cleartext body containing « @hermes », while the decrypted body does
+    NOT mention. The stanza must be DROPPED: the wire body of an OMEMO-payload
+    stanza is unauthenticated and must never authorize dispatch.
+
+    RED on current code: the mention gate reads the wire body, sees the
+    mention, and dispatches the stanza (1 event) after decryption replaced
+    the body with the decrypted text.
+    """
+    omemo = _FakeOmemo(decrypt_body="hello all")
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    _run(
+        inst._on_message(
+            _make_mixed_groupchat("p3", wire_body="hey @hermes look", nick="alice")
+        )
+    )
+
+    assert len(recorder.events) == 0, (
+        "the wire cleartext body of an OMEMO-payload stanza must never "
+        "authorize dispatch (decision-19/20: no cleartext/OMEMO mixing; "
+        "decision-21: never fall back to the wire body of an OMEMO stanza); "
+        f"got {len(recorder.events)} dispatched event(s)"
+    )
+    assert len(omemo.decrypt_calls) == 1, (
+        "decrypt_message must be called exactly once, got "
+        f"{len(omemo.decrypt_calls)}"
+    )
+    assert _is_known_protected(inst, "p3"), (
+        "known_protected must still be recorded for the dropped mixed stanza"
+    )
+
+
+def test_decrypt_before_gate_p4_decrypt_failure_unmentioned_silent_drop(
+    adapter_factory, monkeypatch
+):
+    """P4 (decision-21 point 3) — an OMEMO room stanza that FAILS decryption
+    and is not mentioned (no XMPP_ALLOW_BOTS=all) is dropped SILENTLY: no
+    recovery notice XMPP message is sent, no session is deleted
+    (recover_stale_session not called), known_protected is still recorded,
+    and no event is dispatched. Decryption is still ATTEMPTED first
+    (decrypt-before-gate).
+
+    RED on current code: the stanza is dropped at the mention gate on the
+    empty wire body before any decryption attempt (0 decrypt_calls).
+    """
+    omemo = _FakeOmemoDecryptFail()
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    _run(
+        inst._on_message(_make_encrypted_groupchat_with_sid("p4", sid="123", nick="alice"))
+    )
+
+    assert len(omemo.decrypt_calls) == 1, (
+        "decrypt-before-gate (decision-21): decryption must be attempted before "
+        "the mention gate even when it fails; got "
+        f"{len(omemo.decrypt_calls)} decrypt call(s) — the stanza was dropped "
+        "at the gate before any decryption attempt"
+    )
+    assert len(recorder.events) == 0, (
+        "an undecryptable unmentioned stanza must not be dispatched, got "
+        f"{len(recorder.events)} event(s)"
+    )
+    assert inst.client.sent == [], (
+        "no recovery notice XMPP message may be sent to an unmentioned occupant "
+        "(decision-21 point 3); sent: "
+        f"{[(s.mto, s.fields.get('body')) for s in inst.client.sent]}"
+    )
+    assert omemo.recover_calls == [], (
+        "recover_stale_session must not run for a stanza that does not pass "
+        f"the gate, got {omemo.recover_calls}"
+    )
+    assert omemo.recovery_message_calls == [], (
+        "build_recovery_message must not run for a stanza that does not pass "
+        f"the gate, got {omemo.recovery_message_calls}"
+    )
+    assert _is_known_protected(inst, "p4"), (
+        "known_protected must still be recorded for the dropped stanza"
+    )
+
+
+def test_decrypt_before_gate_p5_decrypt_failure_allow_bots_all_notice_preserved(
+    adapter_factory, monkeypatch
+):
+    """P5 (decision-21 points 3/5) — NON-REGRESSION PIN: decryption failure
+    WITH XMPP_ALLOW_BOTS=all keeps the recovery notice behavior — the stanza
+    passes the gate via the single allowed bypass, the stale session recovery
+    runs (recover_stale_session with the header sid) and exactly ONE recovery
+    notice XMPP message is sent; no event is dispatched (the undecryptable
+    stanza is never delivered to the agent).
+
+    GREEN on current code (the notice flow already runs once the gate is
+    bypassed); must stay green after the decrypt-before-gate reordering.
+    """
+    omemo = _FakeOmemoDecryptFail()
+    inst = _make_joined(
+        adapter_factory,
+        {"XMPP_OMEMO_ENABLED": "true", "XMPP_ALLOW_BOTS": "all"},
+        omemo=omemo,
+    )
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    _run(
+        inst._on_message(_make_encrypted_groupchat_with_sid("p5", sid="123", nick="alice"))
+    )
+
+    assert len(omemo.decrypt_calls) == 1, (
+        f"decrypt_message must be called exactly once, got {len(omemo.decrypt_calls)}"
+    )
+    assert len(recorder.events) == 0, (
+        "an undecryptable stanza must never be dispatched, got "
+        f"{len(recorder.events)} event(s)"
+    )
+    assert omemo.recover_calls == [(ROOM, 123)], (
+        "the stale-session recovery must target the sender with the header sid, "
+        f"got {omemo.recover_calls}"
+    )
+    assert len(inst.client.sent) == 1, (
+        "exactly one recovery notice must be sent with XMPP_ALLOW_BOTS=all, got "
+        f"{len(inst.client.sent)} stanza(s)"
+    )
+    notice_body = inst.client.sent[0].fields.get("body") or ""
+    assert "outdated encryption session" in notice_body and "please resend" in notice_body, (
+        f"the recovery notice text changed: {notice_body!r}"
+    )
+    assert _is_known_protected(inst, "p5"), (
+        "known_protected must be recorded for the OMEMO stanza"
+    )
+
+
+def test_decrypt_before_gate_p6_dispatch_path_logs_redacted_no_raw_decrypted_body(
+    adapter_factory, monkeypatch, caplog
+):
+    """P6 (decision-20/21) — on the dispatch path of P1, NO raw decrypted body
+    appears in the logs and aesgcm:// URLs are redacted whole-token: neither
+    the raw URL token nor its key fragment may appear in any log record, and
+    the model-facing event text carries the « [media chiffre] » placeholder
+    instead of the URL (decision-20 dedicated whole-token pattern).
+
+    The stanza is mixed (wire body mentions @hermes AND the decrypted body
+    mentions @hermes) so the dispatch path is exercised both before the fix
+    (gate on the wire body) and after it (gate on the decrypted body); the
+    aesgcm download is stubbed to fail offline. Log-side URL masking is
+    fragment-level (_log_safe_url); this pin asserts that no key material and
+    no raw decrypted body reaches any log record.
+    """
+    fragment = "TOPSECRETKEY123"
+    url = f"aesgcm://example.com/f#{fragment}"
+    decrypted_body = f"hey @hermes fetch {url} please"
+    omemo = _FakeOmemo(decrypt_body=decrypted_body)
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    async def _fake_download(_url):
+        return None
+
+    monkeypatch.setattr(inst, "_download_aesgcm", _fake_download)
+
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        _run(
+            inst._on_message(
+                _make_mixed_groupchat("p6", wire_body="hey @hermes look", nick="alice")
+            )
+        )
+
+    assert len(recorder.events) == 1, (
+        "the dispatch path must be exercised (mentioned OMEMO stanza), got "
+        f"{len(recorder.events)} event(s)"
+    )
+    combined = "\n".join(r.getMessage() for r in caplog.records)
+    assert decrypted_body not in combined, (
+        "the raw decrypted body must never appear in logs on the dispatch path"
+    )
+    assert url not in combined, (
+        "the raw aesgcm:// URL token must never appear in logs (whole-token "
+        "redaction, decision-20)"
+    )
+    assert fragment not in combined, (
+        "the aesgcm key fragment must never appear in logs (XEP-0454)"
+    )
+    event = recorder.events[0]
+    assert "[media chiffre]" in event.text, (
+        f"the model-facing text must carry the redaction placeholder, got {event.text!r}"
+    )
+    assert fragment not in event.text
+    assert "aesgcm://" not in event.text
+
+
+def test_decrypt_before_gate_p7_replay_dedup_before_second_decrypt(
+    adapter_factory, monkeypatch
+):
+    """P7 (decision-21 point 2) — DEDUP BEFORE ANY OMEMO WORK: an OMEMO room
+    stanza replayed with the same stanza id is caught by the inbound dedup and
+    decrypt_message is NOT called a second time for the duplicate.
+
+    The stanza is mixed (wire body mentions @hermes, decrypted body mentions
+    @hermes) so the first delivery reaches decryption both before the fix
+    (gate on the wire body) and after it (gate on the decrypted body);
+    XMPP_ALLOW_BOTS is NOT used. GREEN before and after the fix.
+    """
+    omemo = _FakeOmemo(decrypt_body="hey @hermes again")
+    inst = _make_joined(adapter_factory, {"XMPP_OMEMO_ENABLED": "true"}, omemo=omemo)
+    recorder = _Recorder()
+    monkeypatch.setattr(inst, "handle_message", recorder)
+
+    first = _make_mixed_groupchat("p7", wire_body="hey @hermes look", nick="alice")
+    replay = _make_mixed_groupchat("p7", wire_body="hey @hermes look", nick="alice")
+    _run(inst._on_message(first))
+    _run(inst._on_message(replay))
+
+    assert len(omemo.decrypt_calls) == 1, (
+        "the replayed OMEMO stanza must be caught by dedup BEFORE any OMEMO "
+        "work (decision-21 point 2): decrypt_message must not be called a "
+        f"second time for the duplicate, got {len(omemo.decrypt_calls)} call(s)"
+    )
+    assert len(recorder.events) == 1, (
+        "only the first delivery may be dispatched, got "
+        f"{len(recorder.events)} event(s)"
+    )
