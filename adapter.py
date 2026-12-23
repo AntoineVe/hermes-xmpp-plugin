@@ -3973,15 +3973,23 @@ class XMPPAdapter(BasePlatformAdapter):
                 self._last_resources[sender_bare] = str(sender_full)
                 chat_id = sender_bare
                 user_id = sender_bare
-            filtered_by_mention = False
-            if is_groupchat and self._is_room(room_bare):
-                # TASK-8: bot-loop prevention + mention gate, BEFORE the
-                # dedup/OMEMO/auth/media work. Applies to the rooms this
-                # adapter joined (tracked in _muc_rooms by _join_muc_rooms);
-                # groupchat stanzas from untracked rooms keep the TASK-7
-                # routing behavior. The MUC nick is resolved lazily per
-                # message with the exact same expression _join_muc_rooms
-                # uses (XMPP_MUC_NICK, default "hermes").
+            # Review P2.1 (ticket #23): compute the tracked-room check ONCE
+            # and reuse it at both gate sites (here and at the mention gate
+            # after decryption) — behavior-preserving refactor.
+            tracked_room = is_groupchat and self._is_room(room_bare)
+            if tracked_room:
+                # TASK-8: bot-loop prevention + mention gate. Applies to the
+                # rooms this adapter joined (tracked in _muc_rooms by
+                # _join_muc_rooms); groupchat stanzas from untracked rooms
+                # keep the TASK-7 routing behavior. The MUC nick is resolved
+                # lazily per message with the exact same expression
+                # _join_muc_rooms uses (XMPP_MUC_NICK, default "hermes").
+                # decision-21 (ticket #23 comment 1753): the gate RETURN
+                # happens further below, AFTER dedup and the OMEMO
+                # decryption attempt (decrypt-before-gate), and evaluates
+                # the decrypted authenticated body for OMEMO-payload
+                # stanzas; only the self-echo filter and the allow_bots
+                # bypass are resolved here.
                 our_nick = str(_get_scoped_secret("XMPP_MUC_NICK") or "").strip() or "hermes"
                 # (a) Self-echo filter FIRST: drop our own room echo even when
                 # the body mentions us (the bare-JID check below cannot catch
@@ -3992,26 +4000,21 @@ class XMPPAdapter(BasePlatformAdapter):
                         nick, room_bare,
                     )
                     return
-                # (b) Mention gate: unless XMPP_ALLOW_BOTS=all, only process
-                # room messages that mention us, so several bots sharing a
-                # room do not answer each other forever. Defer returning until
-                # after any OMEMO envelope is recorded as known_protected
-                # (without dispatching or recording filtered plaintext).
+                # (b) XMPP_ALLOW_BOTS=all is the single mention-gate bypass
+                # (decision-21 point 5, never enabled globally); the gate
+                # itself runs after dedup + decryption (see below).
                 allow_bots = str(_get_scoped_secret("XMPP_ALLOW_BOTS") or "").strip().lower()
-                filtered_by_mention = (
-                    allow_bots != "all" and not _is_mentioned(msg.get("body", ""), our_nick)
-                )
             if sender_bare == JID(self.user_jid).bare:
                 logger.debug("XMPP: _on_message returning - self-message from %s", sender_bare)
                 return
 
-            # OpenCode PR #15 comments 1702/1703: detect OMEMO envelope and
-            # record ``known_protected`` BEFORE mention-gate and
-            # duplicate-dispatch returns (still after self-echo and
-            # self-message route checks), so an unmentioned or duplicate room
-            # stanza carrying an OMEMO envelope still upgrades protection
-            # without dispatching an extra event, recording filtered plaintext,
-            # or altering ordinary dedup.
+            # OpenCode PR #15 comments 1702/1703 + decision-21: detect OMEMO
+            # envelope and record ``known_protected`` BEFORE every subsequent
+            # return (dedup, mention gate, decrypt-failure drop) — still after
+            # the self-echo and self-message route checks — so an unmentioned,
+            # duplicate or undecryptable room stanza carrying an OMEMO envelope
+            # still upgrades protection without dispatching an extra event or
+            # recording filtered plaintext.
             has_encrypted = (
                 msg.xml.find(".//{eu.siacs.conversations.axolotl}encrypted") is not None
                 or msg.xml.find(".//{urn:xmpp:omemo:2}encrypted") is not None
@@ -4026,13 +4029,6 @@ class XMPPAdapter(BasePlatformAdapter):
                     _REPLY_TARGET_PROTECTED,
                     event_message_id=event_message_id,
                 )
-
-            if filtered_by_mention:
-                logger.debug(
-                    "XMPP: _on_message returning - room message from %s in %s does not mention @%s",
-                    nick, room_bare, our_nick,
-                )
-                return
 
             # Inbound dedup (TASK-6): drop replayed stanzas (MAM replay after
             # reconnect, XEP-0280 carbons) BEFORE any OMEMO/auth/media work.
@@ -4056,9 +4052,16 @@ class XMPPAdapter(BasePlatformAdapter):
                 logger.debug("XMPP: dropping duplicate/replayed message id=%s from %s", stanza_id, sender_bare)
                 return
 
-            body = msg.get("body", "").strip()
+            wire_body = msg.get("body", "").strip()
+            body = wire_body
             logger.debug("XMPP: _on_message body=%r has_encrypted check next", _redact_aesgcm_urls(body))
             encrypted = False
+            # decision-21 (decrypt-before-gate): outcome of the OMEMO
+            # decryption attempt below, consumed by the mention gate further
+            # down. The decrypted body is only ever logged as a length,
+            # never raw.
+            decrypted_body_text = ""
+            decrypt_error: Optional[Exception] = None
             # Reply-context extraction source (XEP-0461 + OMEMO): the wire
             # stanza by default; switched to the decrypted stanza when OMEMO
             # decryption succeeds below. NOTE (OpenCode PR #15 comment 1690,
@@ -4095,80 +4098,114 @@ class XMPPAdapter(BasePlatformAdapter):
                     # reply_to_message_id is kept.
                     reply_source = decrypted
                     body_text = str(decrypted.get("body", "") or "").strip()
+                    decrypted_body_text = body_text
                     if body_text and body_text != body:
                         body = body_text
                         encrypted = True
                         logger.debug("XMPP: OMEMO decrypted message from %s: %s chars", sender_bare, len(body))
                 except Exception as exc:
+                    # decision-21 point 3: cache the failure and do NOT
+                    # return here — the mention gate below runs first, and
+                    # the recovery mechanics (recover_stale_session + notice)
+                    # only run post-gate, i.e. only if the stanza passes it.
                     logger.warning("XMPP: OMEMO decrypt attempt failed: %s", exc, exc_info=True)
-                    # Self-heal a desynced/stale session: drop the sending
-                    # device's session keys so the next outbound message
-                    # re-establishes the ratchet via a fresh key exchange.
-                    # Without this, every subsequent message from that device
-                    # keeps failing and we silently fall back to plaintext.
-                    sender_device_id: Optional[int] = None
-                    try:
-                        sid_el = msg.xml.find(
-                            ".//{eu.siacs.conversations.axolotl}header"
-                        )
-                        if sid_el is None:
-                            sid_el = msg.xml.find(".//{urn:xmpp:omemo:2}header")
-                        if sid_el is not None and sid_el.get("sid"):
-                            sender_device_id = int(sid_el.get("sid"))
-                            if hasattr(omemo, "recover_stale_session"):
-                                await omemo.recover_stale_session(
-                                    sender_bare, sender_device_id
-                                )
-                    except Exception as recover_exc:
-                        logger.warning(
-                            "XMPP: OMEMO session recovery failed: %s", recover_exc
-                        )
-                    # The undecryptable body is ciphertext, not text; it must
-                    # never reach the agent (it once produced a confabulated
-                    # "my client has no OMEMO support" reply). Suppress the
-                    # stanza entirely, re-establish the session with a silent
-                    # key exchange, and ask the sender to resend.
-                    await omemo.build_recovery_message(sender_bare, "")
-                    notice = (
-                        "[Hermes] Your last message used an outdated encryption "
-                        "session, so it could not be decrypted. The session has "
-                        "been re-established, please resend that message."
+                    decrypt_error = exc
+
+            # decision-21 (ticket #23 comment 1753): MUC mention gate AFTER
+            # the OMEMO decryption attempt (decrypt-before-gate), scoped to
+            # tracked rooms. For a stanza WITH an OMEMO payload the gate runs
+            # on the DECRYPTED authenticated body only — never on the wire
+            # body, never a wire fallback (decision-19/20: the wire body of a
+            # mixed stanza does not authorize; on decryption failure there is
+            # no decrypted body, so the gate fails closed). For a genuinely
+            # plaintext stanza (no OMEMO payload) the gate keeps reading the
+            # wire body. XMPP_ALLOW_BOTS=all remains the single bypass.
+            if tracked_room and allow_bots != "all":
+                gate_body = decrypted_body_text if has_encrypted else wire_body
+                if not _is_mentioned(gate_body, our_nick):
+                    logger.debug(
+                        "XMPP: _on_message returning - room message from %s in %s does not mention @%s",
+                        nick, room_bare, our_nick,
                     )
-                    notice_msg = self.client.make_message(
-                        mto=JID(sender_bare), mtype="chat"
-                    )
-                    notice_msg["body"] = notice
-                    notice_msg["id"] = self.client.new_id()
-                    notice_msg.set_to(JID(sender_bare))
-                    notice_msg.set_from(self.client.boundjid)
-                    try:
-                        encrypted_notice, _errs = await omemo.encrypt_message(
-                            notice_msg,
-                            recipient_jids={JID(sender_bare)},
-                            identifier=sender_bare,
-                        )
-                        if encrypted_notice is not None:
-                            encrypted_notice.send()
-                            logger.warning(
-                                "XMPP: sent OMEMO recovery notice to %s", sender_bare
-                            )
-                        else:
-                            notice_msg.send()
-                            logger.warning(
-                                "XMPP: sent plaintext OMEMO recovery notice to %s",
-                                sender_bare,
-                            )
-                    except Exception as notice_exc:
-                        logger.warning(
-                            "XMPP: failed to send OMEMO recovery notice: %s",
-                            notice_exc,
-                        )
-                        try:
-                            notice_msg.send()
-                        except Exception:
-                            pass
-                    # Do not process the undecryptable stanza further.
                     return
+
+            # decision-21 point 3: on decryption failure the recovery
+            # mechanics run only AFTER the gate — only if the stanza passed
+            # it (a mention in the decrypted body, impossible on failure, or
+            # XMPP_ALLOW_BOTS=all). An unmentioned undecryptable stanza was
+            # already dropped silently at the gate (fail-closed:
+            # known_protected recorded above, no notice, no session deletion).
+            # DM and untracked-room stanzas have no mention gate, so their
+            # recovery flow is unchanged (decision-1).
+            if decrypt_error is not None:
+                # Self-heal a desynced/stale session: drop the sending
+                # device's session keys so the next outbound message
+                # re-establishes the ratchet via a fresh key exchange.
+                # Without this, every subsequent message from that device
+                # keeps failing and we silently fall back to plaintext.
+                sender_device_id: Optional[int] = None
+                try:
+                    sid_el = msg.xml.find(
+                        ".//{eu.siacs.conversations.axolotl}header"
+                    )
+                    if sid_el is None:
+                        sid_el = msg.xml.find(".//{urn:xmpp:omemo:2}header")
+                    if sid_el is not None and sid_el.get("sid"):
+                        sender_device_id = int(sid_el.get("sid"))
+                        if hasattr(omemo, "recover_stale_session"):
+                            await omemo.recover_stale_session(
+                                sender_bare, sender_device_id
+                            )
+                except Exception as recover_exc:
+                    logger.warning(
+                        "XMPP: OMEMO session recovery failed: %s", recover_exc
+                    )
+                # The undecryptable body is ciphertext, not text; it must
+                # never reach the agent (it once produced a confabulated
+                # "my client has no OMEMO support" reply). Suppress the
+                # stanza entirely, re-establish the session with a silent
+                # key exchange, and ask the sender to resend.
+                await omemo.build_recovery_message(sender_bare, "")
+                notice = (
+                    "[Hermes] Your last message used an outdated encryption "
+                    "session, so it could not be decrypted. The session has "
+                    "been re-established, please resend that message."
+                )
+                notice_msg = self.client.make_message(
+                    mto=JID(sender_bare), mtype="chat"
+                )
+                notice_msg["body"] = notice
+                notice_msg["id"] = self.client.new_id()
+                notice_msg.set_to(JID(sender_bare))
+                notice_msg.set_from(self.client.boundjid)
+                try:
+                    encrypted_notice, _errs = await omemo.encrypt_message(
+                        notice_msg,
+                        recipient_jids={JID(sender_bare)},
+                        identifier=sender_bare,
+                    )
+                    if encrypted_notice is not None:
+                        encrypted_notice.send()
+                        logger.warning(
+                            "XMPP: sent OMEMO recovery notice to %s", sender_bare
+                        )
+                    else:
+                        notice_msg.send()
+                        logger.warning(
+                            "XMPP: sent plaintext OMEMO recovery notice to %s",
+                            sender_bare,
+                        )
+                except Exception as notice_exc:
+                    logger.warning(
+                        "XMPP: failed to send OMEMO recovery notice: %s",
+                        notice_exc,
+                    )
+                    try:
+                        notice_msg.send()
+                    except Exception:
+                        pass
+                # Do not process the undecryptable stanza further.
+                return
 
             # Remember that this chat is OMEMO-active so all replies are encrypted.
             # TASK-9 / decision-1: for a groupchat stanza sender_bare is the ROOM
