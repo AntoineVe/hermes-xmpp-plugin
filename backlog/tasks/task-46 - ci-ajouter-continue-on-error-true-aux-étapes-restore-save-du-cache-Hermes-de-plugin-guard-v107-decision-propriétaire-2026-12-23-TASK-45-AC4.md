@@ -6,10 +6,10 @@ title: >-
 status: Done
 assignee: []
 created_date: '2026-12-23T15:59:16Z'
-updated_date: '2026-12-23T16:06:21Z'
+updated_date: '2026-12-23T16:15:47Z'
 field_updated_at:
   status: '2026-12-23T16:06:21.891Z'
-  content: '2026-12-23T16:06:20.226Z'
+  content: '2026-12-23T16:15:47.412Z'
 labels:
   - ci
   - infra
@@ -45,7 +45,7 @@ workflow_history:
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Implementation of the owner decision of 2026-12-23 (owner AntoineVe, explicit, recorded in TASK-45 AC#4): add continue-on-error: true on the Hermes cache restore/save steps of CI job plugin-guard-v107 so a cache outage cannot gate the job. Source: PR #32 (merged on main @ afd58d1), ticket #30, TASK-45. The pristine cache semantics are formalized in a separate decision record (proposed, handled by @tech-writer — not in this task scope). Open point NOT covered by the decision as formulated: same treatment for the "Cache uv wheels" step (actions/cache@v4) — to settle with the owner during the PR, do not assume it.
+Implementation of the owner decision of 2026-12-23 (owner AntoineVe, explicit, recorded in TASK-45 AC#4): add continue-on-error: true on the Hermes cache restore/save steps of CI job plugin-guard-v107 so a cache outage cannot gate the job. Source: PR #32 (merged on main @ afd58d1), ticket #30, TASK-45. The pristine cache semantics are formalized in a separate decision record (proposed, handled by @tech-writer — not in this task scope). Open point NOT covered by the decision as formulated: same treatment for the "Cache uv wheels" step (actions/cache@v4) — to settle with the owner during the PR, do not assume it. Tranché par le propriétaire le 2026-12-23 : l'étape Cache uv wheels est incluse dans le même PR (continue-on-error: true).
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
@@ -59,7 +59,7 @@ Implementation of the owner decision of 2026-12-23 (owner AntoineVe, explicit, r
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
-Implementation evidence (2026-12-23): branch fix/ci-cache-continue-on-error in worktree /home/antoine/Projets/hermes-xmpp-plugin/.worktrees/ci-cache-continue-on-error, commit a7756ad2aefd1a3d2a3f5a1be619429b81b75f4c on top of base afd58d1 (== gitea/main). continue-on-error: true added on THREE steps ("Cache uv wheels", "Restore pristine Hermes Agent v1.0.7 install tree", "Save pristine Hermes Agent v1.0.7 install tree") in BOTH .gitea/workflows/ci.yml and .github/workflows/ci.yml, kept byte-identical (decision-2). @reviewer verdict: APPROVED (no blockers, no minor candidates). @verifier verdict: VERIFIED (9/9 controls, pytest 310 passed in the worktree .venv).
+Implementation evidence (2026-12-23): branch fix/ci-cache-continue-on-error in worktree .worktrees/ci-cache-continue-on-error, commit a7756ad2aefd1a3d2a3f5a1be619429b81b75f4c on top of base afd58d1 (== gitea/main). continue-on-error: true added on THREE steps ("Cache uv wheels", "Restore pristine Hermes Agent v1.0.7 install tree", "Save pristine Hermes Agent v1.0.7 install tree") in BOTH .gitea/workflows/ci.yml and .github/workflows/ci.yml, kept byte-identical (decision-2). @reviewer verdict: APPROVED (no blockers, no minor candidates). @verifier verdict: VERIFIED (9/9 controls, pytest 310 passed in the worktree .venv).
 
 AC mapping: #1 CHECK (branch fix/ci-cache-continue-on-error created; PR opening immediately by the orchestrator on the canonical Gitea repo — main protected, PR-only, no direct push); #2 CHECK (commit a7756ad, 3 steps x 2 mirror files byte-identical, @verifier VERIFIED; AC wording extended to the "Cache uv wheels" step per the owner extension of 2026-12-23); #3 CHECK (@reviewer APPROVED + @verifier VERIFIED on the code diff; a consolidated re-review on the final head including the backlog files runs before merge); #4 CHECK (owner settled 2026-12-23 via orchestrator question: the "Cache uv wheels" step is included in the same PR).
 
