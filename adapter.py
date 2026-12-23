@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import uuid
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
@@ -413,6 +414,78 @@ def _redact_aesgcm_urls(text: str) -> str:
         return "[media chiffre]" + match.group(0)[len(url):]
 
     return re.sub(_AESGCM_URL_PATTERN, _replace, text, flags=re.IGNORECASE)
+
+
+class _AesgcmRedactingFilter(logging.Filter):
+    """Rewrite dependency log records so ``aesgcm://`` keys never reach logs.
+
+    Security fix (PR #37 security audit, blocking finding 3 / decision-23 §4):
+    slixmpp logs raw outgoing stanzas and slixmpp-omemo logs the plaintext body
+    at DEBUG without redaction, which would leak XEP-0454 keys. The filter
+    rewrites ``record.msg`` and ``record.args`` through
+    :func:`_redact_aesgcm_urls` before any handler formats the record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = _redact_aesgcm_urls(record.msg)
+            args = record.args
+            if isinstance(args, dict):
+                record.args = {
+                    key: (
+                        _redact_aesgcm_urls(value)
+                        if isinstance(value, str)
+                        else value
+                    )
+                    for key, value in args.items()
+                }
+            elif isinstance(args, tuple):
+                record.args = tuple(
+                    (
+                        _redact_aesgcm_urls(value)
+                        if isinstance(value, str)
+                        else value
+                    )
+                    for value in args
+                )
+            elif isinstance(args, str):
+                record.args = _redact_aesgcm_urls(args)
+        except Exception:
+            # Redaction must never break logging; keeping the record unchanged
+            # would leak, so the best effort is still applied above.
+            pass
+        return True
+
+
+_DEPENDENCY_REDACTING_FILTER = _AesgcmRedactingFilter()
+
+
+def _install_dependency_log_redaction() -> None:
+    """Attach the aesgcm redaction filter to slixmpp/slixmpp_omemo loggers.
+
+    Idempotent and best effort: called at module import and lazily before the
+    standalone send/plug-in registration because ``slixmpp_omemo`` loggers are
+    created when that optional module is imported. Logger filters are not
+    inherited by child loggers (``Logger.callHandlers`` does not consult
+    ancestor logger filters), so the filter is added to every existing logger
+    under the two package prefixes as well as to the package roots.
+    """
+    prefixes = ("slixmpp", "slixmpp_omemo")
+    targets = [logging.getLogger(prefix) for prefix in prefixes]
+    for name, logger_obj in list(logging.root.manager.loggerDict.items()):
+        if not isinstance(logger_obj, logging.Logger):
+            continue
+        for prefix in prefixes:
+            if name == prefix or name.startswith(prefix + "."):
+                targets.append(logger_obj)
+                break
+    for target in targets:
+        if _DEPENDENCY_REDACTING_FILTER not in target.filters:
+            target.addFilter(_DEPENDENCY_REDACTING_FILTER)
+
+
+_install_dependency_log_redaction()
 
 
 def _reply_fallback_span(stanza: Message) -> Optional[tuple[int, int]]:
@@ -5168,6 +5241,7 @@ def _env_enablement() -> Optional[dict]:
 # are bounded; a pre-send failure logs the TLS-only fallback explicitly.
 _STANDALONE_OMEMO_LOCK_TIMEOUT = 30.0
 _STANDALONE_OMEMO_INIT_TIMEOUT = 30.0
+_STANDALONE_OMEMO_TEARDOWN_TIMEOUT = 5.0
 
 
 def _hermes_omemo_class():
@@ -5207,7 +5281,7 @@ def _ensure_private_file(path: Path) -> None:
         )
 
 
-def _standalone_is_room(recipient_bare: str, extra: dict) -> bool:
+def _standalone_is_room(recipient_bare: str) -> bool:
     """True when a standalone recipient is a MUC room (decision-1: rooms plaintext).
 
     The standalone sender has no adapter instance (no joined-room set), so a
@@ -5260,7 +5334,21 @@ async def _acquire_file_lock(lock_path: Path, timeout: float):
         return None
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path, "a+")
+    # Security hardening (PR #37 audit finding 5 / review finding 4): create
+    # the lock file owner-only instead of open()'s 0666 & ~umask.
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        handle = os.fdopen(fd, "a+")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     try:
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
@@ -5304,6 +5392,8 @@ def _release_file_lock(handle) -> None:
 def _standalone_register_omemo(client, storage_path: Path, allow_untrusted: bool):
     """Register HermesOMEMO on a standalone client and return the plugin instance."""
     register_plugin(_hermes_omemo_class(), name="xep_0384")
+    # slixmpp_omemo loggers now exist: install the aesgcm redaction filter.
+    _install_dependency_log_redaction()
     client.register_plugin(
         "xep_0384",
         pconfig={
@@ -5331,13 +5421,314 @@ def _tag_omemo_eme(stanza) -> None:
 
 
 async def _standalone_omemo_final_save(omemo) -> None:
-    """Flush the standalone OMEMO store before releasing the cross-process lock."""
+    """Flush and drain the standalone OMEMO store before releasing the flock.
+
+    PR #37 security audit, blocking finding 1 (decision-23 §2): the flock must
+    fence every store write, including a worker-thread write whose awaiting
+    task was cancelled (the asyncio await is cancelled, not the OS write). The
+    real ``JSONFileStorage`` exposes ``flush()`` (final save + drain) and
+    ``drain_writes(timeout)``; ``drain_writes`` is joined in a worker thread so
+    the join survives a cancellation of this teardown coroutine. If the drain
+    times out, an explicit security error is logged; the write thread keeps
+    running and that unfenced window is stated, never hidden.
+    """
+    timeout = _STANDALONE_OMEMO_TEARDOWN_TIMEOUT
+    storage = getattr(omemo, "storage", None)
+    if storage is None:
+        return
+    flush = getattr(storage, "flush", None)
     try:
-        storage = getattr(omemo, "storage", None)
-        if storage is not None and hasattr(storage, "_save"):
-            await storage._save()
+        if callable(flush):
+            await asyncio.wait_for(flush(), timeout=timeout)
+        elif hasattr(storage, "_save"):
+            await asyncio.wait_for(storage._save(), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.error(
+            "XMPP: SECURITY standalone OMEMO store flush timed out after %.1fs; "
+            "a store write may still be in flight while the lock is released",
+            timeout,
+        )
     except Exception as exc:
-        logger.warning("XMPP: standalone OMEMO final save failed: %s", exc)
+        logger.warning(
+            "XMPP: standalone OMEMO final save failed: %s",
+            _redact_aesgcm_urls(str(exc)),
+        )
+    drain = getattr(storage, "drain_writes", None)
+    if callable(drain):
+        try:
+            drained = await asyncio.to_thread(drain, timeout)
+        except Exception as exc:
+            logger.error(
+                "XMPP: SECURITY standalone OMEMO store drain failed: %s",
+                _redact_aesgcm_urls(str(exc)),
+            )
+            drained = False
+        if not drained:
+            logger.error(
+                "XMPP: SECURITY standalone OMEMO storage write thread did not "
+                "join within %.1fs; a write may cross the store lock release",
+                timeout,
+            )
+
+
+def _is_cancellable_task(value) -> bool:
+    """True when ``value`` looks like an asyncio task/future handle."""
+    return (
+        value is not None
+        and hasattr(value, "cancel")
+        and hasattr(value, "done")
+        and callable(getattr(value, "cancel", None))
+    )
+
+
+def _standalone_omemo_background_tasks(omemo) -> list:
+    """Return the in-flight OMEMO plugin task handles exposed by ``omemo``.
+
+    Security fix (PR #37 security audit, blocking finding 1 / decision-23 §2):
+    slixmpp-omemo's ``XEP_0384.session_bind`` starts ``get_session_manager()``
+    in a background task whose handle is kept in the private name-mangled
+    ``__session_manager_task`` attribute while ``_prepare`` runs. Cancelling
+    only the ``omemo_initialized`` waiter leaves that task writing the JSON
+    store after the lock is released. ``session_manager_task``/``prepare_task``
+    and the ``background_tasks`` iterable are documented seams for plugins and
+    tests; duplicate handles are de-duplicated.
+    """
+    tasks = []
+    candidates = [
+        getattr(omemo, "_XEP_0384__session_manager_task", None),
+        getattr(omemo, "session_manager_task", None),
+        getattr(omemo, "prepare_task", None),
+    ]
+    extra = getattr(omemo, "background_tasks", None)
+    if extra:
+        try:
+            candidates.extend(tuple(extra))
+        except TypeError:
+            pass
+    for task in candidates:
+        if _is_cancellable_task(task) and all(task is not seen for seen in tasks):
+            tasks.append(task)
+    return tasks
+
+
+def _standalone_omemo_session_manager(omemo):
+    """Locate the plugin's real ``omemo`` SessionManager without rebuilding it.
+
+    slixmpp-omemo stores the manager in the name-mangled
+    ``_XEP_0384__session_manager`` attribute once ``_prepare`` succeeded; the
+    ``session_manager`` attribute is a documented seam for fakes/plugins.
+    ``get_session_manager()`` is deliberately NOT called: it would spawn a new
+    background build when no manager exists yet.
+    """
+    for attr in (
+        "_XEP_0384__session_manager",
+        "session_manager",
+        "_session_manager",
+    ):
+        manager = getattr(omemo, attr, None)
+        if manager is not None:
+            return manager
+    return None
+
+
+def _standalone_omemo_nested_tasks(manager) -> list:
+    """Return nested background task handles owned by a SessionManager.
+
+    The omemo ``SessionManager`` starts its signed pre key rotation loop in
+    ``_SessionManager__signed_pre_key_management_task`` (name-mangled) and
+    exposes ``shutdown()``; oldmemo/twomemo variants and test fakes may expose
+    other handles. Every task-like attribute value is collected as a fallback.
+    """
+    if manager is None:
+        return []
+    tasks = []
+    candidates = []
+    for attr in (
+        "_SessionManager__signed_pre_key_management_task",
+        "__signed_pre_key_management_task",
+        "signed_pre_key_management_task",
+        "_signed_pre_key_management_task",
+        "background_tasks",
+    ):
+        value = getattr(manager, attr, None)
+        if value is None:
+            continue
+        if _is_cancellable_task(value):
+            candidates.append(value)
+        else:
+            try:
+                candidates.extend(
+                    item for item in tuple(value) if _is_cancellable_task(item)
+                )
+            except TypeError:
+                pass
+    try:
+        for value in vars(manager).values():
+            if _is_cancellable_task(value):
+                candidates.append(value)
+    except TypeError:
+        pass
+    for task in candidates:
+        if all(task is not seen for seen in tasks):
+            tasks.append(task)
+    return tasks
+
+
+def _standalone_omemo_leaked_rotation_tasks() -> list:
+    """Find running signed pre key rotation tasks on the current event loop.
+
+    When the init timeout cancels slixmpp-omemo's in-flight ``_prepare`` task
+    after ``SessionManager.create`` already started the rotation loop (during
+    ``ensure_data_consistency``), the manager instance is never published on
+    the plugin, so the only remaining reference is the task itself. Matching
+    on the coroutine name catches it so it cannot write the store later.
+    """
+    try:
+        running = asyncio.all_tasks()
+    except RuntimeError:
+        return []
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    found = []
+    for task in running:
+        if task is current or task.done():
+            continue
+        qualname = ""
+        try:
+            coro = task.get_coro()
+            qualname = getattr(coro, "__qualname__", "") or ""
+            if not qualname:
+                code = getattr(coro, "cr_code", None)
+                if code is not None:
+                    qualname = code.co_name or ""
+        except Exception:
+            continue
+        if "signed_pre_key" in qualname.lower():
+            found.append(task)
+    return found
+
+
+async def _standalone_omemo_cancel_and_wait(tasks, timeout: float) -> None:
+    """Cancel every task handle and await them with a bounded timeout."""
+    if not tasks:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    pending = []
+    for task in tasks:
+        if task.done():
+            continue
+        try:
+            get_loop = getattr(task, "get_loop", None)
+            if callable(get_loop) and get_loop() is not loop:
+                continue
+        except Exception:
+            pass
+        try:
+            task.cancel()
+        except Exception:
+            pass
+        pending.append(task)
+    if not pending:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*pending, return_exceptions=True),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "XMPP: standalone OMEMO background task teardown timed out"
+        )
+    except Exception as exc:
+        logger.warning(
+            "XMPP: standalone OMEMO background task did not stop cleanly: %s",
+            _redact_aesgcm_urls(str(exc)),
+        )
+
+
+async def _standalone_omemo_teardown(omemo) -> None:
+    """Stop ALL OMEMO background work before releasing the store fence.
+
+    decision-23 §2: the cross-process flock must fence EVERY store access,
+    including the library's background signed pre key rotation loop. On every
+    exit path (success, fallback, uncertain, init timeout, hard error) this:
+
+    1. cancels and awaits the plugin-level prepare task (``_prepare``);
+    2. shuts down the real ``SessionManager`` (published on the plugin once
+       init succeeded, even though the prepare handle is then already None) via
+       its ``shutdown()``/``stop()`` API, or cancels its nested task handles;
+    3. cancels any signed pre key rotation task leaked by a cancelled
+       ``_prepare`` that had already created the manager;
+    4. always flushes the store AFTER quiescence (no early return), so the
+       final save is serialized behind every pending storage save.
+    """
+    timeout = _STANDALONE_OMEMO_TEARDOWN_TIMEOUT
+
+    plugin_tasks = _standalone_omemo_background_tasks(omemo)
+    await _standalone_omemo_cancel_and_wait(plugin_tasks, timeout)
+
+    manager = _standalone_omemo_session_manager(omemo)
+    if manager is not None:
+        shutdown = getattr(manager, "shutdown", None)
+        if not callable(shutdown):
+            shutdown = getattr(manager, "stop", None)
+        if callable(shutdown):
+            try:
+                result = shutdown()
+                if hasattr(result, "__await__"):
+                    await asyncio.wait_for(result, timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "XMPP: standalone OMEMO session manager shutdown timed out"
+                )
+            except Exception as exc:
+                logger.warning(
+                    "XMPP: standalone OMEMO session manager shutdown failed: %s",
+                    _redact_aesgcm_urls(str(exc)),
+                )
+
+    nested_tasks = _standalone_omemo_nested_tasks(manager)
+    nested_tasks.extend(_standalone_omemo_leaked_rotation_tasks())
+    await _standalone_omemo_cancel_and_wait(nested_tasks, timeout)
+
+    # Always flush after quiescence — no early return: a pending storage save
+    # queued on the JSONFileStorage save lock must complete while the flock
+    # is still held (decision-23 §2).
+    await _standalone_omemo_final_save(omemo)
+
+
+def _standalone_tls_verified(client) -> bool:
+    """Return True only when the standalone client's transport is TLS-protected.
+
+    Security fix (PR #37 security audit, blocking finding 2): ``session_start``
+    can fire without STARTTLS; sending anything then would travel cleartext
+    while the result claims ``"tls-only"``. slixmpp's XMLStream exposes the
+    TLS socket as ``client.socket`` (the ``ssl_object`` from the transport,
+    xmlstream.py ``connection_made``) and via ``transport.get_extra_info``;
+    an explicit ``ssl_object`` attribute (fake/test client seam) is honored
+    first. Any exception or missing handle fails closed.
+    """
+    try:
+        if getattr(client, "ssl_object", None) is not None:
+            return True
+    except Exception:
+        return False
+    transport = getattr(client, "transport", None)
+    if transport is not None:
+        try:
+            if transport.get_extra_info("ssl_object") is not None:
+                return True
+        except Exception:
+            pass
+    sock = getattr(client, "socket", None)
+    if sock is not None and isinstance(sock, ssl.SSLSocket):
+        return True
+    return False
 
 
 def _classify_omemo_encrypt_error(exc: Exception) -> str:
@@ -5388,6 +5779,7 @@ async def _standalone_send(
     after an encrypted stanza was handed to the wire, plaintext is NEVER
     resent (XEP-0384) and the result is reported as uncertain.
     """
+    _install_dependency_log_redaction()
     extra = getattr(pconfig, "extra", {}) or {}
     user_jid = _get_scoped_secret("XMPP_USER_JID") or extra.get("user_jid", "")
     password = _get_scoped_secret("XMPP_PASSWORD") or extra.get("password", "")
@@ -5422,7 +5814,7 @@ async def _standalone_send(
         recipient = None
         recipient_bare = chat_id
 
-    is_room = _standalone_is_room(recipient_bare, extra)
+    is_room = _standalone_is_room(recipient_bare)
     fallback_reason = None
     if not omemo_enabled:
         logger.debug("XMPP: standalone send OMEMO disabled; TLS-only transport")
@@ -5441,6 +5833,7 @@ async def _standalone_send(
 
     lock_handle = None
     client = None
+    omemo = None
     try:
         raw_port = (_get_scoped_secret("XMPP_PORT", "") or "").strip()
         try:
@@ -5494,6 +5887,25 @@ async def _standalone_send(
 
         client.connect(host=server or None, port=port)
         await asyncio.wait_for(session_started.wait(), timeout=30.0)
+
+        # Security fix (PR #37 security audit, blocking finding 2): never send
+        # ANY stanza (encrypted or fallback) unless the transport is really
+        # TLS-protected. The accepted TLS-only fallback applies only on a
+        # verified TLS transport; an unverified session is disconnected without
+        # sending anything (distinct from the OMEMO fallback).
+        if not _standalone_tls_verified(client):
+            logger.error(
+                "XMPP: standalone send to %s aborted: TLS (STARTTLS) not "
+                "negotiated; refusing to send unverified transport",
+                recipient_bare,
+            )
+            return {
+                "success": False,
+                "error": (
+                    "XMPP standalone send failed: TLS (STARTTLS) not "
+                    "negotiated; refusing to send unverified transport"
+                ),
+            }
 
         if fallback_reason is None and omemo is not None:
             try:
@@ -5564,10 +5976,6 @@ async def _standalone_send(
                 }
             await _standalone_omemo_final_save(omemo)
             _ensure_private_file(_standalone_omemo_store_path(user_jid))
-            try:
-                await client.disconnect(wait=True)
-            except Exception:
-                pass
             return {"success": True, "encryption": "omemo"}
 
         if fallback_reason is None:
@@ -5594,14 +6002,34 @@ async def _standalone_send(
             "fallback_reason": fallback_reason,
         }
     except Exception as e:
-        return {"success": False, "error": f"XMPP standalone send failed: {e}"}
+        return {
+            "success": False,
+            "error": (
+                "XMPP standalone send failed: "
+                f"{_redact_aesgcm_urls(str(e))}"
+            ),
+        }
     finally:
-        if client:
-            try:
-                await client.disconnect(wait=True)
-            except Exception:
-                pass
-        _release_file_lock(lock_handle)
+        # Security fix (PR #37 security audit, blocking finding 1 /
+        # decision-23 §2): teardown OMEMO background work BEFORE disconnect
+        # and BEFORE releasing the flock, so no store write can happen after
+        # the fence is dropped. All exit paths (success, fallback, uncertain,
+        # init timeout, hard error) go through this finally block.
+        try:
+            if omemo is not None:
+                await _standalone_omemo_teardown(omemo)
+        except Exception as exc:
+            logger.warning(
+                "XMPP: standalone OMEMO teardown failed: %s",
+                _redact_aesgcm_urls(str(exc)),
+            )
+        finally:
+            if client:
+                try:
+                    await client.disconnect(wait=True)
+                except Exception:
+                    pass
+            _release_file_lock(lock_handle)
 
 
 _XMPP_YAML_KEYS = (

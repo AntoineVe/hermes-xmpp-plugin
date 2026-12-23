@@ -6,9 +6,12 @@ plugin, adapted for a server-side bot that is expected to run unattended.
 """
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import FrozenSet, Optional
 
@@ -62,6 +65,16 @@ class JSONFileStorage(Storage):
             self._data = {}
             self._write_sync("{}")
         self._save_lock = asyncio.Lock()
+        # Dedicated single worker thread for store writes (PR #37 security
+        # audit, blocking finding 1 / decision-23 §2): the flock must fence
+        # EVERY store write, including a write whose awaiting task was
+        # cancelled. A single owned thread lets drain_writes() wait for the
+        # real end of the disk write before teardown releases the flock.
+        self._io_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="omemo-store-io"
+        )
+        self._pending_lock = threading.Lock()
+        self._pending_futures: set[concurrent.futures.Future] = set()
 
     async def _load(self, key: str) -> Maybe[JSONType]:
         if key in self._data:
@@ -90,18 +103,89 @@ class JSONFileStorage(Storage):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         tmp.replace(self._path)
         os.chmod(self._path, 0o600)
+        try:
+            dir_fd = os.open(str(self._path.parent), os.O_RDONLY)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
+
+    def _submit_write(self, data: str) -> concurrent.futures.Future:
+        """Offload one atomic write to the owned single worker thread."""
+        future = self._io_executor.submit(self._write_sync, data)
+        with self._pending_lock:
+            self._pending_futures.add(future)
+        future.add_done_callback(self._discard_future)
+        return future
+
+    def _discard_future(self, future: concurrent.futures.Future) -> None:
+        with self._pending_lock:
+            self._pending_futures.discard(future)
+
+    def drain_writes(self, timeout: float = 5.0) -> bool:
+        """Wait until every in-flight worker-thread write has finished.
+
+        Returns True when no write is running, False if ``timeout`` expired
+        first. Synchronous so it can be awaited via ``asyncio.to_thread``
+        without releasing the caller's guarantee on cancellation.
+        """
+        with self._pending_lock:
+            pending = list(self._pending_futures)
+        if not pending:
+            return True
+        _done, not_done = concurrent.futures.wait(pending, timeout=timeout)
+        return not not_done
 
     async def _save(self) -> None:
         # Serialize under the lock (a consistent snapshot), then offload the
-        # blocking disk write to a worker thread so the gateway's event loop
-        # never stalls on I/O. The OMEMO state file grows over time (sessions,
-        # device keys) and was being rewritten synchronously on every encrypt,
-        # blocking the loop long enough to trip the liveness watchdog.
+        # blocking disk write to the owned worker thread so the gateway's
+        # event loop never stalls on I/O. The OMEMO state file grows over time
+        # (sessions, device keys) and was being rewritten synchronously on
+        # every encrypt, blocking the loop long enough to trip the liveness
+        # watchdog.
+        #
+        # PR #37 security audit, blocking finding 1 (decision-23 §2): if the
+        # awaiting task is cancelled, the lock MUST stay held until the worker
+        # thread has actually finished writing; otherwise a late
+        # tmp.replace() could cross the flock boundary after teardown released
+        # it and race the next sender.
         async with self._save_lock:
             data = json.dumps(self._data, sort_keys=True, indent=2)
-            await asyncio.to_thread(self._write_sync, data)
+            future = self._submit_write(data)
+            wrapped = asyncio.wrap_future(future, loop=asyncio.get_running_loop())
+            try:
+                await asyncio.shield(wrapped)
+            except asyncio.CancelledError:
+                # Keep holding _save_lock until the write completes. Shielded
+                # sleeps so a repeated cancel cannot escape the drain.
+                while not future.done():
+                    try:
+                        await asyncio.shield(asyncio.sleep(0.005))
+                    except asyncio.CancelledError:
+                        continue
+                if not wrapped.cancelled():
+                    wrapped.exception()
+                raise
+
+    async def flush(self) -> None:
+        """Drain in-flight worker writes and persist the final snapshot.
+
+        Idempotent helper used by the standalone adapter teardown before
+        releasing the flock (decision-23 §2): it waits for any save still
+        holding ``_save_lock`` (including a cancelled save draining its write),
+        writes the final state, then confirms no worker write remains.
+        """
+        await self._save()
+        await asyncio.to_thread(self.drain_writes, 5.0)
 
     def sanitize_device_lists(self) -> int:
         """Drop device IDs from device lists whose per-device keys are missing.
