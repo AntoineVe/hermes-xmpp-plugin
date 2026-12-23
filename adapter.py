@@ -5349,9 +5349,11 @@ async def _standalone_send(
     dedicated per-account store fenced by a cross-process ``flock``; a
     pre-send failure falls back to the TLS-only transport (explicitly labeled,
     never claimed as end-to-end encrypted). MUC rooms stay plaintext
-    (decision-1). If the outcome is unknown after an encrypted stanza was
-    handed to the wire, plaintext is NEVER resent (XEP-0384) and the result is
-    reported as uncertain.
+    (decision-1) and are reported with the normalized code ``room_plaintext``
+    (decision-25) — plaintext by policy, not a fallback — with an explicit
+    policy log instead of the TLS-fallback WARNING. If the outcome is unknown
+    after an encrypted stanza was handed to the wire, plaintext is NEVER
+    resent (XEP-0384) and the result is reported as uncertain.
     """
     extra = getattr(pconfig, "extra", {}) or {}
     user_jid = _get_scoped_secret("XMPP_USER_JID") or extra.get("user_jid", "")
@@ -5393,11 +5395,16 @@ async def _standalone_send(
         logger.debug("XMPP: standalone send OMEMO disabled; TLS-only transport")
         fallback_reason = "omemo_disabled"
     elif is_room:
-        logger.debug(
-            "XMPP: standalone send to MUC room %s keeps plaintext (decision-1)",
+        # decision-25 (addendum to decision-23): a room recipient is plaintext
+        # by policy (decision-1), not by fallback — report the dedicated
+        # normalized code and log the policy explicitly; the TLS-fallback
+        # WARNING below must NOT fire for this branch.
+        logger.info(
+            "XMPP: standalone send to MUC room %s: salon en clair par "
+            "politique (decision-1), pas un repli",
             recipient_bare,
         )
-        fallback_reason = "omemo_disabled"
+        fallback_reason = "room_plaintext"
 
     lock_handle = None
     client = None
@@ -5534,12 +5541,16 @@ async def _standalone_send(
 
         if fallback_reason is None:
             fallback_reason = "encrypt_failed"
-        logger.warning(
-            "XMPP: repli transport TLS seul, pas de chiffrement de bout en "
-            "bout pour l'envoi autonome vers %s (raison: %s)",
-            recipient_bare,
-            fallback_reason,
-        )
+        if fallback_reason != "room_plaintext":
+            # decision-25: the TLS-fallback WARNING must not fire for a room
+            # recipient — plaintext there is policy (decision-1), not a
+            # fallback; the policy log above already states it explicitly.
+            logger.warning(
+                "XMPP: repli transport TLS seul, pas de chiffrement de bout en "
+                "bout pour l'envoi autonome vers %s (raison: %s)",
+                recipient_bare,
+                fallback_reason,
+            )
         # Security fix (PR #37 targeted review, blocking finding): when OMEMO
         # was initialized, its store may hold newly persisted key material —
         # re-assert 0o600 before this exit path (decision-23 §1).

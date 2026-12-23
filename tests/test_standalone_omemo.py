@@ -15,7 +15,9 @@ Offline tests with fakes (no network), following the patterns of
    busy lock falls back ``lock_timeout``, lock released after send;
 6. ``XMPP_OMEMO_ENABLED=false``: plaintext with ``fallback_reason ==
    "omemo_disabled"``;
-7. MUC/room recipient: OMEMO never attempted, plaintext TLS-only;
+7. MUC/room recipient: OMEMO never attempted, plaintext by policy
+   (decision-1) with ``fallback_reason == "room_plaintext"`` (decision-25),
+   an explicit policy log and no TLS-fallback WARNING;
 plus the remaining normalized fallback reasons (``omemo_unavailable``,
 ``no_recipient_bundles``, ``untrusted_device``, ``init_failed``) and the
 distinct connection resource (never ``/Hermes``).
@@ -438,21 +440,32 @@ def test_omemo_disabled(env, caplog):
         ("salon@example.com", {"XMPP_ALLOWED_ROOMS": "salon@example.com"}),
     ],
 )
-def test_muc_recipient_plaintext(env, chat_id, extra_secrets):
+def test_muc_recipient_plaintext(env, chat_id, extra_secrets, caplog):
+    """decision-25: a room recipient is plaintext by policy, not by fallback.
+
+    The result carries the normalized code ``room_plaintext`` (not
+    ``omemo_disabled``), the policy log fires explicitly, and the TLS-fallback
+    WARNING must NOT fire for this branch.
+    """
     env.secrets.update(extra_secrets)
     env.omemo = _FakeOmemo()
-    result = _run(adapter._standalone_send(FakeConfig(), chat_id, "hello room"))
+    with caplog.at_level(logging.INFO):
+        result = _run(adapter._standalone_send(FakeConfig(), chat_id, "hello room"))
 
     assert result == {
         "success": True,
         "encryption": "tls-only",
-        "fallback_reason": "omemo_disabled",
+        "fallback_reason": "room_plaintext",
     }
     assert env.register_calls == []
     client = env.clients[0]
     assert len(client.sent) == 1
     assert client.sent[0].fields["body"] == "hello room"
     assert not adapter._standalone_omemo_store_path("bot@example.com").exists()
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("salon en clair par politique" in m for m in messages)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not any("transport TLS seul" in m for m in warnings)
 
 
 # --- Remaining normalized fallback reasons & hard failure ------------------
