@@ -224,7 +224,7 @@ Set `XMPP_OMEMO_ENABLED=false` in `.env`. The adapter then uses plain-text XMPP 
 
 ### Standalone sends (cron / CLI / out-of-process deliveries)
 
-Messages sent outside the live gateway process (`hermes send` and other out-of-process deliveries) use a dedicated standalone send path with its own XMPP connection and its own OMEMO device per account. It returns an explicit result contract: `success`, `encryption` (`omemo` or `tls-only`), `fallback_reason` (normalized code), and an `uncertain` flag when an encrypted send's outcome is unknown.
+Messages sent outside the live gateway process (`hermes send` and other out-of-process deliveries) use a dedicated standalone send path with its own XMPP connection and its own OMEMO device per account. This path was delivered by PR #37 and tracked in ticket #28 (issues/28). It returns an explicit result contract: `success`, `encryption` (`omemo` or `tls-only`), `fallback_reason` (normalized code), and an `uncertain` flag when an encrypted send's outcome is unknown.
 
 - **Opportunistic OMEMO for DMs.** When OMEMO is enabled and the recipient has published device bundles, the message is end-to-end encrypted and reported as `encryption: "omemo"`.
 - **TLS-transport-only fallback.** If encryption fails *before* sending (OMEMO disabled, unavailable, lock timeout, init or encryption failure), the message goes out on the TLS transport only, explicitly logged as a TLS-only fallback, and reported as `encryption: "tls-only"` with a `fallback_reason` — it is never presented as OMEMO success.
