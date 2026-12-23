@@ -118,7 +118,7 @@ class _FakeStanza:
 class _FakeClient:
     """Offline stand-in for ClientXMPP for the standalone send seam."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, fire_omemo_initialized=True, **kwargs):
         self.sent = []
         self._counter = 0
         self.boundjid = JID("bot@example.com/standalone-test")
@@ -126,6 +126,7 @@ class _FakeClient:
         self.connected = False
         self.disconnect_calls = 0
         self.make_calls = 0
+        self.fire_omemo_initialized = fire_omemo_initialized
 
     def add_event_handler(self, name, handler):
         self.handlers.setdefault(name, []).append(handler)
@@ -134,8 +135,9 @@ class _FakeClient:
         self.connected = True
         for handler in list(self.handlers.get("session_start", [])):
             handler(None)
-        for handler in list(self.handlers.get("omemo_initialized", [])):
-            handler(None)
+        if self.fire_omemo_initialized:
+            for handler in list(self.handlers.get("omemo_initialized", [])):
+                handler(None)
 
     async def disconnect(self, wait=False):
         self.disconnect_calls += 1
@@ -750,3 +752,116 @@ def test_exit_path_uncertain_store_mode_0o600(env, monkeypatch, real_storage_cla
     # The uncertain exit path must also re-assert 0o600 on the store.
     store = holder["storage"]._path
     assert _store_mode(store) == 0o600
+
+
+# --- R-C6 (PR #37 targeted review): previously untested branches ------------
+
+
+def test_omemo_init_timeout_falls_back(env, monkeypatch, caplog):
+    """R-C6(1): the OMEMO-init timeout branch in _standalone_send.
+
+    The fake client stays silent on ``omemo_initialized``: the bounded wait
+    times out and the send falls back with ``init_failed`` and the explicit
+    TLS-only warning (the pre-send fallback stays strictly pre-send).
+    """
+
+    def _silent_client_factory(jid, password):
+        env.client_args.append((jid, password))
+        client = _FakeClient(fire_omemo_initialized=False)
+        env.clients.append(client)
+        return client
+
+    monkeypatch.setattr(adapter, "ClientXMPP", _silent_client_factory)
+    env.omemo = _FakeOmemo()
+    with caplog.at_level(logging.WARNING):
+        result = _run(
+            adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+        )
+
+    assert result == {
+        "success": True,
+        "encryption": "tls-only",
+        "fallback_reason": "init_failed",
+    }
+    client = env.clients[0]
+    assert len(client.sent) == 1
+    assert client.sent[0].kind == "plaintext"
+    assert client.sent[0].fields["body"] == "hello"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("OMEMO did not initialize" in m for m in warnings)
+    assert any(
+        "transport TLS seul, pas de chiffrement de bout en bout" in m for m in warnings
+    )
+
+
+def test_lock_released_on_post_acquisition_failure(env, monkeypatch):
+    """R-C6(2): a failure after the lock was acquired (here connect()
+    raises) still releases the .lock file in the finally path — an immediate
+    re-acquisition succeeds."""
+
+    class _BoomClient(_FakeClient):
+        def connect(self, host=None, port=None):
+            raise RuntimeError("connect boom")
+
+    def _boom_factory(jid, password):
+        env.client_args.append((jid, password))
+        client = _BoomClient()
+        env.clients.append(client)
+        return client
+
+    monkeypatch.setattr(adapter, "ClientXMPP", _boom_factory)
+    env.omemo = _FakeOmemo()
+    result = _run(
+        adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+    )
+
+    assert result == {
+        "success": False,
+        "error": "XMPP standalone send failed: connect boom",
+    }
+    store_path = adapter._standalone_omemo_store_path("bot@example.com")
+    lock_path = Path(str(store_path) + ".lock")
+    assert lock_path.exists()
+    # The finally path released the flock: re-acquisition succeeds at once.
+    handle = _run(adapter._acquire_file_lock(lock_path, 0.2))
+    assert handle is not None
+    adapter._release_file_lock(handle)
+
+
+class _RecordingClient:
+    """Fake client recording register_plugin calls for the real contract test."""
+
+    def __init__(self):
+        self.registered = {}
+        self.plugins = {}
+
+    def register_plugin(self, name, pconfig=None):
+        self.registered[name] = pconfig
+        self.plugins[name] = object()
+
+    def __getitem__(self, name):
+        return self.plugins[name]
+
+
+def test_register_omemo_real_contract(tmp_path):
+    """R-C6(3): the REAL _standalone_register_omemo registers ``xep_0384``
+    on the client with the expected ``pconfig`` (contract test against the
+    real function, not a wholesale fake)."""
+    client = _RecordingClient()
+    store = tmp_path / "omemo-standalone-contract.json"
+
+    omemo = adapter._standalone_register_omemo(client, store, True)
+
+    assert client.registered["xep_0384"] == {
+        "allow_untrusted": True,
+        "storage_path": str(store),
+    }
+    assert omemo is client.plugins["xep_0384"]
+
+    client2 = _RecordingClient()
+    omemo2 = adapter._standalone_register_omemo(client2, store, False)
+    assert client2.registered["xep_0384"] == {
+        "allow_untrusted": False,
+        "storage_path": str(store),
+    }
+    assert omemo2 is client2.plugins["xep_0384"]
