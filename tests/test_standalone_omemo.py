@@ -438,6 +438,10 @@ def test_omemo_disabled(env, caplog):
     [
         ("room@conference.example.com", {}),
         ("salon@example.com", {"XMPP_ALLOWED_ROOMS": "salon@example.com"}),
+        # R-C3(ii): a configured entry carrying a resource on a
+        # non-conference./muc. domain must still classify the bare-JID
+        # recipient as a room (bare-JID normalization both sides).
+        ("salon@example.com", {"XMPP_ALLOWED_ROOMS": "salon@example.com/hermes"}),
     ],
 )
 def test_muc_recipient_plaintext(env, chat_id, extra_secrets, caplog):

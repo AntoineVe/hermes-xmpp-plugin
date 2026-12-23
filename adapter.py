@@ -5204,13 +5204,28 @@ def _standalone_is_room(recipient_bare: str, extra: dict) -> bool:
     recipient is treated as a room when its bare JID is listed in
     ``XMPP_ALLOWED_ROOMS`` (or ``extra["allowed_rooms"]``), or when the
     leftmost domain label is a conventional MUC subdomain (``conference`` or
-    ``muc``).
+    ``muc``). Both sides of the configured-room comparison are normalized to
+    the lowercased bare JID (R-C3(ii)), mirroring ``_join_muc_rooms``: a room
+    configured with a resource (``room@example.com/nick``) on a
+    non-conference./muc. domain still matches its bare-JID recipients.
     """
     configured = _get_scoped_secret("XMPP_ALLOWED_ROOMS", "") or extra.get(
         "allowed_rooms", ""
     )
-    rooms = {part.strip() for part in str(configured).split(",") if part.strip()}
-    if recipient_bare in rooms:
+    rooms = set()
+    for part in str(configured).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            rooms.add(str(JID(part).bare).lower())
+        except Exception:
+            rooms.add(part.lower())
+    try:
+        recipient_norm = str(JID(recipient_bare).bare).lower()
+    except Exception:
+        recipient_norm = recipient_bare.lower()
+    if recipient_norm in rooms:
         return True
     try:
         domain = JID(recipient_bare).domain
