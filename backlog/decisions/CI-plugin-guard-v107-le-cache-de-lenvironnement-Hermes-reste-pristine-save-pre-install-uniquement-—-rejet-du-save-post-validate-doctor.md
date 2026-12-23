@@ -4,7 +4,7 @@ title: >-
   CI plugin-guard-v107 : le cache de l'environnement Hermes reste pristine (save
   pre-install uniquement) — rejet du save post-validate/doctor
 date: '2026-12-23T15:59:08Z'
-status: proposed
+status: accepted
 ---
 ## Context
 
@@ -32,4 +32,4 @@ A — statu quo : save pristine uniquement, clé versionnée hermes-<os>-<arch>-
 
 ## Suivi
 
-Fiche enregistrée en statut « proposed » suite à l'accord de formalisation du propriétaire le 2026-12-23 ; le passage en « accepted » attend son « accepte » explicite (une décision accepted ne se modifie jamais). Références : TASK-45, PR #32, ticket #30, run 63 (main @ afd58d1), décision du propriétaire du 2026-12-23. Fait non connu signalé par @architect (non bloquant) : l'idempotence exacte de hermes plugins install v1.0.7 (skip si déjà installé ?) — ne change pas la recommandation, mais serait déterminante si l'option C était un jour retenue.
+Fiche enregistrée en statut « proposed » suite à l'accord de formalisation du propriétaire le 2026-12-23 ; le passage en « accepted » attend son « accepte » explicite (une décision accepted ne se modifie jamais). Références : TASK-45, PR #32, ticket #30, run 63 (main @ afd58d1), décision du propriétaire du 2026-12-23. Fait non connu signalé par @architect (non bloquant) : l'idempotence exacte de hermes plugins install v1.0.7 (skip si déjà installé ?) — ne change pas la recommandation, mais serait déterminante si l'option C était un jour retenue. Acceptée sur accord explicite du propriétaire (AntoineVe) le 2026-12-23 (message « GO, passage de decision-24 en accepted »).
