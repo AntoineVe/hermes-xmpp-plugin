@@ -222,6 +222,21 @@ OMEMO identity keys, sessions, device bundles, and trust decisions are stored in
 
 Set `XMPP_OMEMO_ENABLED=false` in `.env`. The adapter then uses plain-text XMPP messages and keeps working with clients that do not support OMEMO.
 
+### Standalone sends (cron / CLI / out-of-process deliveries)
+
+Messages sent outside the live gateway process (`hermes send` and other out-of-process deliveries) use a dedicated standalone send path with its own XMPP connection and its own OMEMO device per account. It returns an explicit result contract: `success`, `encryption` (`omemo` or `tls-only`), `fallback_reason` (normalized code), and an `uncertain` flag when an encrypted send's outcome is unknown.
+
+- **Opportunistic OMEMO for DMs.** When OMEMO is enabled and the recipient has published device bundles, the message is end-to-end encrypted and reported as `encryption: "omemo"`.
+- **TLS-transport-only fallback.** If encryption fails *before* sending (OMEMO disabled, unavailable, lock timeout, init or encryption failure), the message goes out on the TLS transport only, explicitly logged as a TLS-only fallback, and reported as `encryption: "tls-only"` with a `fallback_reason` — it is never presented as OMEMO success.
+- **Rooms are plaintext by policy.** Standalone sends to a MUC room are always plaintext (decision-1) and reported with the normalized code `room_plaintext` — plaintext by policy, not by fallback.
+- **XEP-0384 rule.** When an encrypted send's result is unknown after the stanza was handed to the wire, the message is **never retransmitted in plaintext**; the result is reported with `uncertain: true`.
+
+Each XMPP account gets its own persistent OMEMO device for standalone sends: a dedicated store file `omemo-standalone-<sha256(bare JID)[:16]>.json` under `plugin-data/xmpp-platform/`, kept at mode `0600` and fenced by a cross-process `flock` on a distinct `.lock` file. This store is fully separate from the gateway's `omemo.json`, and the standalone connection uses a distinct resource (`standalone-<12 hex chars>`) so it never evicts the live gateway's `/Hermes` session. Trust resolution for standalone sends follows the same order as the gateway: env `XMPP_OMEMO_ALLOW_UNTRUSTED` → env `XMPP_OTR_ALLOW_UNTRUSTED` → config extra `omemo_allow_untrusted` (default true).
+
+> **Known limitation:** `XMPP_ROOM_OMEMO` is **not honored** by the standalone path. Even with the gateway opt-in `XMPP_ROOM_OMEMO=true`, standalone sends to a room are always plaintext by policy (decision-1). Honoring the opt-in in the standalone path is tracked as follow-up work.
+
+> **POSIX note:** the standalone path uses `fcntl` for its cross-process lock. On non-POSIX platforms the module still imports and the lock degrades gracefully to a bounded `lock_timeout` fallback (logged).
+
 ## MUC Rooms (multi-agent salons)
 
 The bot can join multi-user chat rooms (XEP-0045) so several agents (or several humans) can share one salon. Set the room JIDs at connect time:
