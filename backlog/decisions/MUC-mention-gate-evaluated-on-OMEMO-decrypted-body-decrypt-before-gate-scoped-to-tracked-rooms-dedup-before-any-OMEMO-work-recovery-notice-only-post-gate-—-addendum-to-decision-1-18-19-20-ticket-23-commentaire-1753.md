@@ -1,11 +1,12 @@
 ---
+updated_date: '2026-12-22T15:55:41Z'
 id: decision-21
 title: >-
   MUC mention gate evaluated on OMEMO-decrypted body (decrypt-before-gate,
   scoped to tracked rooms); dedup before any OMEMO work; recovery notice only
   post-gate — addendum to decision-1/18/19/20 (ticket #23, commentaire 1753)
 date: '2026-12-22T13:36:40Z'
-status: proposed
+status: accepted
 ---
 ## Context
 
