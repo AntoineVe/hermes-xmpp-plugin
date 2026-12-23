@@ -58,8 +58,44 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Pin uv cache and uv-managed Python under stable HOME paths
+        id: uv-env
+        run: |
+          echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
+          echo "UV_PYTHON_INSTALL_DIR=$HOME/.hermes/uv-python" >> "$GITHUB_ENV"
+
+      - name: Cache uv wheels
+        id: uv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Restore pristine Hermes Agent v1.0.7 install tree
+        id: hermes-install
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.hermes
+            ~/.local/bin/hermes
+          key: hermes-${{ runner.os }}-${{ runner.arch }}-v1.0.7-py3.13-c1
+
+      - name: Add Hermes launcher to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Install Hermes Agent v1.0.7 and plugin deps
-        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service ; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        if: steps.hermes-install.outputs.cache-hit != 'true'
+        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service
+
+      - name: Save pristine Hermes Agent v1.0.7 install tree
+        if: steps.hermes-install.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.hermes
+            ~/.local/bin/hermes
+          key: hermes-${{ runner.os }}-${{ runner.arch }}-v1.0.7-py3.13-c1
 
       - name: Set HERMES_SRC for the audit script
         run: echo "HERMES_SRC=$HOME/.hermes/hermes-agent" >> "$GITHUB_ENV"
