@@ -59,7 +59,9 @@ def _run(coro):
 class FakeConfig:
     """Minimal stand-in for the gateway PlatformConfig (only ``extra`` is read)."""
 
-    extra = {}
+    def __init__(self):
+        # B2 (PR #37 review): instance attribute, not a class-level mutable.
+        self.extra = {}
 
 
 def _secret_lut(mapping):

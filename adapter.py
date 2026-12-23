@@ -5212,16 +5212,14 @@ def _standalone_is_room(recipient_bare: str, extra: dict) -> bool:
 
     The standalone sender has no adapter instance (no joined-room set), so a
     recipient is treated as a room when its bare JID is listed in
-    ``XMPP_ALLOWED_ROOMS`` (or ``extra["allowed_rooms"]``), or when the
-    leftmost domain label is a conventional MUC subdomain (``conference`` or
-    ``muc``). Both sides of the configured-room comparison are normalized to
+    ``XMPP_ALLOWED_ROOMS``, or when the leftmost domain label is a
+    conventional MUC subdomain (``conference`` or ``muc``). Both sides of the
+    configured-room comparison are normalized to
     the lowercased bare JID (R-C3(ii)), mirroring ``_join_muc_rooms``: a room
     configured with a resource (``room@example.com/nick``) on a
     non-conference./muc. domain still matches its bare-JID recipients.
     """
-    configured = _get_scoped_secret("XMPP_ALLOWED_ROOMS", "") or extra.get(
-        "allowed_rooms", ""
-    )
+    configured = _get_scoped_secret("XMPP_ALLOWED_ROOMS", "")
     rooms = set()
     for part in str(configured).split(","):
         part = part.strip()
@@ -5452,9 +5450,7 @@ async def _standalone_send(
         # decision-23: connect with a resource distinct from the live
         # gateway's /Hermes so the standalone session never evicts it.
         try:
-            connect_jid = (
-                f"{JID(user_jid).bare}/standalone-{uuid.uuid4().hex[:12]}"
-            )
+            connect_jid = f"{JID(user_jid).bare}/standalone-{uuid.uuid4().hex[:12]}"
         except Exception:
             connect_jid = f"{user_jid}/standalone-{uuid.uuid4().hex[:12]}"
         client = ClientXMPP(connect_jid, password)
@@ -5592,7 +5588,6 @@ async def _standalone_send(
         if omemo is not None:
             _ensure_private_file(_standalone_omemo_store_path(user_jid))
         msg.send()
-        await client.disconnect(wait=True)
         return {
             "success": True,
             "encryption": "tls-only",
