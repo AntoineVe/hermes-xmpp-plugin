@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.1.1] - 2026-12-23
+
+### Fixed
+- **Canonical repository URLs (PR #25, TASK-36).** Installation and rollback
+  commands now use https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin
+  instead of the former repository address; attribution and history are
+  unchanged.
+- **OMEMO MUC mention gate (PR #26, TASK-37, decision-21).** The mention
+  filter now evaluates the authenticated decrypted body, with no plaintext
+  fallback and deduplication before OMEMO work.
+- **Removed OMEMO devices stay removed (PR #27, TASK-38, decision-22).**
+  Startup pruning covers both namespaces and reconciles inactive devices
+  without touching the bot device or trust keys; removed device ids no longer
+  reappear in startup logs after the second restart.
+
 ## [2.1.0] - 2026-12-21
 
 ### Added
