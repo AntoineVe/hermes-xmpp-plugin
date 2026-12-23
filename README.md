@@ -136,6 +136,40 @@ XMPP_HOME_CHANNEL="you@example.com"
 XMPP_AVATAR_PATH="/path/to/avatar.png"
 ```
 
+### Réduire les notifications XMPP (configuration native Hermes Agent v1.0.8)
+
+Le bloc ci-dessous est de la **configuration native Hermes Agent v1.0.8**, à intégrer directement dans votre `config.yaml` : ce n'est ni une nouvelle clé du plugin, ni une modification de code. `display.platforms.xmpp` s'applique à XMPP uniquement et surcharge les valeurs d'affichage globales (ou du plugin) pour cette plateforme. **Fusionnez ces clés dans la structure `display` existante de votre `config.yaml` (et dans `platforms.xmpp` si cette structure existe déjà) : n'ajoutez jamais un second bloc `display:` de niveau racine**, car des clés dupliquées peuvent s'écraser silencieusement l'une l'autre.
+
+```yaml
+display:
+  platforms:
+    xmpp:
+      tool_progress: "off"
+      show_reasoning: false
+      thinking_progress: false
+      interim_assistant_messages: false
+```
+
+Chaque clé signifie :
+
+- `tool_progress: "off"` désactive les messages de progression des outils ; les guillemets autour de `off` rendent la valeur explicite : un `off` nu est lu comme le booléen `false`, que Hermes ramène à `off` ; la forme citée est explicite et insensible aux analyseurs YAML 1.1.
+- `show_reasoning: false` et `thinking_progress: false` masquent respectivement le raisonnement et la progression de réflexion (thinking).
+- `interim_assistant_messages: false` supprime les messages intermédiaires de l'assistant : seule la réponse finale du tour est conservée, hors rappels de tâche longue décrits ci-dessous.
+
+Le réglage par défaut du plugin, `tool_progress_grouping: separate`, est **préservé** : lorsque la progression des outils est activée, le plugin déclare `display_overrides={"tool_progress_grouping": "separate"}` dans `register_platform`, ce qui produit un message par appel d'outil, car le plugin ne modifie pas une bulle en cours de rédaction. Aucun changement de ce défaut n'est inclus.
+
+`long_running_notifications` reste **hors** du bloc de base. Si vous ne voulez pas non plus des rappels de type « tâche longue en cours », ajoutez dans la **même** structure `display.platforms.xmpp` uniquement la clé :
+
+```yaml
+long_running_notifications: false
+```
+
+Le bloc de base laisse ces rappels de tâches longues **activés par défaut**.
+
+**Procédure de validation en conditions réelles (écrite, non encore exécutée — preuve en attente).** Faites une copie de sauvegarde de votre `config.yaml`, puis exécutez la même courte requête multi-outils **avant** d'appliquer le bloc et comptez les notifications reçues sur le téléphone ; appliquez/fusionnez ensuite le bloc, redémarrez la gateway Hermes, répétez la même requête et comparez. Vérifiez qu'un seul message de réponse finale arrive par tour, sans messages de progression d'outils, de raisonnement ni intermédiaires. Testez ensuite une tâche longue et une demande d'approbation, en gardant une autre plateforme comme témoin. Consignez la date, la version de Hermes, l'extrait de configuration et les preuves de notifications. **Cette validation en conditions réelles n'a pas encore été effectuée ; la preuve est en attente** — aucune validation réelle n'est revendiquée ici.
+
+Sources officielles v1.0.8 : [gateway/display_config.py](https://raw.githubusercontent.com/NousResearch/hermes-agent/v1.0.8/gateway/display_config.py), [gateway/run_turn.py](https://raw.githubusercontent.com/NousResearch/hermes-agent/v1.0.8/gateway/run_turn.py), [cli-config.yaml.example](https://raw.githubusercontent.com/NousResearch/hermes-agent/v1.0.8/cli-config.yaml.example) et le [guide officiel de messagerie](https://raw.githubusercontent.com/NousResearch/hermes-agent/v1.0.8/apps/docs/content/en/user-guide/messaging/index.md). L'édition directe de `config.yaml` est une pratique acceptée et lue à l'exécution.
+
 ### Environment variables
 
 | Variable | Purpose |
