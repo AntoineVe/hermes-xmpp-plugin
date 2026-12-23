@@ -86,7 +86,7 @@ jobs:
 
       - name: Install Hermes Agent v1.0.7 and plugin deps
         if: steps.hermes-install.outputs.cache-hit != 'true'
-        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service ; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        run: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --branch v1.0.7 --non-interactive --no-gateway-service
 
       - name: Save pristine Hermes Agent v1.0.7 install tree
         if: steps.hermes-install.outputs.cache-hit != 'true'
