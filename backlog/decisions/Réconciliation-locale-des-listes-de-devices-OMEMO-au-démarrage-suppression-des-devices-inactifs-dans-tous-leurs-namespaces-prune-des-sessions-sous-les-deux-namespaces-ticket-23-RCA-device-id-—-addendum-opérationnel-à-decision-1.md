@@ -1,4 +1,5 @@
 ---
+updated_date: '2026-12-22T15:57:12Z'
 id: decision-22
 title: >-
   Réconciliation locale des listes de devices OMEMO au démarrage : suppression
@@ -6,7 +7,7 @@ title: >-
   deux namespaces (ticket #23, RCA device-id) — addendum opérationnel à
   decision-1
 date: '2026-12-22T13:38:19Z'
-status: proposed
+status: accepted
 ---
 ## Context
 
