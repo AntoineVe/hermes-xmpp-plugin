@@ -3,12 +3,13 @@ id: TASK-51
 title: >-
   release: préparer la release 2.2.0 — OMEMO pour les envois XMPP autonomes (PR
   #37, ticket #28, TASK-26)
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-23T22:25:12Z'
-updated_date: '2026-12-23T22:25:23Z'
+updated_date: '2026-12-23T23:06:49Z'
 field_updated_at:
-  content: '2026-12-23T22:25:23.848Z'
+  status: '2026-12-23T22:59:43.998Z'
+  content: '2026-12-23T23:06:49.594Z'
 labels:
   - chore
 dependencies:
@@ -21,6 +22,11 @@ ordinal: 40000
 workflow_history:
   - at: '2026-12-23T22:25:13Z'
     status: To Do
+  - at: '2026-12-23T22:59:43Z'
+    from: To Do
+    status: In Progress
+  - at: '2026-12-23T23:06:49Z'
+    checked: {ac: [1, 2, 3]}
 ---
 
 ## Description
@@ -31,8 +37,8 @@ Préparer la release mineure 2.2.0 après la fusion de la PR #37 et l'approbatio
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 PR #37 merged on Gitea canonical
-- [ ] #2 Version bumped to 2.2.0 and CHANGELOG.md entries added in the existing style
-- [ ] #3 Full pytest suite and ruff are green on the release commit
+- [x] #1 PR #37 merged on Gitea canonical
+- [x] #2 Version bumped to 2.2.0 and CHANGELOG.md entries added in the existing style
+- [x] #3 Full pytest suite and ruff are green on the release commit
 - [ ] #4 Release tag created and signed by the owner only, after explicit owner approval
 <!-- AC:END -->

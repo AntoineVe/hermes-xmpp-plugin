@@ -1,5 +1,32 @@
 # Changelog
 
+## [2.2.0] - 2026-12-23
+
+### Added
+- **OMEMO for standalone XMPP sends (PR #37, ticket #28, TASK-26,
+  decision-23).** `hermes send` and other out-of-process deliveries now encrypt
+  DMs with OMEMO (XEP-0384 + EME) when enabled and recipient bundles are
+  available, using a dedicated persistent OMEMO device per account
+  (`omemo-standalone-<hash>.json`, 0600) fenced cross-process by an flock;
+  accepted pre-send failure falls back to TLS-only transport, explicitly logged
+  and reported as `encryption: "tls-only"` with a `fallback_reason`, never as
+  OMEMO success; after an encrypted send with unknown outcome the plaintext is
+  never resent (XEP-0384 uncertainty, `uncertain: true`). Room recipients get
+  `room_plaintext` (decision-25). The live gateway DM path stays fail-closed
+  (decision-1 unchanged).
+- **Live validation only on release versions (decision-26).** Real-world
+  testing (real accounts/correspondents) now runs only on tagged releases; PR
+  validation is automated tests + static review + security audit.
+
+### Fixed
+- **OMEMO key-store hardening (PR #37 review).** Key stores are created and
+  kept 0600 on every write path incl. atomic tmp+replace (`_write_sync` fsync),
+  standalone lock file 0600; `allow_untrusted` resolution aligned with the
+  gateway; STARTTLS is verified before any standalone send (fail-closed refusal
+  otherwise); slixmpp/slixmpp-omemo DEBUG logs and error returns are redacted of
+  `aesgcm://` content; store writes are cancellation-safe and drained before the
+  cross-process lock is released (no late writes past the flock).
+
 ## [2.1.1] - 2026-12-23
 
 ### Fixed
