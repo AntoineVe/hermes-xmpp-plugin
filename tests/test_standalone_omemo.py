@@ -517,6 +517,34 @@ def test_fallback_untrusted_device(env):
     }
 
 
+def test_allow_untrusted_conflicting_sources_env_otr_wins(env):
+    """R-C4 (PR #37): standalone trust order aligned on the gateway's.
+
+    Conflicting case: ``extra["omemo_allow_untrusted"]=true`` must NOT
+    override ``XMPP_OTR_ALLOW_UNTRUSTED=false`` — the env var wins, exactly
+    like the gateway (adapter.py, ``self.omemo_allow_untrusted``). The
+    untrusted device is therefore refused and the send falls back
+    (fail-closed direction, decision-23 §3).
+    """
+    from omemo.session_manager import StillUndecided
+
+    env.secrets["XMPP_OTR_ALLOW_UNTRUSTED"] = "false"
+    config = FakeConfig()
+    config.extra = {"omemo_allow_untrusted": "true"}
+    env.omemo = _FakeOmemo(mode="raise", exc=StillUndecided("undecided"))
+
+    result = _run(adapter._standalone_send(config, "alice@example.com", "hello"))
+
+    # The env var beat the config-file value during resolution.
+    _, _, allow_untrusted = env.register_calls[0]
+    assert allow_untrusted is False
+    assert result == {
+        "success": True,
+        "encryption": "tls-only",
+        "fallback_reason": "untrusted_device",
+    }
+
+
 def test_hard_transport_failure(env, monkeypatch):
     def _failing_client(*args, **kwargs):
         raise RuntimeError("connect boom")

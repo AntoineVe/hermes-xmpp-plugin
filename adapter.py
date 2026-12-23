@@ -5367,10 +5367,17 @@ async def _standalone_send(
         _get_scoped_secret("XMPP_OMEMO_ENABLED") or extra.get("omemo_enabled"),
         True,
     )
+    # R-C4 (PR #37 targeted review): resolution order aligned on the gateway's
+    # exactly (see self.omemo_allow_untrusted, ~line 619) — env
+    # XMPP_OMEMO_ALLOW_UNTRUSTED -> env XMPP_OTR_ALLOW_UNTRUSTED ->
+    # extra["omemo_allow_untrusted"] (default True per decision-23 §3). The
+    # previous order consulted extra before XMPP_OTR_ALLOW_UNTRUSTED, so a
+    # config-file true silently overrode an explicit env false; this is a
+    # fail-closed direction change in the conflicting case.
     allow_untrusted = _parse_bool(
         _get_scoped_secret("XMPP_OMEMO_ALLOW_UNTRUSTED")
-        or extra.get("omemo_allow_untrusted")
-        or _get_scoped_secret("XMPP_OTR_ALLOW_UNTRUSTED"),
+        or _get_scoped_secret("XMPP_OTR_ALLOW_UNTRUSTED")
+        or extra.get("omemo_allow_untrusted"),
         True,
     )
     try:
