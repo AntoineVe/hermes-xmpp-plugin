@@ -8,6 +8,7 @@ plugin, adapted for a server-side bot that is expected to run unattended.
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import FrozenSet, Optional
 
@@ -34,7 +35,27 @@ class JSONFileStorage(Storage):
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._path.exists():
-            self._path.write_text("{}")
+            # Security (PR #37 targeted review, blocking finding): create the
+            # store owner-only from the start. Path.write_text() would apply
+            # 0666 & ~umask (typically 0644), leaving the key store readable
+            # by other local users; os.open(..., 0o600) can never yield a mode
+            # more permissive than 0o600, whatever the umask (decision-23 §1
+            # mandates 0o600 on the OMEMO stores).
+            fd = os.open(
+                str(self._path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+        else:
+            # Repair a store degraded to 0644 by an earlier version: re-assert
+            # 0o600 at load time (best effort — a read-only filesystem must not
+            # prevent the plugin from starting).
+            try:
+                os.chmod(self._path, 0o600)
+            except OSError as exc:
+                logger.warning(
+                    "OMEMO: could not enforce mode 0o600 on %s: %s", self._path, exc
+                )
         try:
             self._data = json.loads(self._path.read_text())
         except (json.JSONDecodeError, OSError):
@@ -56,9 +77,21 @@ class JSONFileStorage(Storage):
         await self._save()
 
     def _write_sync(self, data: str) -> None:
+        # Security (PR #37 targeted review, blocking finding): the tmp file must
+        # be created owner-only — Path.write_text() applies 0666 & ~umask
+        # (typically 0644) and tmp.replace() transfers that mode to the store.
+        # os.open(..., 0o600) can never yield a mode more permissive than 0o600,
+        # whatever the umask; the fchmod also fixes a stale tmp left behind by
+        # a crashed older version (O_CREAT's mode only applies at creation),
+        # and the chmod after replace repairs stores already degraded to 0644
+        # (decision-23 §1 mandates 0o600 on the OMEMO stores).
         tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(data)
+        fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
         tmp.replace(self._path)
+        os.chmod(self._path, 0o600)
 
     async def _save(self) -> None:
         # Serialize under the lock (a consistent snapshot), then offload the

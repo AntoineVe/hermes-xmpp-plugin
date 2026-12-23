@@ -900,6 +900,12 @@ class XMPPAdapter(BasePlatformAdapter):
                 legacy_path = get_hermes_home() / "sessions" / "omemo.json"
                 if not new_path.exists() and legacy_path.exists():
                     shutil.copy2(legacy_path, new_path)
+                    # Security fix (PR #37 targeted review, blocking finding;
+                    # covered by the owner authorization « toutes les corrections
+                    # nécessaires », outside decision-8's minor-correction mandate):
+                    # shutil.copy2 preserves the legacy file mode — force 0o600
+                    # on the migrated gateway store (decision-23 §1).
+                    os.chmod(new_path, 0o600)
                     logger.info(
                         "XMPP: migrated OMEMO store from %s to %s", legacy_path, new_path
                     )
@@ -5497,6 +5503,11 @@ async def _standalone_send(
                     recipient_bare,
                     exc,
                 )
+                # Security fix (PR #37 targeted review, blocking finding):
+                # encrypt_message() may have persisted new key material through
+                # JSONFileStorage — re-assert 0o600 on the standalone store
+                # before this exit path (decision-23 §1).
+                _ensure_private_file(_standalone_omemo_store_path(user_jid))
                 return {
                     "success": False,
                     "encryption": "omemo",
@@ -5522,6 +5533,11 @@ async def _standalone_send(
             recipient_bare,
             fallback_reason,
         )
+        # Security fix (PR #37 targeted review, blocking finding): when OMEMO
+        # was initialized, its store may hold newly persisted key material —
+        # re-assert 0o600 before this exit path (decision-23 §1).
+        if omemo is not None:
+            _ensure_private_file(_standalone_omemo_store_path(user_jid))
         msg.send()
         await client.disconnect(wait=True)
         return {

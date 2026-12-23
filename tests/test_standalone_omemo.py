@@ -26,7 +26,9 @@ Hermes core source onto sys.path only for that interpreter).
 
 import asyncio
 import hashlib
+import json
 import logging
+import os
 import stat
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -527,3 +529,151 @@ def test_hard_transport_failure(env, monkeypatch):
         "success": False,
         "error": "XMPP standalone send failed: connect boom",
     }
+
+
+# --- 11. Security: OMEMO store mode 0o600 (PR #37 blocking finding) ---------
+
+
+@pytest.fixture
+def real_storage_class():
+    """The REAL JSONFileStorage class (skips when slixmpp-omemo is absent)."""
+    return pytest.importorskip("omemo_plugin").JSONFileStorage
+
+
+def _store_mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_real_storage_mode_0o600_at_rest(tmp_path, real_storage_class):
+    """Root fix: the REAL JSONFileStorage keeps the store at 0o600 (umask 022).
+
+    Regression guard for the PR #37 blocking finding: Path.write_text() applied
+    0666 & ~umask (typically 0644) and tmp.replace() transferred that mode to
+    the store, leaving the OMEMO keys readable by other local users.
+    """
+    store = tmp_path / "omemo-standalone-deadbeef.json"
+    old_umask = os.umask(0o022)
+    try:
+        storage = real_storage_class(store)
+        # Creation goes through os.open(..., 0o600), not write_text (0644).
+        assert _store_mode(store) == 0o600
+        assert json.loads(store.read_text()) == {}
+
+        async def _exercise():
+            # Real save: _store -> _save -> asyncio.to_thread(_write_sync).
+            await storage._store("/own_device_id", 12345)
+            # sanitize_device_lists rewrites through _write_sync as well.
+            storage._data["/devices/alice@example.com/list"] = [1, 2]
+            storage._data["/devices/alice@example.com/1/namespaces"] = [
+                "urn:xmpp:omemo:2"
+            ]
+            assert storage.sanitize_device_lists() == 1
+            # A store degraded to 0o644 by an earlier version is repaired on
+            # the next real save (chmod after tmp.replace).
+            os.chmod(store, 0o644)
+            await storage._store("/own_device_id", 99)
+
+        _run(_exercise())
+        assert _store_mode(store) == 0o600
+        # No content change, only file modes.
+        data = json.loads(store.read_text())
+        assert data["/own_device_id"] == 99
+        assert data["/devices/alice@example.com/list"] == [1]
+
+        # __init__ also re-asserts 0o600 on an existing degraded store.
+        os.chmod(store, 0o644)
+        real_storage_class(store)
+        assert _store_mode(store) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+class _RealStoreOmemo(_FakeOmemo):
+    """Fake OMEMO plugin backed by the REAL JSONFileStorage (PR #37 regression).
+
+    encrypt_message() persists key material through the real storage (the
+    asyncio.to_thread(_write_sync) path), then degrades the store mode to
+    0o644 to simulate the pre-fix write path: the exit-path re-chmod in
+    adapter.py must repair it to 0o600.
+    """
+
+    def __init__(self, storage, **kwargs):
+        super().__init__(**kwargs)
+        self.storage = storage
+
+    async def encrypt_message(self, msg, recipient_jids, identifier):
+        await self.storage._store("/devices/alice@example.com/list", [12345])
+        os.chmod(self.storage._path, 0o644)
+        return await super().encrypt_message(msg, recipient_jids, identifier)
+
+
+def _wire_real_store_omemo(env, monkeypatch, storage_class, **omemo_kwargs):
+    """Replace the env's OMEMO registration with one backed by the REAL storage.
+
+    Returns a dict holding the constructed omemo/storage for assertions.
+    """
+    holder = {}
+
+    def _register(client, storage_path, allow_untrusted):
+        env.register_calls.append((client, storage_path, allow_untrusted))
+        storage = storage_class(Path(storage_path))
+        omemo = _RealStoreOmemo(storage, **omemo_kwargs)
+        holder["omemo"] = omemo
+        holder["storage"] = storage
+        return omemo
+
+    monkeypatch.setattr(adapter, "_standalone_register_omemo", _register)
+    return holder
+
+
+def test_exit_path_success_store_mode_0o600(env, monkeypatch, real_storage_class):
+    holder = _wire_real_store_omemo(env, monkeypatch, real_storage_class)
+    result = _run(
+        adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+    )
+    assert result == {"success": True, "encryption": "omemo"}
+    store = holder["storage"]._path
+    assert store.exists()
+    assert _store_mode(store) == 0o600
+    assert json.loads(store.read_text())["/devices/alice@example.com/list"] == [
+        12345
+    ]
+
+
+def test_exit_path_tls_fallback_store_mode_0o600(
+    env, monkeypatch, real_storage_class
+):
+    holder = _wire_real_store_omemo(
+        env,
+        monkeypatch,
+        real_storage_class,
+        mode="raise",
+        exc=RuntimeError("no session"),
+    )
+    result = _run(
+        adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+    )
+    assert result["success"] is True
+    assert result["encryption"] == "tls-only"
+    # OMEMO was initialized and persisted key material before failing: the
+    # fallback exit path must have re-asserted 0o600 on the store.
+    store = holder["storage"]._path
+    assert _store_mode(store) == 0o600
+    assert json.loads(store.read_text())["/devices/alice@example.com/list"] == [
+        12345
+    ]
+
+
+def test_exit_path_uncertain_store_mode_0o600(env, monkeypatch, real_storage_class):
+    holder = _wire_real_store_omemo(
+        env, monkeypatch, real_storage_class, raise_on_send=True
+    )
+    result = _run(
+        adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+    )
+    assert result["success"] is False
+    assert result["encryption"] == "omemo"
+    assert result["uncertain"] is True
+    # The uncertain exit path must also re-assert 0o600 on the store.
+    store = holder["storage"]._path
+    assert _store_mode(store) == 0o600
