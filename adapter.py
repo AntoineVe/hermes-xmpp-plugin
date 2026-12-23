@@ -1,6 +1,5 @@
 import asyncio
 import errno
-import fcntl
 import hashlib
 import io
 import ipaddress
@@ -44,6 +43,17 @@ from slixmpp import JID, ClientXMPP
 from slixmpp.exceptions import PresenceError
 from slixmpp.plugins.base import register_plugin
 from slixmpp.stanza import Message
+
+# R-C5 (PR #37 targeted review): fcntl is POSIX-only. An unconditional
+# module-level import made the whole plugin unimportable on non-POSIX
+# interpreters, while decision-23 accepts only the POSIX runtime limitation,
+# not an import-time hard failure. Fall back to None and degrade gracefully
+# in the lock helpers (logged lock_timeout path); zero behavior change on
+# POSIX.
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX interpreters only
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -5239,8 +5249,17 @@ async def _acquire_file_lock(lock_path: Path, timeout: float):
 
     Polls non-blocking up to ``timeout`` seconds and returns an open file
     handle holding the lock, or ``None`` when the lock could not be taken in
-    time. The lock is released on close or process exit.
+    time. The lock is released on close or process exit. On non-POSIX
+    interpreters (``fcntl`` unavailable, R-C5), logs a warning and returns
+    ``None`` so the caller takes the ``lock_timeout`` fallback path instead
+    of failing at import time.
     """
+    if fcntl is None:
+        logger.warning(
+            "XMPP: fcntl indisponible sur cette plateforme ; verrou du store "
+            "OMEMO autonome désactivé, repli lock_timeout (R-C5)"
+        )
+        return None
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(lock_path, "a+")
@@ -5273,10 +5292,11 @@ def _release_file_lock(handle) -> None:
     """Release and close a handle returned by ``_acquire_file_lock``."""
     if handle is None:
         return
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except Exception:
-        pass
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
     try:
         handle.close()
     except Exception:

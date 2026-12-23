@@ -403,6 +403,34 @@ def test_busy_lock_falls_back_tls_only(env, caplog):
     )
 
 
+def test_lock_degrades_gracefully_without_fcntl(env, monkeypatch, caplog):
+    """R-C5: with fcntl unavailable (non-POSIX interpreter), the module stays
+    importable and the lock helpers degrade to the logged lock_timeout
+    fallback instead of an import-time hard failure (decision-23 accepts only
+    the POSIX runtime limitation). Zero behavior change on POSIX."""
+    monkeypatch.setattr(adapter, "fcntl", None)
+    env.omemo = _FakeOmemo()
+    with caplog.at_level(logging.WARNING):
+        result = _run(
+            adapter._standalone_send(FakeConfig(), "alice@example.com", "hello")
+        )
+
+    assert result == {
+        "success": True,
+        "encryption": "tls-only",
+        "fallback_reason": "lock_timeout",
+    }
+    assert env.register_calls == []
+    client = env.clients[0]
+    assert len(client.sent) == 1
+    assert client.sent[0].fields["body"] == "hello"
+    # The degradation itself is logged, and _release_file_lock(None) in the
+    # finally path is a no-op that must not raise.
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("fcntl indisponible" in m for m in warnings)
+    adapter._release_file_lock(None)
+
+
 # --- 6. OMEMO disabled ------------------------------------------------------
 
 
