@@ -2,7 +2,7 @@
 id: doc-4
 title: Procédure de test en production — release v2.1.0
 created_date: '2026-12-21T21:02:59Z'
-updated_date: '2026-12-23T11:42:58Z'
+updated_date: '2026-12-23T12:17:48Z'
 labels:
   - smoke-test
   - production
@@ -52,6 +52,7 @@ Chaque étape a un résultat attendu et un critère succès/échec. Noter ✅ ou
 - Logs aux niveaux `WARNING` et `INFO` pendant toute l'exécution.
 - **Aucun secret** : ne jamais coller de clés, tokens, mots de passe dans le rapport.
 - **Redacter** les URLs `aesgcm://` (la clé est dans le fragment) avant de partager quoi que ce soit.
+- Retrait d'un device OMEMO côté serveur : au premier redémarrage suivant le correctif (decision-22), les WARNING de démarrage peuvent encore mentionner l'id (émission avant réconciliation) ; au SECOND redémarrage, aucun WARNING « Bundle not available for device » / « Not including device » ne doit plus apparaître pour cet id dans les logs de démarrage.
 
 ## 4. Procédure de rollback
 

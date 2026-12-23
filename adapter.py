@@ -1047,15 +1047,38 @@ class XMPPAdapter(BasePlatformAdapter):
             except asyncio.TimeoutError:
                 logger.warning("XMPP: OMEMO did not signal readiness within 30s")
             # Prune stale OMEMO sessions/devices so the store does not balloon
-            # and desynced ratchets do not accumulate.
+            # and desynced ratchets do not accumulate, then reconcile peer
+            # device lists (decision-22): drop server-deleted device IDs that
+            # are inactive in every namespace so they stop resurfacing in the
+            # startup logs. Each pass runs in its OWN try/except (review P3.8,
+            # ticket #23): a prune failure must not skip the reconcile pass;
+            # startup must never crash on cleanup (fail-closed).
+            # Review W5, ticket #23: guard the lookup itself so a hypothetical
+            # _omemo_plugin() failure cannot crash startup. It never raises
+            # today (internal try/except); on exception we fall back to
+            # omemo = None, the pre-P3.8 behavior (both hasattr guards skip).
             try:
                 omemo = self._omemo_plugin()
-                if omemo is not None and hasattr(omemo, "prune_stale_sessions"):
+            except Exception as exc:
+                logger.warning("XMPP: OMEMO plugin lookup failed: %s", exc)
+                omemo = None
+            if omemo is not None and hasattr(omemo, "prune_stale_sessions"):
+                try:
                     removed = await omemo.prune_stale_sessions()
                     if removed:
                         logger.info("XMPP: pruned %d stale OMEMO session/device keys", removed)
-            except Exception as exc:
-                logger.warning("XMPP: OMEMO session pruning failed: %s", exc)
+                except Exception as exc:
+                    logger.warning("XMPP: OMEMO startup prune failed: %s", exc)
+            if omemo is not None and hasattr(omemo, "reconcile_device_lists"):
+                try:
+                    reconciled = await omemo.reconcile_device_lists()
+                    if reconciled:
+                        logger.info(
+                            "XMPP: reconciled %d inactive OMEMO device-list entries",
+                            reconciled,
+                        )
+                except Exception as exc:
+                    logger.warning("XMPP: OMEMO startup reconcile failed: %s", exc)
         if self.avatar_path:
             logger.info("XMPP: publishing avatar from %s", self.avatar_path)
             await self._publish_avatar()

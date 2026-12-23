@@ -6,7 +6,12 @@ Covers, with a fake client and no network:
 * ``edit_message`` refusing a XEP-0308 correction whose target is not the
   last-sent stanza id for the chat (no stanza may be emitted);
 * ``send()`` wire chunking: a 4500-char text is split into 3 stanzas of at
-  most ``_WIRE_CHUNK_SIZE`` (2000) chars each.
+  most ``_WIRE_CHUNK_SIZE`` (2000) chars each;
+* TASK-38 / ticket #23 (bottom of file): ``_finish_setup`` fail-closed
+  startup pins — the OMEMO prune/reconcile passes run inside the
+  adapter.py ``_finish_setup`` try/except blocks (one per pass) so a store error never crashes
+  startup, and ``reconcile_device_lists`` is called immediately after
+  ``prune_stale_sessions`` (decision-22).
 
 Environment: run with the repo .venv python (tests/conftest.py bootstraps the
 Hermes core source onto sys.path only for that interpreter). Under any other
@@ -198,3 +203,83 @@ def test_send_short_text_single_stanza(monkeypatch, make_adapter):
     assert result.success is True
     assert len(client.sent) == 1
     assert client.sent[0].fields["body"] == "hello"
+
+
+# ---------------------------------------------------------------------------
+# TASK-38 / Gitea ticket #23 — C6 fail-closed startup pins for
+# ``XMPPAdapter._finish_setup`` (adapter.py, prune then reconcile passes). The OMEMO
+# prune/reconcile passes each run inside their OWN try/except (review P3.8,
+# ticket #23) so a store corruption can never crash the startup; decision-22
+# wires the NEW ``reconcile_device_lists()`` immediately AFTER
+# ``prune_stale_sessions``.
+# ---------------------------------------------------------------------------
+
+
+class _FakeOmemoPlugin:
+    """Stand-in for the xep_0384 plugin returned by ``_omemo_plugin()``.
+
+    Records call order; either pass can be made to raise to pin the
+    fail-closed absorption.
+    """
+
+    def __init__(self, calls, prune_error=None, reconcile_error=None):
+        self._calls = calls
+        self._prune_error = prune_error
+        self._reconcile_error = reconcile_error
+
+    async def prune_stale_sessions(self):
+        self._calls.append("prune_stale_sessions")
+        if self._prune_error is not None:
+            raise self._prune_error
+        return 0
+
+    async def reconcile_device_lists(self):
+        self._calls.append("reconcile_device_lists")
+        if self._reconcile_error is not None:
+            raise self._reconcile_error
+        return 0
+
+
+def _adapter_with_omemo(monkeypatch, make_adapter, omemo):
+    """Adapter with OMEMO enabled (default), readiness already signalled,
+    and a fake omemo plugin behind ``_omemo_plugin``."""
+    inst = make_adapter()
+    monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
+    inst._omemo_ready_event.set()  # skip the 30s readiness wait
+    return inst
+
+
+def test_finish_setup_absorbs_prune_failure(monkeypatch, make_adapter):
+    """C6a (TASK-38): an exception raised inside prune_stale_sessions is
+    absorbed by its own try/except (adapter.py ``_finish_setup`` prune pass), which
+    never propagates it (fail-closed startup). Review P3.8 (ticket #23):
+    each pass has its OWN try/except, so the reconcile pass IS still
+    attempted after a prune failure (both failures absorbed independently,
+    order prune -> reconcile preserved).
+    """
+    calls = []
+    inst = _adapter_with_omemo(
+        monkeypatch, make_adapter,
+        _FakeOmemoPlugin(calls, prune_error=RuntimeError("boom")),
+    )
+    _run(inst._finish_setup())  # must not raise
+    assert calls == ["prune_stale_sessions", "reconcile_device_lists"]
+
+
+def test_finish_setup_calls_reconcile_after_prune_and_absorbs_its_failure(
+    monkeypatch, make_adapter
+):
+    """C6b (TASK-38): _finish_setup must call reconcile_device_lists()
+    immediately AFTER prune_stale_sessions, each pass inside its OWN
+    try/except (adapter.py ``_finish_setup``): an exception in either pass is
+    absorbed and the startup continues. Pin GREEN on HEAD (provenance
+    ticket #23 / decision-22): HermesOMEMO.reconcile_device_lists exists
+    and is wired into _finish_setup.
+    """
+    calls = []
+    inst = _adapter_with_omemo(
+        monkeypatch, make_adapter,
+        _FakeOmemoPlugin(calls, reconcile_error=RuntimeError("boom")),
+    )
+    _run(inst._finish_setup())  # must not raise even though reconcile raises
+    assert calls == ["prune_stale_sessions", "reconcile_device_lists"]
