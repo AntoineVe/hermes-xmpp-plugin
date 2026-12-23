@@ -6,10 +6,10 @@ title: >-
 status: Done
 assignee: []
 created_date: '2026-12-23T14:26:26Z'
-updated_date: '2026-12-23T15:59:21Z'
+updated_date: '2026-12-23T16:15:01Z'
 field_updated_at:
   status: '2026-12-23T15:59:21.242Z'
-  content: '2026-12-23T15:59:19.753Z'
+  content: '2026-12-23T16:15:01.550Z'
 labels:
   - ci
   - infra
@@ -62,4 +62,6 @@ New design question raised by the owner on 2026-12-23: whether to also save the 
 Decision (owner AntoineVe, 2026-12-23, explicit): add continue-on-error: true on the Hermes cache restore/save steps of plugin-guard-v107 so a cache outage cannot gate the job; implementation tracked in TASK-46 (created alongside). AC #4 checked: it required the recorded decision, not the implementation.
 
 Implementation is out of TASK-45 scope and tracked in TASK-46 (ci: ajouter continue-on-error: true aux étapes restore/save du cache Hermes de plugin-guard-v107).
+
+Note du 2026-12-23 : la mention « AC#4 left unchecked / still open » dans la note AC mapping ci-dessus est superseded — AC#4 cochée, décision continue-on-error enregistrée (owner AntoineVe, 2026-12-23, explicite) ; implémentation trackée dans TASK-46.
 <!-- SECTION:NOTES:END -->
