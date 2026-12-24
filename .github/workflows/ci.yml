@@ -108,7 +108,7 @@ jobs:
 
       - name: hermes plugins validate
         run: |
-          hermes plugins install https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin --ref "$(git rev-parse HEAD)" --yes-deps --enable
+          hermes plugins install "${{ github.server_url }}/${{ github.repository }}" --ref "$(git rev-parse HEAD)" --yes-deps --enable
           hermes plugins validate . --json --install-deps
 
       - name: hermes plugins doctor
