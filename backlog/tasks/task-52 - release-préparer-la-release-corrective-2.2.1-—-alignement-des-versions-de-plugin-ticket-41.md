@@ -6,9 +6,9 @@ title: >-
 status: In Progress
 assignee: []
 created_date: '2026-12-23T23:57:43Z'
-updated_date: '2026-12-23T23:59:40Z'
+updated_date: '2026-12-24T00:09:29Z'
 field_updated_at:
-  content: '2026-12-23T23:59:40.322Z'
+  content: '2026-12-24T00:09:29.006Z'
 labels:
   - chore
 dependencies: []
@@ -24,6 +24,8 @@ workflow_history:
     status: In Progress
   - at: '2026-12-23T23:59:40Z'
     checked: {ac: [1, 2, 3]}
+  - at: '2026-12-24T00:09:29Z'
+    checked: {ac: [6, 7]}
 ---
 
 ## Description
@@ -39,10 +41,16 @@ Préparer la release corrective 2.2.1 (patch) suite au ticket #41 : la release v
 - [x] #3 Full pytest suite and ruff are green on the release commit
 - [ ] #4 Release tag created and signed by the owner only, after explicit owner approval (decision-5)
 - [ ] #5 hermes plugins list verified on the published artifact, showing version 2.2.1 (ticket #41 request)
+- [x] #6 README.md and README.fr.md version badges updated from 2.1.1 to 2.2.1 (ticket #41 follow-up from static review)
+- [x] #7 A regression test asserts the three version sources (pyproject.toml, plugin.yaml, __init__.py) stay equal, guarding against recurrence of ticket #41
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Implementation update (2026-12-23): fix implemented by @coder — pyproject.toml, plugin.yaml and __init__.py all read 2.2.1; CHANGELOG.md has a [2.2.1] - 2026-12-23 section (Fixed entry, ticket #41 reference). Static review by @reviewer: APPROVED, no blocking finding. Verified by @verifier: full pytest suite 36 passed / 14 skipped / 0 failed, ruff check clean, runtime __version__ = 2.2.1 (after the orchestrator installed the missing PyYAML test dependency in the worktree venv). Commit pending on branch fix/align-versions-ticket-41. Remaining (owner actions, AC #4 and #5 left unchecked): owner GPG tag sign + release publication after explicit approval (decision-5), then hermes plugins list check on the published artifact.
+
+Owner decision (2026-12-23): two complements added to this corrective release — AC #6 (README.md / README.fr.md version badges 2.1.1 -> 2.2.1, static-review follow-up on ticket #41) and AC #7 (regression test asserting the three version sources stay equal). They will be delivered as separate atomic commits on branch fix/align-versions-ticket-41, then reviewed and verified before push. Status stays In Progress; AC #4 and #5 remain unchecked (owner actions: GPG tag + publish per decision-5, then hermes plugins list on the published artifact).
+
+Complements delivered (2026-12-24): AC #6 and AC #7 implemented by @coder as separate atomic commits on branch fix/align-versions-ticket-41 (README.md:7 / README.fr.md:7 badges version-2.2.1-blue, then new tests/test_version_sync.py asserting pyproject.toml [project].version == plugin.yaml version == __init__.py __version__, stdlib-only, Python 3.10-safe with guarded tomllib import + regex fallback). Static review @reviewer: APPROVED after one blocking finding (tomllib vs Python 3.10) was fixed. Runtime @verifier: VERIFIED — full suite 37 passed / 14 skipped / 0 failed, ruff check clean, helpers return 2.2.1 x3 on both the tomllib path and the 3.10 fallback path. Remaining owner actions unchanged: AC #4 (GPG-signed tag + publish after explicit approval, decision-5) and AC #5 (hermes plugins list on the published artifact) stay unchecked; status stays In Progress.
 <!-- SECTION:NOTES:END -->
