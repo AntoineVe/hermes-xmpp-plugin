@@ -1,10 +1,11 @@
 ---
+updated_date: '2026-12-26T18:59:56Z'
 id: decision-27
 title: >-
   Taxonomie des messages non réels (paraverbaux) et rendu XEP-0245 des statuts
   dans le plugin XMPP
 date: '2026-12-26T18:50:55Z'
-status: proposed
+status: accepted
 ---
 # Taxonomie des « messages non réels » (paraverbaux) et rendu XEP-0245 des statuts dans le plugin XMPP
 
@@ -27,7 +28,7 @@ status: proposed
 5. **Périmètre du rendu /me : toute la classe A** (arbitrage propriétaire du 2026-12-26), pas seulement les familles citées dans le ticket #44.
 6. **Portée : DM et salons (MUC)** — le rendu /me s'applique partout (arbitrage propriétaire du 2026-12-26), le bruit de groupe en salon étant assumé.
 7. Le rendu XEP-0245 est implémenté dans le plugin (préfixe « /me » dans le body émis par `_send_text`), choix réversible couvert par le ticket #44, hors périmètre de changement de contrat.
-8. **Le traitement des messages de statut (classe A) est piloté par une variable d'environnement à TROIS MODES** (arbitrage propriétaire du 2026-12-26) : `normal` (défaut — comportement actuel, statuts en messages texte ordinaires), `/me` (rendu XEP-0245 en action), `masqué` (les messages de statut ne sont pas envoyés du tout). Ce n'est PAS un booléen : le mode `masqué` permet de désactiver totalement l'envoi de ces messages. Le nom exact de la variable et ses valeurs littérales seront fixés à l'implémentation (point ouvert). Sans la variable positionnée, le mode `normal` s'applique.
+8. **Le traitement des messages de statut (classe A) est piloté par une variable d'environnement à TROIS MODES** (arbitrage propriétaire du 2026-12-26) : `normal` (défaut — comportement actuel, statuts en messages texte ordinaires), `me` (rendu XEP-0245 en action), `masqué` (les messages de statut ne sont pas envoyés du tout). Ce n'est PAS un booléen : le mode `masqué` permet de désactiver totalement l'envoi de ces messages. Le nom exact de la variable et ses valeurs littérales seront fixés à l'implémentation (point ouvert). Sans la variable positionnée, le mode `normal` s'applique.
 
 ## Conséquences
 
@@ -43,7 +44,7 @@ status: proposed
 3. Marquage core via une clé de rôle publique (`message_role`) dans le contrat `base.send()` — non retenu dans cette décision (dépôt externe NousResearch/hermes-agent, arbitrage propriétaire du 2026-12-26) ; option future.
 4. Rendu /me limité aux DM — non retenu (arbitrage propriétaire : partout, DM + MUC).
 5. Hint sémantique (XEP-0334) plutôt que XEP-0245 — non retenu : le ticket #44 demande explicitement la XEP-0245.
-6. Variable d'environnement booléenne (on/off) pour le rendu /me — rejetée par le propriétaire du 2026-12-26 : un tri-mode (normal / /me / masqué) couvre aussi le besoin de désactivation totale des statuts.
+6. Variable d'environnement booléenne (on/off) pour le rendu /me — rejetée par le propriétaire du 2026-12-26 : un tri-mode (normal / me / masqué) couvre aussi le besoin de désactivation totale des statuts.
 
 ## Points ouverts (hors périmètre de cette décision)
 
@@ -51,4 +52,4 @@ status: proposed
 - Partage de la source de vérité de classification avec la gate voice-reply existante (`_is_tool_progress_message`).
 - Articulation avec les tiers `display_config` du core (hors périmètre plugin).
 - Réévaluation du marquage core si une contribution à NousResearch/hermes-agent devient possible.
-- Nom exact de la variable d'environnement tri-mode et de ses valeurs littérales (`normal` / `/me` / `masqué` ou équivalent) — à fixer à l'implémentation selon la convention de nommage du plugin.
+- Nom exact de la variable d'environnement tri-mode et de ses valeurs littérales (`normal` / `me` / `masqué` ou équivalent) — à fixer à l'implémentation selon la convention de nommage du plugin.
