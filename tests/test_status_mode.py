@@ -29,7 +29,13 @@ Pinned behaviors (from the TASK-54/55/56 handoff notes):
   normal text (accepted-risk exclusion), TTS buffer untouched;
 * mode normal/unset: class-A content sent unprefixed, identical to the
   pre-feature behavior; a notify=True emoji-first final reply stays a
-  normal message in ALL modes (decision-27 invariant, TASK-57 AC#4).
+  normal message in ALL modes (decision-27 invariant, TASK-57 AC#4);
+* OMEMO-active DM (TASK-60, PR #49 review architect invariant 3): in mode
+  me a class-A status feeds omemo.encrypt_message() a body starting with
+  "/me " (prefix applied before encryption, so it survives into the
+  ciphertext) and the wire stanza carries NO outer plaintext status text
+  or prefix (no leak); in mode masked there is NO encrypt_message() call,
+  NO stanza built, and no log record contains the status content.
 
 Per the TASK-56 handoff, NO spy test asserts the classifier is not called
 in normal mode: it now runs on every send in all modes (pure staticmethod,
@@ -138,6 +144,8 @@ class _FakeStanza:
         self.mtype = mtype
         self.fields = {}
         self.sent = False
+        self.to = None
+        self.from_ = None
 
     def __setitem__(self, key, value):
         self.fields[key] = value
@@ -150,6 +158,12 @@ class _FakeStanza:
                 self.fields["reply"] = current
             return current
         return self.fields.setdefault(key, {})
+
+    def set_to(self, jid):
+        self.to = jid
+
+    def set_from(self, jid):
+        self.from_ = jid
 
     def send(self):
         self.sent = True
@@ -200,6 +214,32 @@ class _FakeXep0461:
         return stanza
 
 
+class _FakeOmemoEncrypt:
+    """Stand-in for the slixmpp-omemo plugin whose encrypt_message SUCCEEDS.
+
+    Mirrors the installed slixmpp-omemo (like tests/test_xep_0461_threads.py's
+    ``_FakeOmemo``): records every call and returns an independent COPY of the
+    stanza with the plaintext payload REPLACED by an OMEMO encrypted-payload
+    marker — the outer stanza no longer carries the body, so a leak of the
+    plaintext status text or prefix into any outer attribute is observable.
+    """
+
+    def __init__(self):
+        self.encrypt_calls = []
+
+    async def encrypt_message(self, msg, recipient_jids=None, identifier=None):
+        self.encrypt_calls.append(
+            {"msg": msg, "recipient_jids": recipient_jids, "identifier": identifier}
+        )
+        encrypted = _FakeStanza(msg._client, msg.mto, msg.mtype)
+        encrypted.fields.update(msg.fields)
+        encrypted.fields.pop("body", None)  # payload replaced by <encrypted/>
+        encrypted.fields["omemo_payload"] = "ENCRYPTED"
+        encrypted.to = msg.to
+        encrypted.from_ = msg.from_
+        return encrypted, []
+
+
 @pytest.fixture
 def make_adapter(monkeypatch):
     """Build XMPPAdapter instances offline: fake config, dict-driven secrets.
@@ -208,11 +248,12 @@ def make_adapter(monkeypatch):
     """
     created = []
 
-    def _make(secrets=None):
+    def _make(secrets=None, omemo=None):
         _set_secrets(monkeypatch, secrets)
         inst = adapter.XMPPAdapter(FakeConfig())
-        # No OMEMO work can happen in these tests either way.
-        monkeypatch.setattr(inst, "_omemo_plugin", lambda: None)
+        # ``omemo`` is installed as the adapter's ``_omemo_plugin()`` result
+        # (None by default: no OMEMO work can happen in these tests either way).
+        monkeypatch.setattr(inst, "_omemo_plugin", lambda: omemo)
         created.append(inst)
         return inst
 
@@ -221,13 +262,14 @@ def make_adapter(monkeypatch):
         _run(inst._http.aclose())
 
 
-def _sending_adapter(make_adapter, secrets=None, with_threads=True):
+def _sending_adapter(make_adapter, secrets=None, omemo=None, with_threads=True):
     """Adapter + fake client for the outbound send() seams.
 
     Returns ``(inst, client, threads)``; ``threads`` is the recording xep_0461
-    stand-in installed on the fake client (None when ``with_threads=False``).
+    stand-in installed on the fake client (None when ``with_threads=False``);
+    ``omemo`` is installed as the adapter's ``_omemo_plugin()`` result.
     """
-    inst = make_adapter(secrets)
+    inst = make_adapter(secrets, omemo=omemo)
     client = _FakeClient()
     threads = _FakeXep0461(client)
     if with_threads:
@@ -487,9 +529,12 @@ def test_mode_me_plain_text_never_prefixed(make_adapter):
     assert client.sent[0].fields["body"] == "hello there"
 
 
-def test_mode_me_tts_voice_reply_buffer_receives_raw_text(make_adapter):
-    """Handoff: the prefix is applied inside _send_text(), so the TTS
-    voice-reply buffer receives the RAW text (no "/me ")."""
+def test_mode_me_plain_text_voice_reply_buffer_stays_raw(make_adapter):
+    """A PLAIN-TEXT (non-class-A) send in mode me is not rendered /me: the
+    TTS voice-reply buffer receives the text unchanged and the stanza body
+    is unprefixed. (Label polished per PR #49 review: this test does not
+    exercise the render_me prefix path — the class-A buffer case is pinned
+    by test_mode_me_class_a_send_leaves_tts_buffer_untouched.)"""
     inst, client, _ = _sending_adapter(make_adapter, {"XMPP_STATUS_MODE": "me"})
     inst._voice_reply_chats[DM_BARE] = {"text": ""}
     result = _run(inst.send(DM_BARE, "hello there"))
@@ -648,3 +693,114 @@ def test_notify_emoji_first_final_reply_stays_normal_in_all_modes(make_adapter, 
     assert result.success is True
     assert len(client.sent) == 1
     assert client.sent[0].fields["body"] == "🔧 Done!"
+
+
+# ----------------------------------------------------------------------
+# TASK-60 (PR #49 review, architect invariant 3): OMEMO-active DM path
+# ----------------------------------------------------------------------
+
+OMEMO_SECRETS_ME = {"XMPP_STATUS_MODE": "me", "XMPP_OMEMO_ENABLED": "true"}
+OMEMO_SECRETS_MASKED = {"XMPP_STATUS_MODE": "masked", "XMPP_OMEMO_ENABLED": "true"}
+
+
+def _omemo_dm_adapter(make_adapter, secrets):
+    """Adapter with an OMEMO-active DM: OMEMO enabled, recording fake omemo
+    plugin installed, and the DM tracked in ``_omemo_chats`` (forced-OMEMO
+    DM, so the send takes the OMEMO branch of ``_send_text``)."""
+    omemo = _FakeOmemoEncrypt()
+    inst, client, _ = _sending_adapter(make_adapter, secrets, omemo=omemo)
+    inst._omemo_chats.add(DM_BARE)
+    return inst, client, omemo
+
+
+def _assert_no_plaintext_leak(sent, probes):
+    """No-leak pin: the wire stanza carries an encrypted payload, NO outer
+    plaintext body, and no observable outer attribute contains any of the
+    ``probes`` (the actual fed bodies / distinctive markers of the status
+    text) or the "/me " prefix."""
+    assert sent.fields.get("omemo_payload") == "ENCRYPTED"
+    assert "body" not in sent.fields
+    for value in list(sent.fields.values()) + [sent.mto, sent.mtype, sent.to, sent.from_]:
+        for probe in probes:
+            assert probe not in str(value)
+        assert "/me " not in str(value)
+
+
+def test_mode_me_omemo_dm_encrypts_prefixed_body_without_plaintext_leak(make_adapter):
+    """TASK-60 AC1: in mode me on an OMEMO-active DM, a class-A status calls
+    omemo.encrypt_message() with msg["body"] starting with "/me " (the prefix
+    is applied BEFORE encryption, so it survives into the ciphertext), and
+    the stanza that goes out carries NO outer plaintext body containing the
+    status text or the prefix (no leak)."""
+    inst, client, omemo = _omemo_dm_adapter(make_adapter, OMEMO_SECRETS_ME)
+    result = _run(inst.send(DM_BARE, CLASS_A_TEXT))
+    assert result.success is True
+
+    # AC1 first half: encrypt_message() is called with the PREFIXED body.
+    assert len(omemo.encrypt_calls) == 1
+    call = omemo.encrypt_calls[0]
+    assert call["msg"].fields["body"] == "/me " + CLASS_A_TEXT
+    assert call["msg"].fields["body"].startswith("/me ")
+    assert call["identifier"] == DM_BARE
+
+    # No-leak: exactly one stanza goes out — the ENCRYPTED copy returned by
+    # encrypt_message(); the adapter built exactly ONE stanza (make_calls
+    # counts only adapter-driven builds: the plaintext stanza that fed
+    # encrypt_message()), so the wire stanza is not a plaintext build.
+    assert len(client.sent) == 1
+    assert client.make_calls == 1
+    sent = client.sent[0]
+    _assert_no_plaintext_leak(sent, [CLASS_A_TEXT])
+
+
+def test_mode_me_omemo_dm_long_status_prefix_only_on_first_chunk(make_adapter):
+    """TASK-60 AC1 (chunking variant): on the OMEMO path too, the "/me "
+    prefix is applied BEFORE chunking — a 4502-char class-A status feeds
+    encrypt_message() 3 times, ONLY the first fed body starts with "/me ",
+    reassembly of the fed bodies minus the prefix == the original text, and
+    no sent stanza leaks any plaintext."""
+    inst, client, omemo = _omemo_dm_adapter(make_adapter, OMEMO_SECRETS_ME)
+    result = _run(inst.send(DM_BARE, LONG_CLASS_A_TEXT))
+    assert result.success is True
+
+    assert len(omemo.encrypt_calls) == 3
+    fed = [call["msg"].fields["body"] for call in omemo.encrypt_calls]
+    assert fed[0].startswith("/me ")
+    assert not fed[1].startswith("/me ")
+    assert not fed[2].startswith("/me ")
+    assert "".join(fed) == "/me " + LONG_CLASS_A_TEXT
+    assert "".join(fed)[len("/me "):] == LONG_CLASS_A_TEXT
+
+    assert len(client.sent) == 3
+    for sent, fed_body in zip(client.sent, fed):
+        # Probe with the ACTUAL fed body (a full-text probe could never match
+        # inside a <=2000-char chunk value) plus the distinctive emoji marker
+        # of the text, so a real chunk leak into any outer attribute is caught.
+        _assert_no_plaintext_leak(sent, [fed_body, "🔧"])
+
+
+def test_mode_masked_omemo_dm_no_encrypt_no_stanza_no_content_in_logs(
+    make_adapter, caplog
+):
+    """TASK-60 AC2: in mode masked on an OMEMO-active DM, a class-A status
+    triggers NO omemo.encrypt_message() call, NO stanza is built, and no log
+    record contains the status content."""
+    inst, client, omemo = _omemo_dm_adapter(make_adapter, OMEMO_SECRETS_MASKED)
+    with caplog.at_level(logging.DEBUG, logger="adapter"):
+        result = _run(inst.send(DM_BARE, CLASS_A_TEXT))
+    assert result.success is True
+    assert result.message_id is None
+    assert omemo.encrypt_calls == []
+    assert client.sent == []
+    assert client.make_calls == 0
+    assert DM_BARE not in inst._last_sent_id
+    # Positive control: caplog actually captured records, including the drop
+    # DEBUG message (the content assertion below would pass vacuously on zero
+    # captured records).
+    assert caplog.records
+    drop_records = [r for r in caplog.records if "XMPP_STATUS_MODE=masked" in r.getMessage()]
+    assert len(drop_records) == 1
+    assert drop_records[0].levelno == logging.DEBUG
+    # No-leak in the logs: the status content appears in NO log record.
+    for record in caplog.records:
+        assert CLASS_A_TEXT not in record.getMessage()
