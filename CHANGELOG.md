@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.3.0] - 2026-12-27
+
+### Added
+- **Status message modes (PR #49, ticket #44, TASK-53 to TASK-58,
+  decision-27).** The new `XMPP_STATUS_MODE` setting (declared in
+  `plugin.yaml` `optional_env`) pilots how the bot's status messages (tool
+  progress, memory/Hindsight reminders, context compression, background
+  notices, provider fallback, lifecycle) are delivered: `normal` (default,
+  current behavior strictly unchanged), `me` (rendered as XEP-0245 /me
+  actions in DMs and MUC rooms), or `masked` (not sent at all). Real answers
+  and approval/clarification requests are never affected in any mode; values
+  are case-sensitive and invalid values fall back to `normal` with a WARNING
+  log. The still-working heartbeat fallback and the stuck warning stay plain
+  text in all modes (accepted risk, revisable if the core stamps a public
+  role flag). Punctuation-first unflagged messages may be classified as
+  status and therefore dropped in `masked` mode (accepted risk). Documented
+  in README.md and README.fr.md; pinned by 45 regression tests (TASK-57)
+  plus OMEMO DM coverage (TASK-60).
+
 ## [2.2.1] - 2026-12-23
 
 ### Fixed

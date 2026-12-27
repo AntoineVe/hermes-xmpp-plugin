@@ -1,7 +1,7 @@
 name: xmpp-platform
 label: XMPP
 kind: platform
-version: 2.2.1
+version: 2.3.0
 description: >
   XMPP gateway adapter for Hermes Agent.
   Connects to an XMPP server and relays messages between XMPP users
@@ -73,4 +73,8 @@ optional_env:
   - name: XMPP_REACTIONS
     description: "Send XEP-0444 message reactions while processing (👀 on start, ✅/❌ on completion; default: true)"
     prompt: "Enable message reactions? (true/false)"
+    password: false
+  - name: XMPP_STATUS_MODE
+    description: "Treatment of class-A status messages: normal (default), me (XEP-0245 /me rendering) or masked (not sent at all)"
+    prompt: "Status message mode? (normal/me/masked)"
     password: false

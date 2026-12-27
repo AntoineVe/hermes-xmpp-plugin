@@ -4,7 +4,7 @@
 
 # Hermes XMPP Platform Plugin
 
-![Version](https://img.shields.io/badge/version-2.2.1-blue)
+![Version](https://img.shields.io/badge/version-2.3.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
@@ -193,10 +193,41 @@ Sources officielles v1.0.8 : [gateway/display_config.py](https://raw.githubuserc
 | `XMPP_ALLOW_BOTS` | Dans les salons, répondre à chaque message au lieu des seules mentions (défaut : mentions uniquement ; `all` pour tout répondre dans un salon) |
 | `XMPP_ROOM_OMEMO` | Activer OMEMO dans les salons MUC, avec refus systématique de sécurité (fail-closed) (défaut : false, les salons sont en clair) |
 | `XMPP_REACTIONS` | Envoyer des réactions XEP-0444 pendant le traitement d'un message (👀 au début, ✅/❌ à la fin ; défaut : true). Sur une cible réellement en clair, la réaction sans corps est envoyée en clair comme d'habitude. Sur une **cible protégée ou inconnue sans protection d'action complète**, la réaction est refusée selon un refus systématique de sécurité (fail-closed) : aucun stanza n'est envoyé, une entrée `WARNING`/`INFO` est écrite dans le journal local du logiciel client (aucune notification réseau), aucun changement d'état n'a lieu, et la session/la réception des messages suivants n'est pas affectée. Id de cible selon XEP-0444 §4.2 : dans les salons, le stanza-id XEP-0359 attribué par le salon (aucune réaction n'est envoyée si le salon n'en a attribué aucun), en DM l'origin-id avec le stanza id en repli. Une réaction à un message privé de salon est envoyée comme stanza de chat au JID complet de l'occupant, jamais en groupchat public. Les stanzas entrants de réaction ou d'état de chat sans corps ne modifient jamais l'état OMEMO d'une conversation |
+| `XMPP_STATUS_MODE` | Traitement des messages de statut (paraverbaux) : `normal` (défaut — comportement inchangé), `me` (actions XEP-0245 /me) ou `masked` (non envoyés du tout). Valeurs sensibles à la casse. Voir [Messages de statut](#messages-de-statut-xmpp_status_mode) |
 
 > **Note sur le salon d'accueil :** la livraison cron et les notifications de redémarrage ont besoin d'une cible d'accueil. Elle n'est pas initialisée automatiquement. Utilisez `/sethome` dans une conversation avec le bot, ou définissez `XMPP_HOME_CHANNEL` dans `.env` vous-même. `/sethome` enregistre le salon d'accueil dans `config.yaml` (comportement du cœur Hermes pour chaque plateforme) ; la valeur de `.env` est celle que lit le repli par environnement.
 
 > **Note de sécurité :** sans `XMPP_ALLOWED_USERS` et sans `allow_all_users`, le bot refuse chaque expéditeur jusqu'à approbation. Approuvez un nouvel utilisateur en envoyant un DM au bot depuis un compte non approuvé et en exécutant `hermes pairing approve <code>` sur l'hôte, ou définissez `XMPP_ALLOWED_USERS` dans `.env`.
+
+#### Messages de statut (`XMPP_STATUS_MODE`)
+
+`XMPP_STATUS_MODE` est déclarée dans `plugin.yaml` (`optional_env`) ; définissez-la comme toute autre variable du plugin, en variable d'environnement ou en secret à portée limitée (scoped secret) dans `.env`. Elle pilote le traitement des **messages de statut** (messages paraverbaux qui ne sont pas la vraie réponse), avec trois modes dont les valeurs littérales sont **sensibles à la casse** :
+
+- `normal` (défaut) : comportement actuel strictement inchangé — les messages de statut sont envoyés comme des messages texte ordinaires.
+- `me` : les messages de statut de classe A sont rendus sous forme d'actions XEP-0245 « /me ».
+- `masked` : les messages de statut de classe A ne sont pas envoyés du tout.
+
+Si la variable est absente ou vide, le mode est `normal`. Toute autre valeur retombe sur `normal` avec un `WARNING` dans le journal. Les valeurs sont **sensibles à la casse** : `ME` ou `MASKED` retombent aussi sur `normal` + `WARNING`.
+
+**Ce que « messages de statut de classe A » signifie :** la progression des outils, les rappels mémoire/Hindsight, les avis de compression de contexte, les avis de background, le repli de provider et les avis de cycle de vie/session. **Les vraies réponses ne sont jamais affectées, quel que soit le mode**, et les messages d'action requise (approbations, clarifications) sont toujours envoyés eux aussi.
+
+**Exclusion à risque accepté :** le heartbeat de repli « still working » et l'avertissement « stuck » sont rendus en **texte normal dans tous les modes** (jamais /me, jamais supprimés), car ils portent le flag `_interim_send` du cœur. Révisable si le cœur estampille un jour un flag de rôle public.
+
+**Détails du mode `me` :**
+
+- Le préfixe `/me ` est au tout début du corps ; **seul le premier chunk** le porte (un statut de plus de ~1996 caractères se rend en action suivie de continuations en texte brut).
+- S'applique aux DM comme aux salons MUC.
+- Les clients ne supportant pas XEP-0245 affichent le préfixe littéral `/me ` (les messages MUC sont en clair par défaut).
+- Un corps de classe A commençant déjà par `/me ` reçoit un double préfixe (risque accepté).
+- Les messages non flaggés commençant par une ponctuation (ex. `/help`) peuvent être classés comme statut (risque accepté). Cela s'applique aussi en mode `masked`, où un tel message est supprimé et non envoyé.
+
+**Détails du mode `masked` :**
+
+- Les statuts de classe A ne sont pas émis ; les vraies réponses et les messages d'action requise (approbations, clarifications) sont toujours envoyés. Cela s'applique en DM comme en salon.
+- Un statut supprimé retourne un succès (aucune notification d'erreur pour l'utilisateur).
+- Limites connues : le mode est lu à chaque envoi — un changement en cours de conversation ne rétracte pas les statuts déjà envoyés, et les éditions de messages ne sont pas filtrées par le mode ; les métriques de livraison du cœur comptent les statuts supprimés comme des livraisons (cosmétique).
+
+**Recommandation :** laissez la variable non définie (`normal`) sauf si vous voulez le rendu /me ou le silence.
 
 ## Chiffrement de bout en bout OMEMO
 
