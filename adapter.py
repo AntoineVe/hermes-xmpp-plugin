@@ -187,6 +187,37 @@ def _parse_positive_float(value: Any, default: float = 300.0) -> float:
     return parsed
 
 
+_STATUS_MODES = ("normal", "me", "masked")
+
+
+def _get_status_mode() -> str:
+    """Read the tri-mode ``XMPP_STATUS_MODE`` env var (TASK-53, decision-27).
+
+    Returns one of ``"normal"`` (default), ``"me"`` or ``"masked"`` — the
+    owner-arbitrated literal values (2026-12-26) piloting the treatment of
+    class-A status messages. Unset or empty value returns ``"normal"``
+    silently (current behavior strictly unchanged); any other value logs a
+    WARNING and falls back to ``"normal"`` — never raises (same fallback
+    pattern as ``XMPP_MUC_JOIN_TIMEOUT`` / ``_parse_positive_float``).
+    Values are matched literally (case-sensitive) after stripping
+    surrounding whitespace. Reusable by the classification and mode-render
+    tasks (TASK-54/55/56); this helper only reads the variable, it does not
+    implement any mode behavior.
+    """
+    raw = _get_scoped_secret("XMPP_STATUS_MODE")
+    if raw is None or str(raw).strip() == "":
+        return "normal"
+    mode = str(raw).strip()
+    if mode in _STATUS_MODES:
+        return mode
+    logger.warning(
+        "XMPP: invalid XMPP_STATUS_MODE=%r, falling back to %s",
+        raw,
+        "normal",
+    )
+    return "normal"
+
+
 def _is_mentioned(body: str, nick: str) -> bool:
     """Return True when ``f"@{nick}"`` appears in ``body`` (case-insensitive).
 
