@@ -219,11 +219,11 @@ Si la variable est absente ou vide, le mode est `normal`. Toute autre valeur ret
 - S'applique aux DM comme aux salons MUC.
 - Les clients ne supportant pas XEP-0245 affichent le préfixe littéral `/me ` (les messages MUC sont en clair par défaut).
 - Un corps de classe A commençant déjà par `/me ` reçoit un double préfixe (risque accepté).
-- Les messages non flaggés commençant par une ponctuation (ex. `/help`) peuvent être classés comme statut (risque accepté).
+- Les messages non flaggés commençant par une ponctuation (ex. `/help`) peuvent être classés comme statut (risque accepté). Cela s'applique aussi en mode `masked`, où un tel message est supprimé et non envoyé.
 
 **Détails du mode `masked` :**
 
-- Les statuts de classe A ne sont pas émis ; les vraies réponses et les messages d'action requise (approbations, clarifications) sont toujours envoyés.
+- Les statuts de classe A ne sont pas émis ; les vraies réponses et les messages d'action requise (approbations, clarifications) sont toujours envoyés. Cela s'applique en DM comme en salon.
 - Un statut supprimé retourne un succès (aucune notification d'erreur pour l'utilisateur).
 - Limites connues : le mode est lu à chaque envoi — un changement en cours de conversation ne rétracte pas les statuts déjà envoyés, et les éditions de messages ne sont pas filtrées par le mode ; les métriques de livraison du cœur comptent les statuts supprimés comme des livraisons (cosmétique).
 

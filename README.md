@@ -219,11 +219,11 @@ If the variable is unset or empty, the mode is `normal`. Any other value falls b
 - Applies in DMs and MUC rooms alike.
 - Clients that do not support XEP-0245 display the literal `/me ` prefix (MUC messages are plaintext by default).
 - A class-A body already starting with `/me ` gets a double prefix (accepted risk).
-- Unflagged messages starting with punctuation (e.g. `/help`) may be classified as status (accepted risk).
+- Unflagged messages starting with punctuation (e.g. `/help`) may be classified as status (accepted risk). This also applies in `masked` mode, where such a message is dropped instead of sent.
 
 **Mode `masked` details:**
 
-- Class-A statuses are not emitted; real answers and action-required messages (approvals, clarifications) are always sent.
+- Class-A statuses are not emitted; real answers and action-required messages (approvals, clarifications) are always sent. This applies in DMs and MUC rooms alike.
 - A dropped status returns success (no error notice to the user).
 - Known limits: the mode is read on each send — a mid-conversation change does not retract already-sent statuses, and message edits are not mode-gated; core delivery metrics count dropped statuses as deliveries (cosmetic).
 
