@@ -6,11 +6,14 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-23T21:57:04Z'
+updated_date: '2026-12-27T16:31:06Z'
+field_updated_at:
+  content: '2026-12-27T16:31:06.245Z'
 labels:
   - backend
   - bug
 dependencies:
-  - TASK-47
+  - TASK-59
 references:
   - https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/issues/28
   - https://git.antoineve.me/AntoineVe/hermes-xmpp-plugin/pulls/37
@@ -27,7 +30,7 @@ workflow_history:
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Suivi de la revue ciblée de la PR #37, constat A-5 (ticket #28, TASK-26). L'heuristique _standalone_is_room classe comme salon un DM dont le domaine a pour premier label conference/muc → downgrade plaintext TLS (journalisé, cohérent avec le repli accepté, mais évitable). Même domaine produit que TASK-47 (opt-in XMPP_ROOM_OMEMO côté autonome).
+Suivi de la revue ciblée de la PR #37, constat A-5 (ticket #28, TASK-26). L'heuristique _standalone_is_room classe comme salon un DM dont le domaine a pour premier label conference/muc → downgrade plaintext TLS (journalisé, cohérent avec le repli accepté, mais évitable). Même domaine produit que TASK-59 (opt-in XMPP_ROOM_OMEMO côté autonome).
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria

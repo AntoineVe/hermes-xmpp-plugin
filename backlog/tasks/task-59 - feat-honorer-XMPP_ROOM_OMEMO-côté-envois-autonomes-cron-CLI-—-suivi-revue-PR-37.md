@@ -1,5 +1,5 @@
 ---
-id: TASK-47
+id: TASK-59
 title: >-
   feat: honorer XMPP_ROOM_OMEMO côté envois autonomes (cron/CLI) — suivi revue
   PR #37
