@@ -1,0 +1,29 @@
+{
+  "scanners": [
+    {
+      "id": "python",
+      "source": "@groma/scanner-python@0.2.5",
+      "include": [
+        "**/*.py",
+        "**/pyproject.toml",
+        "**/setup.cfg",
+        "**/requirements.txt"
+      ],
+      "exclude": [
+        ".venv/",
+        "venv/",
+        "__pycache__/",
+        "test/",
+        "tests/",
+        "test_*.py",
+        "*_test.py",
+        "conftest.py",
+        "build/",
+        "dist/"
+      ]
+    }
+  ],
+  "exclude": [
+    "/scripts/"
+  ]
+}
