@@ -1456,6 +1456,95 @@ class XMPPAdapter(BasePlatformAdapter):
         first = content[0]
         return not first.isalnum() and not first.isspace()
 
+    @staticmethod
+    def _is_class_a_status_message(
+        content: str, metadata: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """Return True if this send is a class-A status message (decision-27, TASK-54).
+
+        Class A is the pure-paraverbal family (tool progress, memory/Hindsight
+        reminders, context compression, background notices, provider fallback,
+        lifecycle, session/startup/shutdown) — the only family candidate for
+        the XEP-0245 /me rendering and the masked mode. The "still working"
+        heartbeat and the stuck warning are NOT asserted class A here: both
+        core sends carry ``_interim_send`` and are excluded (see
+        "Accepted-risk exclusions" below). TASK-55/56 consume this classifier;
+        this task only classifies: it renders and drops nothing, and it does
+        not read XMPP_STATUS_MODE (classification is mode-independent).
+
+        Same two-signal mechanism as ``_is_tool_progress_message`` (metadata
+        flags first, emoji-prefix heuristic as fallback) but with the
+        decision-27 invariants enforced, in priority order:
+
+        1. ``notify=True`` marks a turn-final (``finish(final_text)``) or
+           otherwise user-visible real payload — voice replies
+           (``gateway/run_voice.py:681``), notify-worthy media/footers
+           (``gateway/run_turn_persistence.py:875``), session ingress
+           (``gateway/session_ingress.py:587``), restart ack
+           (``gateway/restart_ack.py:20``): never class A, even with an emoji
+           prefix (AC#1). Checked first, above every other signal.
+        2. Class-B veto: ``is_approval_prompt`` marks approvals and
+           clarifications (user action required) — never class A (AC#5).
+           Other warnings rely on signal 1 when sent as the turn-final
+           payload; otherwise they fall through to signal 5 (residual
+           fragility, decision-27 risk (a)): ``emit_warning`` forwards caller
+           metadata verbatim (``gateway/platforms/base.py:2874-2888``) and
+           some callers pass plain thread metadata
+           (``gateway/run_background.py:178-181``,
+           ``gateway/run_turn_hygiene.py:337``).
+        3. ``is_tool_progress`` / ``tool_progress`` are explicit positive
+           markings: class A regardless of the emoji heuristic (AC#3).
+           Checked before ``_interim_send`` because the core stamps
+           ``_interim_send`` on every mid-turn send (``_interim_metadata``),
+           so a future core marking the tool-progress drain with both keys
+           must still classify it A.
+        4. ``_interim_send`` alone never classifies a message as class A
+           (AC#2): the flag conflates stream fragments of the real answer
+           with status sends and approximately means "fragment of the real
+           answer" on XMPP. Its presence therefore also vetoes the emoji
+           fallback — a real answer chunk starting with an emoji or
+           punctuation must never be rendered /me (decision-27's main trap).
+           The main status lane (``gateway/run_turn_progress.py``) carries no
+           flag at all, so it remains covered by signal 5.
+        5. Emoji-prefix fallback (same heuristic as
+           ``_is_tool_progress_message``): a first character that is neither
+           alphanumeric nor whitespace marks the typical status shape (AC#4).
+           Residual fragility (an unflagged, non-final, non-interim message
+           starting with an emoji) is the risk accepted by decision-27.
+
+        Accepted-risk exclusions (do not "fix" signal 4 to include them —
+        that would re-open decision-27's main trap): the stuck warning
+        (``gateway/run_turn.py:1286-1292``, sent via ``_interim_metadata``)
+        and the "still working" heartbeat fallback send
+        (``gateway/run_turn.py:1937-1941``) both carry ``_interim_send``, so
+        they are excluded from class A and rendered as normal text in all
+        modes (including masked) until the core stamps a public role flag;
+        revisable then.
+
+        ``non_conversational`` is deliberately NOT honored as a signal:
+        Discord-only (``gateway/run.py:465-473``), structurally absent from
+        the XMPP ``send()`` contract.
+
+        Deliberately distinct from ``_is_tool_progress_message``: that gate
+        treats ``_interim_send`` as a positive signal (voice-reply debounce
+        semantics), which the decision-27 invariants forbid here. Sharing the
+        classification source of truth with the voice-reply gate is an open
+        point of decision-27, out of this task's scope.
+        """
+        if metadata:
+            if metadata.get("notify"):
+                return False
+            if metadata.get("is_approval_prompt"):
+                return False
+            if metadata.get("is_tool_progress") or metadata.get("tool_progress"):
+                return True
+            if metadata.get("_interim_send"):
+                return False
+        if not content:
+            return False
+        first = content[0]
+        return not first.isalnum() and not first.isspace()
+
     def _schedule_voice_reply(self, recipient_bare: str, recipient: JID) -> None:
         """Restart the debounce timer for a pending voice reply (per chat)."""
         existing = self._voice_reply_debounce_tasks.get(recipient_bare)
