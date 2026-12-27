@@ -1406,15 +1406,33 @@ class XMPPAdapter(BasePlatformAdapter):
 
         text = content
         is_tool_progress = self._is_tool_progress_message(content, metadata)
-        # TASK-55 / decision-27: XEP-0245 "/me " rendering of class-A status
-        # messages. Classification happens HERE because _send_text() receives
-        # no metadata (reviewer handoff note recorded in TASK-54); only the
-        # resulting boolean is passed down and the prefix itself is applied
-        # inside _send_text() before chunking. Mode "me" only: "normal"
-        # (default) and "masked" (TASK-56) leave the text untouched here.
-        render_me = _get_status_mode() == "me" and self._is_class_a_status_message(
-            content, metadata
-        )
+        # TASK-55/56 / decision-27: treatment of class-A status messages,
+        # piloted by the tri-mode XMPP_STATUS_MODE. Classification happens
+        # HERE because _send_text() receives no metadata (reviewer handoff
+        # note recorded in TASK-54); only the resulting booleans are passed
+        # down and the "/me " prefix itself is applied inside _send_text()
+        # before chunking.
+        status_mode = _get_status_mode()
+        is_class_a = self._is_class_a_status_message(content, metadata)
+        render_me = status_mode == "me" and is_class_a
+        # TASK-56 / decision-27 point 8: in mode "masked" a class-A status
+        # message is NOT sent at all — no stanza is emitted, in DM and MUC
+        # alike. The drop sits upstream of _send_text() (no chunking,
+        # XEP-0461 threading or OMEMO attempt) and upstream of the
+        # voice-reply buffer below (a class-A message always classifies as
+        # tool-progress too — same flags, same emoji fallback — so it never
+        # wrote that buffer anyway). Classes B and C are unaffected.
+        # send() returns SendResult(success=True, message_id=None): the core
+        # retries and finally posts a delivery-failure notice on
+        # success=False (base._send_with_retry), and every consumer guards
+        # on message_id being present — a deliberate drop is a handled
+        # send, not a transport failure.
+        if status_mode == "masked" and is_class_a:
+            logger.debug(
+                "XMPP: send() dropped class-A status message to %s (XMPP_STATUS_MODE=masked)",
+                recipient_bare,
+            )
+            return SendResult(success=True)
 
         # If this chat has a pending voice reply, update the buffered text
         # instead of sending immediately. Tool progress messages are ignored;
