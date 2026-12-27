@@ -1406,6 +1406,15 @@ class XMPPAdapter(BasePlatformAdapter):
 
         text = content
         is_tool_progress = self._is_tool_progress_message(content, metadata)
+        # TASK-55 / decision-27: XEP-0245 "/me " rendering of class-A status
+        # messages. Classification happens HERE because _send_text() receives
+        # no metadata (reviewer handoff note recorded in TASK-54); only the
+        # resulting boolean is passed down and the prefix itself is applied
+        # inside _send_text() before chunking. Mode "me" only: "normal"
+        # (default) and "masked" (TASK-56) leave the text untouched here.
+        render_me = _get_status_mode() == "me" and self._is_class_a_status_message(
+            content, metadata
+        )
 
         # If this chat has a pending voice reply, update the buffered text
         # instead of sending immediately. Tool progress messages are ignored;
@@ -1413,12 +1422,16 @@ class XMPPAdapter(BasePlatformAdapter):
         # fires only after the agent turn has settled.
         if recipient_bare in self._voice_reply_chats:
             if is_tool_progress:
-                return await self._send_text(recipient, text, reply_to=reply_to)
+                return await self._send_text(
+                    recipient, text, reply_to=reply_to, render_me=render_me
+                )
             self._voice_reply_chats[recipient_bare]["text"] = text
             self._schedule_voice_reply(recipient_bare, recipient)
-            return await self._send_text(recipient, text, reply_to=reply_to)
+            return await self._send_text(
+                recipient, text, reply_to=reply_to, render_me=render_me
+            )
 
-        return await self._send_text(recipient, text, reply_to=reply_to)
+        return await self._send_text(recipient, text, reply_to=reply_to, render_me=render_me)
 
     @staticmethod
     def _is_tool_progress_message(
@@ -2392,8 +2405,24 @@ class XMPPAdapter(BasePlatformAdapter):
         self._correction_fresh_id.pop(recipient_bare, None)
         return stanza_id
 
-    async def _send_text(self, recipient: JID, text: str, reply_to: Optional[str] = None) -> SendResult:
+    async def _send_text(
+        self,
+        recipient: JID,
+        text: str,
+        reply_to: Optional[str] = None,
+        render_me: bool = False,
+    ) -> SendResult:
         """Send ``text`` to ``recipient``, split into wire-sized chunks.
+
+        ``render_me`` (TASK-55 / decision-27, XEP-0245): when True, the body
+        is prefixed with ``"/me "`` at position 0 BEFORE the chunking below,
+        so the first chunk starts with the prefix (receiving clients
+        string-match the first 4 characters). Reply threading (XEP-0461) is
+        unchanged — the prefix lives in the body, not in the threading
+        attributes — and the OMEMO path encrypts the prefixed body exactly
+        like any other text. Callers compute the flag from
+        ``_get_status_mode() == "me"`` and ``_is_class_a_status_message()``;
+        ``_send_text`` itself reads no env var and does no classification.
 
         ``reply_to`` is the stanza id of the inbound message this send answers
         (TASK-22 / XEP-0461, ported from fastfinge@7e627d9 and re-expressed on
@@ -2419,6 +2448,11 @@ class XMPPAdapter(BasePlatformAdapter):
         revalidated with no intervening ``await``.
         """
         logger.debug("XMPP: _send_text() called for %s: %d chars omemo_chats=%s", recipient.bare, len(text), self._omemo_chats)
+        if render_me:
+            # XEP-0245: the prefix must sit at body position 0 BEFORE the
+            # _WIRE_CHUNK_SIZE chunking so the FIRST chunk starts with
+            # "/me " (receiving clients string-match the first 4 characters).
+            text = "/me " + text
         chunks = [text[i : i + _WIRE_CHUNK_SIZE] for i in range(0, len(text), _WIRE_CHUNK_SIZE)]
 
         recipient_bare = str(recipient.bare)
