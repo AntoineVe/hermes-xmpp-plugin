@@ -193,10 +193,41 @@ Official v1.0.8 sources: [gateway/display_config.py](https://raw.githubuserconte
 | `XMPP_ALLOW_BOTS` | In rooms, answer every message instead of only mentions (default: mentions only; set `all` to answer everything in a room) |
 | `XMPP_ROOM_OMEMO` | Enable OMEMO in MUC rooms, fail-closed (default: false, rooms are plaintext) |
 | `XMPP_REACTIONS` | Send XEP-0444 message reactions while a message is processed (👀 on start, ✅/❌ on completion; default: true). On a genuinely plaintext/known-clear target, the body-less reaction is sent in plaintext as usual. On a **protected or unknown target without complete action protection**, the reaction is refused fail-closed: no stanza is sent, a `WARNING`/`INFO` entry is written to the client software log (no network notice), no state changes occur, and the session/reception of following messages is unaffected. Target id per XEP-0444 §4.2: in rooms the room-assigned XEP-0359 stanza-id (no reaction is sent at all when the room assigned none), in DMs the origin-id with the stanza id as fallback. A reaction to a private room message is sent as a chat stanza to the occupant's full JID, never as public groupchat. Inbound body-less reaction / chat-state stanzas never change the OMEMO state of a conversation |
+| `XMPP_STATUS_MODE` | Treatment of status (paraverbal) messages: `normal` (default — unchanged behavior), `me` (XEP-0245 /me actions) or `masked` (not sent at all). Values are case-sensitive. See [Status messages](#status-messages-xmpp_status_mode) |
 
 > **Home channel note:** cron delivery and restart notifications need a home target. It is not seeded automatically. Use `/sethome` in a chat with the bot, or set `XMPP_HOME_CHANNEL` in `.env` yourself. `/sethome` records the home channel in `config.yaml` (core Hermes behavior for every platform); the `.env` value is what the env fallback reads.
 
 > **Security note:** without `XMPP_ALLOWED_USERS` and without `allow_all_users`, the bot denies every sender until you approve them. Approve a new user by DMing the bot from an unapproved account and running `hermes pairing approve <code>` on the host, or set `XMPP_ALLOWED_USERS` in `.env`.
+
+#### Status messages (`XMPP_STATUS_MODE`)
+
+`XMPP_STATUS_MODE` is declared in `plugin.yaml` (`optional_env`); set it like any other plugin variable, as an environment variable or a scoped secret in `.env`. It controls how **status messages** (paraverbal messages that are not the real answer) are treated, with three modes whose literal values are **case-sensitive**:
+
+- `normal` (default): current behavior strictly unchanged — status messages are sent as ordinary text messages.
+- `me`: class-A status messages are rendered as XEP-0245 "/me" actions.
+- `masked`: class-A status messages are not sent at all.
+
+If the variable is unset or empty, the mode is `normal`. Any other value falls back to `normal` with a `WARNING` in the log. Values are **case-sensitive**: `ME` or `MASKED` also fall back to `normal` + `WARNING`.
+
+**What "class-A status messages" means:** tool progress, memory/Hindsight reminders, context compression notices, background notices, provider fallback, and lifecycle/session notices. **Real answers are never affected in any mode**, and action-required messages (approvals, clarifications) are always sent too.
+
+**Accepted-risk exclusion:** the "still working" heartbeat fallback and the "stuck" warning are rendered as **normal text in all modes** (never /me, never dropped), because they carry the core's `_interim_send` flag. This is revisable if the core ever stamps a public role flag.
+
+**Mode `me` details:**
+
+- The `/me ` prefix is at the very start of the body; **only the first chunk** carries it (a status longer than ~1996 characters renders as an action followed by plain-text continuations).
+- Applies in DMs and MUC rooms alike.
+- Clients that do not support XEP-0245 display the literal `/me ` prefix (MUC messages are plaintext by default).
+- A class-A body already starting with `/me ` gets a double prefix (accepted risk).
+- Unflagged messages starting with punctuation (e.g. `/help`) may be classified as status (accepted risk).
+
+**Mode `masked` details:**
+
+- Class-A statuses are not emitted; real answers and action-required messages (approvals, clarifications) are always sent.
+- A dropped status returns success (no error notice to the user).
+- Known limits: the mode is read on each send — a mid-conversation change does not retract already-sent statuses, and message edits are not mode-gated; core delivery metrics count dropped statuses as deliveries (cosmetic).
+
+**Recommendation:** leave the variable unset (`normal`) unless you want the /me rendering or the silence.
 
 ## OMEMO End-to-End Encryption
 
